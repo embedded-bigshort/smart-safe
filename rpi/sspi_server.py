@@ -10,6 +10,7 @@ SSPI 스마트 금고 메인 온프레미스 제어 서버 (Primary Node)
 """
 import http.server
 import json
+import os
 import subprocess
 import time
 from datetime import datetime
@@ -18,6 +19,7 @@ PORT = 8000
 MQTT_HOST = "127.0.0.1"
 MQTT_PORT = "1883"
 TOPIC_CMD = "safe/cmd"
+GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "bigshort-safe-secret-key-2026-v1")
 
 def publish_mqtt(topic, payload_str):
     try:
@@ -53,6 +55,15 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not Found"})
 
     def do_POST(self):
+        # 게이트웨이 전용 보안 헤더 검증 (게이트웨이 외 직접 호출 차단)
+        client_secret = self.headers.get("x-gateway-secret", "")
+        if client_secret != GATEWAY_SECRET:
+            self._send_json(403, {
+                "error": "Forbidden: Direct access not allowed.",
+                "message": "This node can only be accessed via the Cloudflare Gateway."
+            })
+            return
+
         content_length = int(self.headers.get("Content-Length", 0))
         raw_body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
         

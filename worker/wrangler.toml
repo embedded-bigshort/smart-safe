@@ -1,0 +1,13 @@
+name = "sspi-safe-gateway"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# 1순위 온프레미스 노드 (라즈베리파이 Cloudflare Tunnel 도메인)
+PRIMARY_API_URL = "https://sspi.hwaserbit.kr/interactions"
+PRIMARY_WSS_URL = "https://sspi-mqtt.hwaserbit.kr/mqtt"
+
+# 2순위 클라우드 보조 노드 (EMQX Cloud Serverless - 인스턴스 생성 후 갱신)
+EMQX_API_HOST = "https://xxxx.emqx.cloud:8084"
+EMQX_APP_ID = ""
+EMQX_APP_SECRET = ""
