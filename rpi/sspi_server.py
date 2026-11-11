@@ -11,27 +11,53 @@ SSPI 스마트 금고 메인 온프레미스 제어 서버 (Primary Node)
 import http.server
 import json
 import os
+import ssl
 import subprocess
+import threading
 import time
 from datetime import datetime
+import paho.mqtt.client as paho_mqtt
 
 PORT = 8000
 MQTT_HOST = "127.0.0.1"
 MQTT_PORT = "1883"
 TOPIC_CMD = "safe/cmd"
 GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "bigshort-safe-secret-key-2026-v1")
+REMOTE_WSS_HOST = "sscloud-mqtt.hwaserbit.kr"
+
+def _dual_publish_remote(topic, payload_str):
+    try:
+        client = paho_mqtt.Client(paho_mqtt.CallbackAPIVersion.VERSION2, transport="websockets")
+        client.tls_set(cert_reqs=ssl.CERT_NONE)
+        client.ws_set_options(path="/mqtt")
+        
+        def on_connect(c, userdata, flags, rc, props=None):
+            c.publish(topic, payload_str)
+            c.disconnect()
+            
+        client.on_connect = on_connect
+        client.connect(REMOTE_WSS_HOST, 443, 3)
+        client.loop_start()
+        time.sleep(0.5)
+        client.loop_stop()
+    except Exception as e:
+        print(f"[Dual Publish Warning] Remote {REMOTE_WSS_HOST} sync failed: {e}")
 
 def publish_mqtt(topic, payload_str):
+    success = False
     try:
         subprocess.run(
             ["mosquitto_pub", "-h", MQTT_HOST, "-p", MQTT_PORT, "-t", topic, "-m", payload_str],
             check=True,
             timeout=2
         )
-        return True
+        success = True
     except Exception as e:
         print(f"[MQTT Error] {e}")
-        return False
+
+    # 백그라운드 비동기 듀얼 발행 (외부망 100% 기준 브로커 간 토픽 실시간 동기화)
+    threading.Thread(target=_dual_publish_remote, args=(topic, payload_str), daemon=True).start()
+    return success
 
 class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
     def _send_json(self, status_code, data):
