@@ -8,9 +8,12 @@ SSPI 스마트 금고 2순위 클라우드 핫스페어 제어 서버 (Secondary
   3. POST /cmd          : 직접 제어 명령 수신 (JSON: {"action": "UNLOCK", ...})
 - MQTT 브로커 연동: 내부 도커 네트워크 sscloud-mosquitto:1883 토픽 safe/cmd 발행
 """
+import hashlib
+import hmac
 import http.server
 import json
 import os
+import secrets
 import ssl
 import threading
 import time
@@ -27,11 +30,38 @@ NODE_NAME = os.environ.get("NODE_NAME", "racknerd-sscloud")
 GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "bigshort-safe-secret-key-2026-v1")
 REMOTE_WSS_HOST = "sspi-mqtt.hwaserbit.kr"
 
+# 브로커 인증용 백엔드 계정 정보 (방어선 1)
+MQTT_USER = os.environ.get("MQTT_USER", "sspi_backend_server")
+MQTT_PASS = os.environ.get("MQTT_PASS", "tok_srv_1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+
+# 페이로드 무결성 및 리플레이 공격 방어용 비밀키 (방어선 2)
+HMAC_SECRET = os.environ.get("HMAC_SECRET", "sspi-payload-secret-hmac-key-2026-v1")
+
+def create_signed_payload(cmd, source, extra=None):
+    """타임스탬프와 8자리 난수(Nonce)를 조합해 HMAC-SHA256 디지털 서명 날인"""
+    timestamp = int(time.time())
+    nonce = secrets.token_hex(4)
+    msg_to_sign = f"{cmd}:{timestamp}:{nonce}"
+    sig = hmac.new(HMAC_SECRET.encode("utf-8"), msg_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    
+    payload = {
+        "cmd": cmd,
+        "device": "SSPI-SAFE-2026-01",
+        "timestamp": timestamp,
+        "nonce": nonce,
+        "sig": sig,
+        "source": source
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
 def _dual_publish_remote(topic, payload_str):
     try:
         client = paho_mqtt.Client(transport="websockets")
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.ws_set_options(path="/mqtt")
+        client.username_pw_set(MQTT_USER, MQTT_PASS)
         
         def on_connect(c, userdata, flags, rc):
             c.publish(topic, payload_str)
@@ -53,6 +83,7 @@ def publish_mqtt(topic, payload_str):
             payload=payload_str,
             hostname=MQTT_HOST,
             port=MQTT_PORT,
+            auth={"username": MQTT_USER, "password": MQTT_PASS},
             keepalive=5
         )
         success = True
@@ -104,18 +135,12 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if self.path == "/cmd":
             action = req_data.get("action", "UNKNOWN")
-            payload = {
-                "cmd": action,
-                "source": req_data.get("source", "api"),
-                "timestamp": int(time.time()),
-                "failover_active": True,
-                "raw": req_data
-            }
+            payload = create_signed_payload(action, req_data.get("source", "api"), {"failover_active": True, "raw": req_data})
             success = publish_mqtt(TOPIC_CMD, json.dumps(payload))
             if success:
                 self._send_json(200, {
                     "success": True,
-                    "message": f"Command {action} published to Cloud Mosquitto (Failover)",
+                    "message": f"Command {action} signed & published to Cloud Mosquitto (Failover)",
                     "payload": payload
                 })
             else:
@@ -138,13 +163,8 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
                 elif "status" in name:
                     action = "STATUS"
 
-                payload = {
-                    "cmd": action,
-                    "source": "discord",
-                    "user": req_data.get("member", {}).get("user", {}).get("username", "unknown"),
-                    "timestamp": int(time.time()),
-                    "failover_active": True
-                }
+                user_name = req_data.get("member", {}).get("user", {}).get("username", "unknown")
+                payload = create_signed_payload(action, "discord", {"user": user_name, "failover_active": True})
                 publish_mqtt(TOPIC_CMD, json.dumps(payload))
 
                 response_text = f"☁️ **[클라우드 백업 노드]** 금고 명령 `{action}`을 전송했습니다. (🚨 온프레미스 장애 감지 $\\rightarrow$ 클라우드 핫스페어로 자동 전환됨)"

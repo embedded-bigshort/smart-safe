@@ -2,7 +2,7 @@
 
 - **프로젝트**: 한남대학교 2026-2 임베디드시스템및실습01 기말 팀 프로젝트 (팀 빅쇼트)
 - **최종 점검일**: 2026-11-11
-- **기준 철학**: 상용 IoT 제로 컨피그, 100% 외부망 기준 L7 페일오버, 다이렉트 침투 차단
+- **기준 철학**: 상용 IoT 제로 컨피그, 100% 외부망 기준 L7 페일오버, 다이렉트 침투 차단, 2중 방어선
 
 ---
 
@@ -10,10 +10,10 @@
 
 | 컴포넌트 | 담당 노드 | 도메인 / 엔드포인트 | 구현 상태 | 보안 점검 | 상세 문서 링크 |
 |---|---|---|:---:|:---:|---|
-| **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | **100% 완료** | 다이렉트 시크릿 헤더 탑재 (서명 검증 대기) | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
-| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 다이렉트 접근 403 차단 완료 | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
-| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 3-컨테이너 격리 스택 및 403 차단 완료 | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
-| **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | **설계 단계** | WSS 암호화 세션 및 FSM 가상 테스트 준비 | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
+| **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | **100% 완료** | 다이렉트 시크릿 헤더 주입 및 WSS 프록시 페일오버 완비 | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
+| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 다이렉트 접근 403 차단 및 HMAC-SHA256 디지털 서명 발행 완비 | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
+| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 3-컨테이너 격리 스택 및 1.2초 무응답 시 자동 페일오버 완비 | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
+| **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | **100% 완료** | WSS 암호화 세션, 2중 보안(계정+서명) 4단계 검증 및 FSM 동작 확인 완료 | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
 
 ---
 
@@ -33,17 +33,19 @@
 
 ---
 
-## 4. 2중 보안 방어선 구현 계획 (레벨 1 + 레벨 3 결합)
+## 4. 2중 보안 방어선 구현 및 실측 검증 완료 (레벨 1 + 레벨 3)
 
 1. **방어선 1: 기기별 MQTT 고유 계정 (네트워크 출입 통제)**
    - 역할: 인가되지 않은 외부 봇넷/잡상인의 Mosquitto 브로커 접속 및 DoS 공격 원천 차단.
-   - 구성: `safe_device_01` (금고 단말), `safe_server_backend` (서버 전용) 계정/암호 분리.
-   - 설정: `allow_anonymous false` 및 `password_file` 적용.
-2. **방어선 2: 타임스탬프 기반 HMAC-SHA256 페이로드 서명 (명령 무결성 및 리플레이 공격 방어)**
+   - 구성:
+     - 금고 단말: DSN `SSPI-SAFE-2026-01` / 32자리 난수 토큰 비밀번호
+     - 백엔드 제어 서버: `sspi_backend_server` 전용 계정
+   - 실측: `allow_anonymous false` 잠금 상태에서 익명 접속 Exit code 5 즉시 차단 확인, 고유 계정으로만 `CONNACK 0x00` 승인 확인.
+2. **방어선 2: 타임스탬프 기반 HMAC-SHA256 디지털 서명 (명령 무결성 및 리플레이 공격 방어)**
    - 역할: 통신망 도청(스니핑) 및 과거 정상 패킷을 녹음해 다시 쏘는 '재전송 공격(Replay Attack)' 원천 방어.
-   - 패킷 구조: `{"cmd": "UNLOCK", "timestamp": 1794399000, "nonce": "a8f3b9", "sig": "HMAC-SHA256"}`
-   - 금고 검증 절차:
-     1) **유효 시간 검증**: `abs(현재시간 - timestamp) <= 10초` (오래된 패킷 즉시 폐기)
-     2) **서명 무결성 검증**: 금고 내부 시크릿 키로 계산한 HMAC과 일치하지 않으면 폐기.
-     3) 두 검증 모두 통과 시에만 하드웨어 솔레노이드 동작.
-
+   - 패킷 구조: `{"cmd": "UNLOCK", "device": "SSPI-SAFE-2026-01", "timestamp": 1794401563, "nonce": "1369167c", "sig": "20355b88...", "source": "demo-scenario"}`
+   - 금고 단말 실측 파이프라인:
+     1) **대상 기기 확인**: DSN 일치 검증 통과
+     2) **유효 시간 검증**: NTP KST 기준 타임스탬프 오차 0~1초 확인 (10초 초과 시 즉시 폐기)
+     3) **논스 유일성 검사**: 16개 논스 원형 큐 캐시로 중복 명령 재실행 차단
+     4) **서명 무결성 검증**: `mbedtls` SHA256 서명 일치 확인 후 FSM 개방 유예 상태(`OPENING_WINDOW 15s`) 집행

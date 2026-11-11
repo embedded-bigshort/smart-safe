@@ -8,9 +8,12 @@ SSPI 스마트 금고 메인 온프레미스 제어 서버 (Primary Node)
   3. POST /cmd          : 직접 제어 명령 수신 (JSON: {"action": "UNLOCK", ...})
 - MQTT 브로커 연동: 로컬 Mosquitto (127.0.0.1:1883) 토픽 safe/cmd 발행
 """
+import hashlib
+import hmac
 import http.server
 import json
 import os
+import secrets
 import ssl
 import subprocess
 import threading
@@ -25,11 +28,38 @@ TOPIC_CMD = "safe/cmd"
 GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "bigshort-safe-secret-key-2026-v1")
 REMOTE_WSS_HOST = "sscloud-mqtt.hwaserbit.kr"
 
+# 브로커 인증용 백엔드 계정 정보 (방어선 1)
+MQTT_USER = os.environ.get("MQTT_USER", "sspi_backend_server")
+MQTT_PASS = os.environ.get("MQTT_PASS", "tok_srv_1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
+
+# 페이로드 무결성 및 리플레이 공격 방어용 비밀키 (방어선 2)
+HMAC_SECRET = os.environ.get("HMAC_SECRET", "sspi-payload-secret-hmac-key-2026-v1")
+
+def create_signed_payload(cmd, source, extra=None):
+    """타임스탬프와 8자리 난수(Nonce)를 조합해 HMAC-SHA256 디지털 서명 날인"""
+    timestamp = int(time.time())
+    nonce = secrets.token_hex(4)
+    msg_to_sign = f"{cmd}:{timestamp}:{nonce}"
+    sig = hmac.new(HMAC_SECRET.encode("utf-8"), msg_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    
+    payload = {
+        "cmd": cmd,
+        "device": "SSPI-SAFE-2026-01",
+        "timestamp": timestamp,
+        "nonce": nonce,
+        "sig": sig,
+        "source": source
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
 def _dual_publish_remote(topic, payload_str):
     try:
         client = paho_mqtt.Client(paho_mqtt.CallbackAPIVersion.VERSION2, transport="websockets")
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.ws_set_options(path="/mqtt")
+        client.username_pw_set(MQTT_USER, MQTT_PASS)
         
         def on_connect(c, userdata, flags, rc, props=None):
             c.publish(topic, payload_str)
@@ -47,7 +77,15 @@ def publish_mqtt(topic, payload_str):
     success = False
     try:
         subprocess.run(
-            ["mosquitto_pub", "-h", MQTT_HOST, "-p", MQTT_PORT, "-t", topic, "-m", payload_str],
+            [
+                "mosquitto_pub",
+                "-h", MQTT_HOST,
+                "-p", MQTT_PORT,
+                "-u", MQTT_USER,
+                "-P", MQTT_PASS,
+                "-t", topic,
+                "-m", payload_str
+            ],
             check=True,
             timeout=2
         )
@@ -100,17 +138,12 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if self.path == "/cmd":
             action = req_data.get("action", "UNKNOWN")
-            payload = {
-                "cmd": action,
-                "source": req_data.get("source", "api"),
-                "timestamp": int(time.time()),
-                "raw": req_data
-            }
+            payload = create_signed_payload(action, req_data.get("source", "api"), {"raw": req_data})
             success = publish_mqtt(TOPIC_CMD, json.dumps(payload))
             if success:
                 self._send_json(200, {
                     "success": True,
-                    "message": f"Command {action} published to Mosquitto",
+                    "message": f"Command {action} signed & published to Mosquitto",
                     "payload": payload
                 })
             else:
@@ -133,12 +166,8 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
                 elif "status" in name:
                     action = "STATUS"
 
-                payload = {
-                    "cmd": action,
-                    "source": "discord",
-                    "user": req_data.get("member", {}).get("user", {}).get("username", "unknown"),
-                    "timestamp": int(time.time())
-                }
+                user_name = req_data.get("member", {}).get("user", {}).get("username", "unknown")
+                payload = create_signed_payload(action, "discord", {"user": user_name})
                 publish_mqtt(TOPIC_CMD, json.dumps(payload))
 
                 response_text = f"🔓 **[온프레미스 라즈베리파이 메인]** 금고 명령 `{action}`을 전송했습니다. (15초 유예 카운트다운 시작)"
