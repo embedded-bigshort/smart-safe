@@ -76,23 +76,42 @@
 ## 4. Mosquitto MQTT 브로커 구축
 
 - **패키지**: `mosquitto`, `mosquitto-clients` (v2.0.21)
-- **외부 바인딩 설정 (`/etc/mosquitto/conf.d/default.conf`)**:
+- **외부 바인딩 및 WebSockets 설정 (`/etc/mosquitto/conf.d/default.conf`)**:
   ```text
   listener 1883 0.0.0.0
   allow_anonymous true
+
+  listener 9001 0.0.0.0
+  protocol websockets
   ```
 - **실측 검증**:
-  - 포트 리슨 상태: `tcp LISTEN 0.0.0.0:1883`
-  - Mac 개발 환경에서 `nc -zv sspi.local 1883` 통신 성공 확인.
+  - 포트 리슨 상태:
+    - `tcp LISTEN 0.0.0.0:1883` (Raw TCP)
+    - `tcp LISTEN 0.0.0.0:9001` (WebSockets)
+  - Mac 개발 환경에서 로컬 접속 및 외부 WSS 접속 성공 실측 완료.
 
 ---
 
-## 5. 향후 구축 계획
+## 5. Cloudflare Tunnel 및 외부 도메인 연동
 
-1. **Cloudflare Tunnel (`cloudflared`) 설치**:
-   - `sspi`에 `cloudflared` 데몬 등록.
-   - 외부 도메인(`safe-pi.hwaserbit.com`)을 라즈베리파이 웹소켓 포트로 라우팅.
-2. **Cloudflare Workers 페일오버 디스코드 봇 배포**:
-   - 디스코드 버튼 클릭 이벤트 수신.
-   - 1순위: Cloudflare Tunnel 경유 라즈베리파이 발행.
-   - 2순위 (터널 타임아웃 시): EMQX Cloud Serverless API로 즉시 폴백(Fallback) 발행.
+- **패키지**: `cloudflared` v2026.10.7 (ARM64 deb 패키지 설치 완료)
+- **서비스 등록**: `systemd` 서비스(`cloudflared.service`)로 등록되어 부팅 시 자동 연결.
+- **도메인 라우팅 (Public Hostname)**:
+  - `https://sspi.hwaserbit.kr` $\rightarrow$ `http://localhost:8000` (라즈베리파이 메인 제어 API)
+  - `wss://sspi-mqtt.hwaserbit.kr/mqtt` $\rightarrow$ `http://localhost:9001` (Mosquitto WebSockets 브로커)
+- **실측 검증**:
+  - 외부 인터넷망(Mac)에서 `curl --http1.1`로 `https://sspi-mqtt.hwaserbit.kr/mqtt` 요청 시 **`HTTP/1.1 101 Switching Protocols`** (Sec-WebSocket-Protocol: mqtt) 응답 수신 성공 실측 완료.
+
+---
+
+## 6. 라즈베리파이 메인 제어 서버 (`sspi_server.py`)
+
+- **파일 위치**: `/home/bigshort/app/sspi_server.py` (`rpi/sspi_server.py`)
+- **서비스 등록**: `/etc/systemd/system/sspi-server.service` (상시 구동)
+- **주요 엔드포인트**:
+  - `GET /health`: 헬스체크 (`{"status": "ok", "role": "primary-onpremise"}`)
+  - `POST /cmd`: 금고 제어 명령 수신 $\rightarrow$ 로컬 Mosquitto 1883 `safe/cmd` 토픽으로 즉시 발행
+  - `POST /interactions`: 디스코드 인터랙션 웹훅 (PING 및 슬래시 명령/버튼 수신)
+- **실측 검증**:
+  - 외부망에서 `curl -s https://sspi.hwaserbit.kr/health` 호출 시 200 OK 정상 수신.
+  - 외부망에서 `POST https://sspi.hwaserbit.kr/cmd` 호출 시 Mosquitto 토픽 발행 성공 확인.
