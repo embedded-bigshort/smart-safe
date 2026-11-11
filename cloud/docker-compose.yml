@@ -1,0 +1,72 @@
+# ==============================================================================
+# 스마트 금고 (SSPI) 2순위 클라우드 핫스페어 노드 Docker Compose 스택
+# 위치: /mnt/work/docker_compose/smart-safe/docker-compose.yml
+# 기동 명령: docker compose up -d (반드시 .env 파일에 TUNNEL_TOKEN 입력 후 실행)
+# ==============================================================================
+
+services:
+  # ----------------------------------------------------------------------------
+  # [컨테이너 1] 2순위 클라우드 MQTT 브로커 (Eclipse Mosquitto)
+  # - TCP 1883: 내부 sscloud-server와의 통신용
+  # - WS 9001: Cloudflare Tunnel을 통해 wss://sscloud-mqtt.hwaserbit.kr/mqtt 로 노출
+  # ----------------------------------------------------------------------------
+  sscloud-mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: sscloud-mosquitto
+    restart: always
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-log:/mosquitto/log
+    networks:
+      - sscloud-net
+
+  # ----------------------------------------------------------------------------
+  # [컨테이너 2] 2순위 클라우드 제어 API 서버 (Python HTTP Server)
+  # - 포트 8000: Cloudflare Tunnel을 통해 https://sscloud.hwaserbit.kr 로 노출
+  # - 엔드포인트: GET /health, POST /cmd, POST /interactions
+  # - Mosquitto 연동: sscloud-mosquitto:1883 으로 safe/cmd 토픽 발행
+  # ----------------------------------------------------------------------------
+  sscloud-server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: sscloud-server
+    restart: always
+    environment:
+      - PORT=8000
+      - MQTT_HOST=sscloud-mosquitto
+      - MQTT_PORT=1883
+      - ROLE=secondary-cloud
+      - NODE_NAME=racknerd-sscloud
+    depends_on:
+      - sscloud-mosquitto
+    networks:
+      - sscloud-net
+
+  # ----------------------------------------------------------------------------
+  # [컨테이너 3] Cloudflare Tunnel 데몬 (Zero Trust)
+  # - 외부 트래픽을 호스트 포트 개방 없이 도커 내부 네트워크(sscloud-net)로 안전하게 터널링
+  # - .env 파일의 TUNNEL_TOKEN 값을 자동으로 읽어 실행합니다.
+  # ----------------------------------------------------------------------------
+  sscloud-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: sscloud-tunnel
+    restart: always
+    command: tunnel run --token ${TUNNEL_TOKEN}
+    depends_on:
+      - sscloud-server
+      - sscloud-mosquitto
+    networks:
+      - sscloud-net
+
+# ------------------------------------------------------------------------------
+# 3개 컨테이너 간의 독립 가상 브리지 네트워크 (호스트 포트 충돌 방지)
+# ------------------------------------------------------------------------------
+networks:
+  sscloud-net:
+    driver: bridge
+
+volumes:
+  mosquitto-data:
+  mosquitto-log:
