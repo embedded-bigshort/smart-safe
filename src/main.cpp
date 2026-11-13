@@ -8,6 +8,7 @@
 #include <time.h>             // NTP 시간 동기화
 #include <WebSocketsClient.h>  // TLS 호환 WSS 클라이언트
 #include "mbedtls/md.h"       // HMAC-SHA256 디지털 서명 검증
+#include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
 
 // ==========================================
 // 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
@@ -28,45 +29,51 @@ const char* MQTT_PASS  = "tok_safe_9f8a3c2e7b1d4e0a8f5c6b7a8d9e0f1a";
 // 방어선 2: 명령 무결성 및 리플레이 공격 방어용 비밀키
 const char* HMAC_SECRET = "sspi-payload-secret-hmac-key-2026-v1";
 
-// Cloudflare safe.hwaserbit.kr 전체 신뢰 체인 (GlobalSign Root CA -> GTS Root R4 -> WE1 -> hwaserbit.kr)
+// Cloudflare safe.hwaserbit.kr 신뢰 체인 (GTS Root R4 + ISRG Root X1 + GlobalSign Root CA)
 const char* CA_CERT_PEM = 
 "-----BEGIN CERTIFICATE-----\n"
-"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\n"
+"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\n"
 "-----END CERTIFICATE-----\n"
 "-----BEGIN CERTIFICATE-----\n"
-"MIICnzCCAiWgAwIBAgIQf/MZd5csIkp2FV0TttaF4zAKBggqhkjOPQQDAzBHMQsw\n"
-"CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU\n"
-"MBIGA1UEAxMLR1RTIFJvb3QgUjQwHhcNMjMxMjEzMDkwMDAwWhcNMjkwMjIwMTQw\n"
-"MDAwWjA7MQswCQYDVQQGEwJVUzEeMBwGA1UEChMVR29vZ2xlIFRydXN0IFNlcnZp\n"
-"Y2VzMQwwCgYDVQQDEwNXRTEwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARvzTr+\n"
-"Z1dHTCEDhUDCR127WEcPQMFcF4XGGTfn1XzthkubgdnXGhOlCgP4mMTG6J7/EFmP\n"
-"LCaY9eYmJbsPAvpWo4H+MIH7MA4GA1UdDwEB/wQEAwIBhjAdBgNVHSUEFjAUBggr\n"
-"BgEFBQcDAQYIKwYBBQUHAwIwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU\n"
-"kHeSNWfE/6jMqeZ72YB5e8yT+TgwHwYDVR0jBBgwFoAUgEzW63T/STaj1dj8tT7F\n"
-"avCUHYwwNAYIKwYBBQUHAQEEKDAmMCQGCCsGAQUFBzAChhhodHRwOi8vaS5wa2ku\n"
-"Z29vZy9yNC5jcnQwKwYDVR0fBCQwIjAgoB6gHIYaaHR0cDovL2MucGtpLmdvb2cv\n"
-"ci9yNC5jcmwwEwYDVR0gBAwwCjAIBgZngQwBAgEwCgYIKoZIzj0EAwMDaAAwZQIx\n"
-"AOcCq1HW90OVznX+0RGU1cxAQXomvtgM8zItPZCuFQ8jSBJSjz5keROv9aYsAm5V\n"
-"sQIwJonMaAFi54mrfhfoFNZEfuNMSQ6/bIBiNLiyoX46FohQvKeIoJ99cx7sUkFN\n"
-"7uJW\n"
+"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\n"
 "-----END CERTIFICATE-----\n"
 "-----BEGIN CERTIFICATE-----\n"
 "MIIDdTCCAl2gAwIBAgILBAAAAAABFUtaw5QwDQYJKoZIhvcNAQEFBQAwVzELMAkG\n"
@@ -95,9 +102,17 @@ const char* TOPIC_CMD    = "safe/cmd";
 const char* TOPIC_EVENT  = "safe/01/event";
 const char* TOPIC_STATUS = "safe/01/status";
 
-// WebSocketsClient WSS 핸들
-WebSocketsClient wsClient;
+// esp-mqtt 클라이언트 핸들 및 큐
+esp_mqtt_client_handle_t mqttClient = NULL;
 bool mqttConnected = false;
+
+struct MqttCommandMsg {
+    char payload[512];
+};
+QueueHandle_t mqttCmdQueue = NULL;
+
+// WebSocketsClient WSS 핸들 (기존 호환 유지)
+WebSocketsClient wsClient;
 unsigned long lastPingTime = 0;
 
 // ==========================================
@@ -487,29 +502,7 @@ void setup() {
     }
     Serial.printf("\n[NTP] 시간 동기화 완료! 현재 Unix 타임스탬프: %ld\n", (long)now);
 
-    // [TLS 진단] WiFiClientSecure로 safe.hwaserbit.kr:443 접속 진단
-    Serial.println("[TLS 진단] WiFiClientSecure로 safe.hwaserbit.kr:443 접속 시도...");
-    WiFiClientSecure diagClient;
-    diagClient.setInsecure();
-    if (diagClient.connect("safe.hwaserbit.kr", 443)) {
-        Serial.println("[TLS 진단 성공] ★ WiFiClientSecure 443 TLS 핸드셰이크 성공!");
-        diagClient.print("GET /health HTTP/1.1\r\nHost: safe.hwaserbit.kr\r\nConnection: close\r\n\r\n");
-        unsigned long t0 = millis();
-        while (diagClient.connected() && millis() - t0 < 3000) {
-            String line = diagClient.readStringUntil('\n');
-            if (line.length() > 0) {
-                Serial.printf("[TLS 응답] %s\n", line.c_str());
-                break;
-            }
-        }
-        diagClient.stop();
-    } else {
-        char errBuf[100];
-        diagClient.lastError(errBuf, sizeof(errBuf));
-        Serial.printf("[TLS 진단 실패] 443 연결 실패! 에러: %s\n", errBuf);
-    }
-
-    // 4. 단일 WSS MQTT 클라이언트 초기화 및 기동
+    // 4. 단일 WSS MQTT 클라이언트 초기화 및 기동 (esp-mqtt SNI 시험)
     initMqtt();
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
@@ -519,19 +512,18 @@ void setup() {
 }
 
 void loop() {
-    // 0. WebSocket WSS 폴링
-    wsClient.loop();
-
-    // 1. MQTT Keep-Alive 핑 (15초 간격)
-    if (mqttConnected && millis() - lastPingTime > 15000) {
-        lastPingTime = millis();
-        sendMqttPing();
+    // 0. MQTT 수신 큐 처리 (태스크 분리 보장)
+    if (mqttCmdQueue != NULL) {
+        MqttCommandMsg msg;
+        if (xQueueReceive(mqttCmdQueue, &msg, 0) == pdTRUE) {
+            processIncomingCommand(msg.payload);
+        }
     }
 
-    // 2. ArduinoOTA 무선 업로드 핸들러
+    // 1. ArduinoOTA 무선 업로드 핸들러
     ArduinoOTA.handle();
 
-    // 3. 시리얼 가상 테스트 명령어 입력 처리
+    // 2. 시리얼 가상 테스트 명령어 입력 처리
     handleSerialMockInput();
 
     // 4. 상태 머신 시간 기반 전이 로직
@@ -618,13 +610,89 @@ void initNTP() {
     configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
 }
 
+static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
+    esp_mqtt_client_handle_t client = event->client;
+    switch (event->event_id) {
+        case MQTT_EVENT_CONNECTED:
+            Serial.println("[MQTT] MQTT_EVENT_CONNECTED - 브로커 연결 성공!");
+            mqttConnected = true;
+            esp_mqtt_client_subscribe(client, TOPIC_CMD, 0);
+            Serial.printf("[MQTT] %s 토픽 구독 요청 완료\n", TOPIC_CMD);
+            break;
+
+        case MQTT_EVENT_DISCONNECTED:
+            Serial.println("[MQTT] MQTT_EVENT_DISCONNECTED - 연결 끊김");
+            mqttConnected = false;
+            break;
+
+        case MQTT_EVENT_SUBSCRIBED:
+            Serial.printf("[MQTT] MQTT_EVENT_SUBSCRIBED, msg_id=%d\n", event->msg_id);
+            break;
+
+        case MQTT_EVENT_UNSUBSCRIBED:
+            Serial.printf("[MQTT] MQTT_EVENT_UNSUBSCRIBED, msg_id=%d\n", event->msg_id);
+            break;
+
+        case MQTT_EVENT_PUBLISHED:
+            Serial.printf("[MQTT] MQTT_EVENT_PUBLISHED, msg_id=%d\n", event->msg_id);
+            break;
+
+        case MQTT_EVENT_DATA: {
+            Serial.printf("[MQTT] MQTT_EVENT_DATA 수신! 토픽길이=%d, 데이터길이=%d/%d\n",
+                          event->topic_len, event->data_len, event->total_data_len);
+            if (event->data_len != event->total_data_len || event->total_data_len > 511) {
+                Serial.println("[MQTT] 경고: 조각난 메시지이거나 511바이트 초과로 무시합니다.");
+                break;
+            }
+            if (mqttCmdQueue != NULL) {
+                MqttCommandMsg msg;
+                memcpy(msg.payload, event->data, event->data_len);
+                msg.payload[event->data_len] = '\0';
+                if (xQueueSend(mqttCmdQueue, &msg, 0) != pdTRUE) {
+                    Serial.println("[MQTT] 큐가 가득 차서 명령을 드롭합니다.");
+                }
+            }
+            break;
+        }
+
+        case MQTT_EVENT_ERROR:
+            Serial.println("[MQTT] MQTT_EVENT_ERROR 발생!");
+            if (event->error_handle != NULL) {
+                Serial.printf("[MQTT] esp_tls_last_esp_err: 0x%x\n", event->error_handle->esp_tls_last_esp_err);
+                Serial.printf("[MQTT] esp_tls_stack_err: 0x%x\n", event->error_handle->esp_tls_stack_err);
+                Serial.printf("[MQTT] esp_tls_cert_verify_flags: 0x%x\n", event->error_handle->esp_tls_cert_verify_flags);
+            }
+            break;
+
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
 void initMqtt() {
-    Serial.printf("[MQTT] WSS 게이트웨이 초기화: %s\n", MQTT_URI);
-    // safe.hwaserbit.kr:443, path: /mqtt, subprotocol: "mqtt"
-    wsClient.beginSSL("safe.hwaserbit.kr", 443, "/mqtt", NULL, "mqtt");
-    wsClient.onEvent(webSocketEvent);
-    wsClient.setReconnectInterval(5000);
-    wsClient.enableHeartbeat(15000, 3000, 2);
+    Serial.printf("[MQTT] esp-mqtt 초기화: %s\n", MQTT_URI);
+
+    if (mqttCmdQueue == NULL) {
+        mqttCmdQueue = xQueueCreate(4, sizeof(MqttCommandMsg));
+    }
+
+    esp_mqtt_client_config_t mqtt_cfg = {};
+    mqtt_cfg.uri = MQTT_URI;
+    mqtt_cfg.client_id = DEVICE_DSN;
+    mqtt_cfg.username = MQTT_USER;
+    mqtt_cfg.password = MQTT_PASS;
+    mqtt_cfg.cert_pem = CA_CERT_PEM;
+    mqtt_cfg.keepalive = 30;
+    mqtt_cfg.event_handle = mqttEventHandler;
+
+    mqttClient = esp_mqtt_client_init(&mqtt_cfg);
+    if (mqttClient != NULL) {
+        esp_err_t ret = esp_mqtt_client_start(mqttClient);
+        Serial.printf("[MQTT] esp_mqtt_client_start 호출 (결과: %d)\n", (int)ret);
+    } else {
+        Serial.println("[MQTT] esp_mqtt_client_init 실패!");
+    }
 }
 
 void changeState(SafeState newState, const char* reason) {
@@ -707,7 +775,7 @@ void handleSerialMockInput() {
 }
 
 void publishEvent(const char* eventType, const char* detail) {
-    if (!mqttConnected) return;
+    if (!mqttConnected || mqttClient == NULL) return;
 
     JsonDocument doc;
     doc["device"] = DEVICE_DSN;
@@ -717,5 +785,5 @@ void publishEvent(const char* eventType, const char* detail) {
 
     char buffer[256];
     serializeJson(doc, buffer);
-    sendMqttPublish(TOPIC_EVENT, buffer);
+    esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, buffer, 0, 0, 0);
 }
