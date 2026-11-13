@@ -1,0 +1,57 @@
+# PR 이 열리면 관리자(devhwaseop)를 담당자 + 리뷰어로 자동 지정한다.
+#
+# 왜 이 방식인가: GitHub 무료 조직의 비공개 저장소에서는 CODEOWNERS 자동 리뷰 요청·팀 자동 배정·브랜치 보호가
+# 모두 지원되지 않는다(공식 문서 «About code owners» 등의 «Who can use this feature?» — 2026-11-12 확인).
+# 그래서 pull_request_target 워크플로가 GitHub API 로 직접 지정한다.
+#
+# 보안(pull_request_target 은 원 저장소의 쓰기 토큰으로 돈다):
+#   · 포크의 코드를 체크아웃하거나 실행하지 않는다 — 이 잡은 API 호출 두 번뿐이다.
+#   · PR 제목·본문 같은 사용자 입력을 셸에 끼우지 않는다 — 번호·작성자만 env 로 넘긴다.
+#   · 토큰 권한은 PR·이슈 쓰기만 준다.
+# 동작 조건: 이 파일이 main 에 들어가 있어야 한다(pull_request_target 은 기본 브랜치의 워크플로를 쓴다).
+#   비공개 저장소라 저장소 Settings → Actions → General → «Fork pull request workflows in private
+#   repositories» 에서 «Run workflows from fork pull requests» 를 켜야 할 수 있다(문서가 pull_request_target
+#   에도 걸리는지 명시하지 않음 — 첫 포크 PR 로 확인).
+name: PR 담당자·리뷰어 자동 지정
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  assign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      OWNER_LOGIN: devhwaseop
+    steps:
+      - name: 담당자 지정
+        run: |
+          set -eu
+          assignees=$(gh api -X POST "repos/$REPO/issues/$PR_NUMBER/assignees" \
+            -f "assignees[]=$OWNER_LOGIN" --jq '[.assignees[].login] | join(",")')
+          echo "PR #$PR_NUMBER 담당자: ${assignees:-없음}"
+          # 권한이 모자라면 GitHub 는 오류 없이 무시한다 → 결과에 없으면 실패로 드러낸다
+          case ",$assignees," in
+            *",$OWNER_LOGIN,"*) ;;
+            *) echo "::error::담당자 지정이 조용히 무시됐습니다 (PR #$PR_NUMBER)"; exit 1 ;;
+          esac
+
+      - name: 리뷰어 요청
+        run: |
+          set -eu
+          if [ "$PR_AUTHOR" = "$OWNER_LOGIN" ]; then
+            echo "PR #$PR_NUMBER 는 $OWNER_LOGIN 본인 PR — 작성자에게는 리뷰를 요청할 수 없어 건너뜀"
+            exit 0
+          fi
+          reviewers=$(gh api -X POST "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
+            -f "reviewers[]=$OWNER_LOGIN" --jq '[.requested_reviewers[].login] | join(",")')
+          echo "PR #$PR_NUMBER 리뷰어: ${reviewers:-없음} (작성자: $PR_AUTHOR)"

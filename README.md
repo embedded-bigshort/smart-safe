@@ -94,20 +94,23 @@ ESP32 펌웨어는 상태 머신을 기반으로 구동되며, 하드웨어 파�
 
 ```text
 embedded-bigshort-smartsafe/
+├── .github/
+│   ├── pull_request_template.md     # PR 본문 양식 (리뷰 요청 @devhwaseop 포함)
+│   └── workflows/auto-request-review.yml  # PR 이 열리면 devhwaseop 을 담당자·리뷰어로 자동 지정
 ├── platformio.ini              # PlatformIO 빌드/업로드 환경 설정 (USB 및 무선 OTA)
 ├── src/
 │   └── main.cpp                # ESP32 메인 펌웨어 (WSS MQTT + 2중 보안 검증 + FSM)
-├── include/                    # 공용 헤더 디렉터리
 ├── worker/                     # Cloudflare Serverless Gateway Worker
-│   ├── src/index.js            # WSS 투명 프록시, API 라우팅, 1.2초 자동 페일오버
+│   ├── src/index.js            # WSS 투명 프록시, API 라우팅, 1순위 1.2초 타임아웃 후 2순위로 페일오버
 │   └── wrangler.toml           # Cloudflare Worker 배포 설정
 ├── rpi/                        # 1순위 온프레미스 노드 (Raspberry Pi 4)
-│   └── sspi_server.py          # FastAPI 제어 백엔드, HMAC 날인, 비동기 듀얼 퍼블리시
+│   └── sspi_server.py          # 제어 백엔드(파이썬 표준 http.server), HMAC 날인, 듀얼 퍼블리시
 ├── cloud/                      # 2순위 클라우드 핫스페어 노드 (RackNerd VPS)
-│   ├── docker-compose.yml      # Mosquitto + FastAPI + Cloudflared 완비 스택
+│   ├── docker-compose.yml      # Mosquitto + 제어 서버 + Cloudflared 3-컨테이너 스택
 │   ├── mosquitto/              # 브로커 계정 패스워드 및 보안 설정
-│   └── server/                 # 클라우드 제어 서버 Docker 빌드 파일
+│   └── server/                 # 클라우드 제어 서버(http.server) Docker 빌드 파일
 └── docs/                       # 상세 아키텍처 및 보안 전수 점검 보고서
+    ├── fork-pr-guide.md        # 팀원용 포크 → PR 기여 안내
     ├── audit-overview.md       # 시스템 통합 점검표 및 페일오버 검증 확인
     ├── audit-gateway-worker.md # L7 게이트웨이 워커 점검 보고서
     ├── audit-primary-raspberrypi.md # 1순위 라즈베리파이 노드 점검 보고서
@@ -144,6 +147,9 @@ pio run -e esp32_ota -t upload
 - **`c` 입력**: 뚜껑 닫힘 가상 신호 (3초 카운트다운 후 잠김 확정 유발)
 
 ---
+
+## 🤝 팀원 기여 방법
+- 팀원은 저장소를 **포크해서 PR 로만** 기여합니다(원 저장소는 읽기 권한). 처음이면 [포크 → PR 기여 안내](docs/fork-pr-guide.md)를 따라 하세요.
 
 ## 📚 상세 기술 및 점검 보고서
 - [시스템 통합 점검표 및 페일오버 확인 보고서](docs/audit-overview.md)
