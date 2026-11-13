@@ -418,6 +418,10 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
             mqttConnected = true;
             esp_mqtt_client_subscribe(client, TOPIC_CMD, 0);
             Serial.printf("[MQTT] %s 토픽 구독 요청 완료\n", TOPIC_CMD);
+
+            // 온라인 상태 retain 발행 (QoS 1, retain 1)
+            esp_mqtt_client_publish(client, TOPIC_STATUS, "{\"device\":\"SSPI-SAFE-2026-01\",\"state\":\"ONLINE\"}", 0, 1, 1);
+            Serial.printf("[MQTT] %s 온라인 상태 발행 완료 (retain=1)\n", TOPIC_STATUS);
             break;
 
         case MQTT_EVENT_DISCONNECTED:
@@ -484,6 +488,10 @@ void initMqtt() {
     mqtt_cfg.password = MQTT_PASS;
     mqtt_cfg.cert_pem = CA_CERT_PEM;
     mqtt_cfg.keepalive = 30;
+    mqtt_cfg.lwt_topic = TOPIC_STATUS;
+    mqtt_cfg.lwt_msg = "{\"device\":\"SSPI-SAFE-2026-01\",\"state\":\"OFFLINE\"}";
+    mqtt_cfg.lwt_qos = 1;
+    mqtt_cfg.lwt_retain = 1;
     mqtt_cfg.event_handle = mqttEventHandler;
 
     mqttClient = esp_mqtt_client_init(&mqtt_cfg);
