@@ -41,9 +41,9 @@ framework = arduino
 monitor_speed = 115200
 
 lib_deps =
-    knolleary/PubSubClient @ ^2.8
     bblanchon/ArduinoJson @ ^7.0.0
     tzapu/WiFiManager @ ^2.0.17
+; MQTT 는 ESP-IDF 내장 esp-mqtt 를 쓴다 - 따로 받는 라이브러리가 없다
 
 ; 1) USB 시리얼 케이블 플래싱 환경 (기본)
 [env:esp32dev]

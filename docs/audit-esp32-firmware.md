@@ -2,9 +2,11 @@
 
 - **컴포넌트**: IoT 금고 단말 제어기 (ESP32 DevKit)
 - **접속 주소**: `wss://safe.hwaserbit.kr/mqtt` (단일 진입점 FQDN)
-- **프레임워크**: PlatformIO / Arduino for ESP32 (`WebSocketsClient` + Native MQTT 3.1.1 + `mbedtls`)
-- **최종 검증 완료일**: 2026-11-11
-- **검증 상태**: **전 항목 합격 (Pass - 100% 동작 확인)**
+- **프레임워크**: PlatformIO / Arduino for ESP32 (ESP-IDF 내장 `esp-mqtt` WSS + `mbedtls`)
+- **최종 검증 완료일**: 2026-11-13 (MQTT 클라이언트 전환분) · 2026-11-11 (그 밖의 항목)
+- **검증 상태**: 아래 기록된 항목은 실측으로 통과했다. 시험하지 않은 범위는 각 절에 적는다.
+
+> **2026-11-13 변경**: 손으로 짠 MQTT(`WebSocketsClient` 기반)를 ESP-IDF 내장 `esp-mqtt` 로 바꾸고, 서버 인증서를 루트 CA 로 검증하도록 했다(`setInsecure` 제거). 아래 2026-11-11 시리얼 로그는 바꾸기 전 빌드의 기록이다.
 
 ---
 
