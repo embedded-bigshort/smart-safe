@@ -111,6 +111,7 @@ embedded-bigshort-smartsafe/
 │   └── server/                 # 클라우드 제어 서버(http.server) Docker 빌드 파일
 └── docs/                       # 상세 아키텍처 및 보안 전수 점검 보고서
     ├── fork-pr-guide.md        # 팀원용 포크 → PR 기여 안내
+    ├── platformio-setup-guide.md # 팀원용 VS Code + PlatformIO 개발 환경 만들기
     ├── audit-overview.md       # 시스템 통합 점검표 및 페일오버 검증 확인
     ├── audit-gateway-worker.md # L7 게이트웨이 워커 점검 보고서
     ├── audit-primary-raspberrypi.md # 1순위 라즈베리파이 노드 점검 보고서
@@ -150,6 +151,7 @@ pio run -e esp32_ota -t upload
 
 ## 🤝 팀원 기여 방법
 - 팀원은 저장소를 **포크해서 PR 로만** 기여합니다(원 저장소는 읽기 권한). 처음이면 [포크 → PR 기여 안내](docs/fork-pr-guide.md)를 따라 하세요.
+- 개발 환경이 아직 없으면 [VS Code + PlatformIO 개발 환경 만들기](docs/platformio-setup-guide.md)로 빌드까지 되는 것을 먼저 확인하세요.
 
 ## 📚 상세 기술 및 점검 보고서
 - [시스템 통합 점검표 및 페일오버 확인 보고서](docs/audit-overview.md)

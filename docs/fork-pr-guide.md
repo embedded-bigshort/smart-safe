@@ -1,14 +1,16 @@
 # 포크 → PR 기여 안내 (smart-safe)
 
 > **요약**: 팀원은 `embedded-bigshort/smart-safe` 를 자기 깃허브 계정으로 **포크**해서 작업하고, 변경은 **PR(풀 리퀘스트)** 로만 보냅니다. main 머지는 관리자 `devhwaseop` 만 합니다.
-> 처음 한 번 2장을 따라 준비하고, 그다음부터는 매번 3장 흐름을 4장에서 고른 도구(터미널·GitHub Desktop·VS Code)로 따라 하면 됩니다.
+> 처음 한 번 2장을 따라 준비하고, 그다음부터는 매번 3장 흐름을 **4장 VS Code** 로 따라 하면 됩니다.
+>
+> **이 문서는 VS Code 한 가지로 안내합니다.** PlatformIO 빌드도 VS Code 에서 하니 도구를 더 깔지 않아도 됩니다. 터미널이나 GitHub Desktop 이 편하면 [4-9](#4-9-선택-터미널과-github-desktop) 에 링크를 뒀습니다.
 
 ## 목차
 
 1. [왜 포크 방식인가](#1-왜-포크-방식인가)
 2. [처음 한 번 준비](#2-처음-한-번-준비)
 3. [매번 작업 흐름 — 한눈에](#3-매번-작업-흐름--한눈에)
-4. [도구별 따라 하기](#4-도구별-따라-하기)
+4. [VS Code 로 따라 하기](#4-vs-code-로-따라-하기)
 5. [포크를 원 저장소와 맞추기 · 충돌 해결](#5-포크를-원-저장소와-맞추기--충돌-해결)
 6. [PR 작성법](#6-pr-작성법)
 7. [리뷰어 지정 — 무엇이 자동이고 무엇을 해야 하나](#7-리뷰어-지정--무엇이-자동이고-무엇을-해야-하나)
@@ -46,14 +48,13 @@
 
 ### 2-1. 설치할 것
 
-1. **Git**
+1. **VS Code** — https://code.visualstudio.com
+2. **PlatformIO IDE 확장** — 빌드에 필요합니다. 설치법은 [개발 환경 만들기](platformio-setup-guide.md#1-2-vs-code-와-확장).
+3. **Git**
    - macOS: 터미널에서 `git --version` 을 치면, 없을 때 설치 안내가 뜹니다.
    - Windows: Git for Windows 를 설치합니다(https://git-scm.com).
-2. 아래 셋 중 **편한 도구 하나 이상**
-   - 터미널파: GitHub CLI `gh` (https://cli.github.com)
-   - 버튼파: GitHub Desktop (https://desktop.github.com)
-   - 편집기파: VS Code (https://code.visualstudio.com)
-3. **PlatformIO** — VS Code 확장 «PlatformIO IDE». 빌드 확인에 꼭 필요합니다. GitHub Desktop 을 쓰더라도 빌드는 이걸로 합니다.
+
+VS Code 하나로 클론·커밋·푸시·빌드가 다 됩니다. 다른 도구는 [4-9](#4-9-선택-터미널과-github-desktop) 를 보세요.
 
 ### 2-2. 포크 만들기 (웹)
 
@@ -71,79 +72,26 @@
 
 ### 2-3. 내 포크를 PC 로 가져오기 (클론 + upstream 연결)
 
-쓰는 도구 하나만 따라 하면 됩니다.
+![빈 VS Code 창에서 소스 제어 → 리포지토리 복제 → 내 포크 주소 입력](images/23-clone.png)
 
-#### 터미널 (gh 사용 — 가장 간단)
-
-1. 깃허브 로그인을 합니다.
-
-   ```bash
-   gh auth login
-   ```
-
-   질문이 차례로 나옵니다(화살표 키로 고르고 Enter).
-   1. GitHub.com 을 고릅니다.
-   2. 프로토콜은 HTTPS 를 고릅니다.
-   3. «Authenticate Git with your GitHub credentials?» 에는 Yes 를 고릅니다.
-   4. «How would you like to authenticate GitHub CLI?» 에는 «Login with a web browser» 를 고릅니다.
-   5. 터미널에 뜬 8자리 코드(XXXX-XXXX)를 복사하고 Enter 를 누릅니다.
-   6. 열린 브라우저에 코드를 붙여 넣고 Authorize 를 누릅니다.
-
-2. 작업할 폴더로 가서 **내 포크**를 클론합니다. gh 는 포크를 클론하면 원 저장소를 `upstream` 이라는 원격으로 자동으로 붙여 줍니다.
-
-   ```bash
-   gh repo clone <내아이디>/smart-safe
-   cd smart-safe
-   git remote -v
-   ```
-
-3. `git remote -v` 출력이 아래처럼 나오면 됩니다(fetch·push 두 줄씩 해서 네 줄).
+1. VS Code 에서 **파일 → 새 창** 으로 빈 창을 열고, 왼쪽 **소스 제어** 아이콘을 누릅니다.
+2. **리포지토리 복제** 를 누릅니다.
+3. 위에 뜬 입력칸에 **내 포크 주소**를 붙여 넣고 Enter 를 누릅니다. 원 저장소 주소가 아닙니다.
 
    ```text
-   origin    https://github.com/<내아이디>/smart-safe.git (fetch)
-   origin    https://github.com/<내아이디>/smart-safe.git (push)
-   upstream  https://github.com/embedded-bigshort/smart-safe.git (fetch)
-   upstream  https://github.com/embedded-bigshort/smart-safe.git (push)
+   https://github.com/<내아이디>/smart-safe.git
    ```
 
-#### 터미널 (git 만 사용)
-
-```bash
-git clone https://github.com/<내아이디>/smart-safe.git
-cd smart-safe
-git remote add upstream https://github.com/embedded-bigshort/smart-safe.git
-git remote -v
-```
-
-- 깃허브는 git 클론·푸시에 **계정 비밀번호를 받지 않습니다.** 로그인 창이 뜨면 그 창으로 로그인하면 됩니다.
-- 터미널이 `Username for 'https://github.com':` 처럼 Username·Password 를 물으면 Ctrl+C 로 멈추세요. gh 를 설치해 `gh auth login`(위 gh 길 1단계)을 한 뒤 다시 클론합니다. gh 가 git 인증까지 같이 잡아 줍니다.
-- GitHub Desktop·VS Code 사용자는 각 도구의 깃허브 계정 로그인으로 같은 일이 됩니다.
-
-#### GitHub Desktop
-
-1. 먼저 Desktop 에 깃허브 계정으로 로그인돼 있어야 합니다. 그래야 private 포크가 목록에 보입니다.
-2. **File → Clone repository...** → **GitHub.com** 탭에서 `<내아이디>/smart-safe` 를 고릅니다. Local path 를 정하고 **Clone** 을 누릅니다.
-3. «How are you planning to use this fork?» 가 나오면 **To contribute to the parent project** 를 고릅니다. 이걸 골라야 PR 이 원 저장소로 갑니다.
-4. 나중에 바꾸려면 **Repository → Repository settings... → Fork Behavior** 에서 «To contribute to the parent repository» 를 고르고 **Save** 를 누릅니다.
-5. 평소 최신화는 웹 «Sync fork» → Desktop «Pull origin» 으로 하지만, 9장 복구 명령은 upstream 원격을 씁니다. Desktop 사용자도 2-4 처럼 터미널을 열어 아래를 한 번 실행해 두세요. "already exists" 가 나오면 이미 있는 것입니다.
-
-   ```bash
-   git remote add upstream https://github.com/embedded-bigshort/smart-safe.git
-   ```
-
-#### VS Code
-
-1. 명령 팔레트(macOS `⇧⌘P` / Windows `Ctrl+Shift+P`)에서 **Git: Clone** 을 실행합니다.
-2. 주소로 `https://github.com/<내아이디>/smart-safe.git` 을 붙여 넣고, 저장할 폴더를 고른 뒤 열기를 누릅니다. 깃허브 로그인 창이 뜨면 허용합니다.
-3. upstream 원격을 추가합니다. 소스 제어 보기의 **…(More Actions) → Remotes → Add Remote** 를 누르거나, 명령 팔레트에서 **Git: Add Remote** 를 실행합니다.
+4. 저장할 폴더를 고르고 **열기**를 누릅니다. 깃허브 로그인 창이 뜨면 허용합니다.
+5. **upstream 원격을 추가합니다.** 소스 제어 보기의 **…(More Actions) → Remotes → Add Remote**(또는 명령 팔레트의 **Git: Add Remote**)를 누릅니다.
    - 주소: `https://github.com/embedded-bigshort/smart-safe.git`
    - 이름을 물으면: `upstream`
 
+> **upstream 을 왜 붙이나**: `origin` 은 내 포크, `upstream` 은 원 저장소입니다. 최신화(5장)와 9장 복구가 `upstream` 을 씁니다.
+
 ### 2-4. 커밋 이름·이메일과 pull 방식을 «이 저장소에만» 설정
 
-저장소 폴더의 터미널에서 실행합니다. 어떤 도구를 쓰든 이 단계는 같습니다.
-- GitHub Desktop: **Repository** 메뉴의 «Open in …»(터미널 열기) 항목
-- VS Code: **Terminal → New Terminal**
+VS Code 에서 **Terminal → New Terminal** 로 터미널을 열고 실행합니다. 이 단계만 터미널을 씁니다.
 
 ```bash
 git config --local user.name "본인 이름"
@@ -187,186 +135,110 @@ git config --local --get user.email
 7. 리뷰 반영 — 같은 브랜치에 추가 푸시
 8. 머지 후 정리
 
-> **규칙 두 개**: ① main 에는 절대 직접 커밋하지 않습니다. ② 한 브랜치 = 한 작업 = 한 PR.
->
-> 브랜치 이름은 영문 소문자와 하이픈으로 짓습니다. 기능 `feature/solenoid`, 버그 `fix/door-sensor-debounce`, 문서 `docs/wiring` 꼴입니다.
+> **규칙**: ① main 에는 절대 직접 커밋하지 않습니다. ② 한 브랜치 = 한 작업 = 한 PR.
 
 ---
 
-## 4. 도구별 따라 하기
+## 4. VS Code 로 따라 하기
 
-### 4-1. 터미널 (git · gh)
+**매번 도는 흐름입니다.** 번호는 3장 그림의 1~8 과 같습니다.
 
-1. **main 최신화**: 5-3 의 네 줄을 실행합니다(그 전에 5-1 의 주의를 봅니다).
+소스 제어 보기는 왼쪽 **갈래 모양 아이콘**입니다(macOS `⌃⇧G` / Windows `Ctrl+Shift+G`). 브랜치 이름은 **창 왼쪽 아래 상태 표시줄**에 있습니다.
 
-2. **기능 브랜치 만들기**
+![① 소스 제어 보기 ② 왼쪽 아래 브랜치 이름](images/40-overview.png)
 
-   ```bash
-   git switch -c feature/solenoid
-   ```
+### 4-1. main 최신화
 
-3. **빌드 확인**
+1. 웹에서 내 포크(`https://github.com/<내아이디>/smart-safe`)를 열고 파일 목록 위 **Sync fork → Update branch** 를 누릅니다(5-2).
+2. VS Code **왼쪽 아래 브랜치 이름**을 눌러 `main` 으로 바꿉니다.
+3. 소스 제어 보기 **…(More Actions) → Pull**.
 
-   ```bash
-   pio run
-   ```
+> ⚠ 브랜치를 바꾸기 **전에** 지금 브랜치의 변경을 커밋해 두세요. 안 하면 바꾸기가 막힙니다(5-1).
 
-   - `platformio.ini` 가 있는 저장소 최상위 폴더(`cd smart-safe` 한 그 자리)에서 칩니다.
-   - `platformio.ini` 의 기본 환경이 `esp32dev` 라서 `pio run` 만 쳐도 그 환경으로 빌드됩니다. 명시하려면 `pio run -e esp32dev` 를 씁니다.
-   - 끝에 `[SUCCESS]` 가 찍히면 통과입니다. `[FAILED]` 면 오류를 고친 뒤 다시 빌드합니다.
-   - 보드가 있으면 `pio run -e esp32dev -t upload` 로 올려서 실기 동작까지 보면 더 좋습니다.
-   - `pio` 명령을 찾을 수 없다고 나오면 아래 둘 중 하나로 실행합니다.
-     - VS Code PlatformIO 사이드바 → Quick Access → Miscellaneous → **PlatformIO Core CLI** 로 연 터미널에서 실행
-     - 설치 경로로 직접 실행
-       - macOS·Linux: `~/.platformio/penv/bin/pio run`
-       - Windows: `%USERPROFILE%\.platformio\penv\Scripts\pio.exe run`
+### 4-2. 기능 브랜치 만들기
 
-4. **커밋**
+![① 왼쪽 아래 브랜치 이름 → ② 새 분기 만들기...](images/42-branch.png)
 
-   ```bash
-   git status
-   git add src/main.cpp
-   git diff --staged
-   git commit -m "솔레노이드 모듈 구현 - 통전 2.5초 자동 차단·잠김 상태 출력"
-   ```
+**왼쪽 아래 브랜치 이름**을 누르고, 위에 뜬 목록에서 **새 분기 만들기...** 를 고른 뒤 이름을 적고 Enter. 예: `feature/solenoid`
 
-   - `git add .` 로 몽땅 담지 말고, 바꾼 파일을 **골라** 담습니다. 비밀값이나 빌드 찌꺼기가 섞여 들어가는 걸 막기 위해서입니다.
-   - `git diff --staged` 로 담긴 내용을 한 번 훑어보고 커밋합니다.
-   - 본문을 덧붙이려면 `git commit -m "첫 줄" -m "부가 설명"` 처럼 씁니다.
+### 4-3. 빌드 확인
 
-5. **내 포크로 푸시**
+하단 상태 표시줄의 PlatformIO **✓(Build)** 버튼을 누릅니다. 아래 터미널이 **`[SUCCESS]`** 로 끝나야 합니다.
 
-   ```bash
-   git push -u origin feature/solenoid
-   ```
+- PlatformIO 사이드바 → Project Tasks → `esp32dev` → General → **Build** 도 같습니다.
+- ✓ 버튼이 안 보이면 `platformio.ini` 가 있는 **저장소 최상위 폴더**를 열지 않은 것입니다(File → Open Folder).
+- 빌드가 막히면 [개발 환경 만들기 7장](platformio-setup-guide.md#7-막힐-때).
 
-   - `-u` 는 처음 한 번만 붙입니다. 이후엔 `git push` 만 치면 됩니다.
+### 4-4. 커밋
 
-6. **PR 열기**
+아래 움직이는 그림이 4-4 커밋과 4-5 푸시를 이어서 보여 줍니다(①~④, 16초마다 반복).
 
-   처음에는 브라우저에서 확인하며 여는 방법을 권합니다.
+![① 파일 담기 ② 메시지 쓰기 ③ 커밋 ④ 게시 Branch 로 푸시](images/44-commit-push.gif)
 
-   ```bash
-   gh pr create --repo embedded-bigshort/smart-safe --base main --head <내아이디>:feature/solenoid --web
-   ```
+1. 바꾼 파일에 마우스를 올리면 옆에 **＋** 가 나타납니다. 눌러서 담습니다. **바꾼 파일만 고릅니다.**
+2. 위쪽 메시지 칸에 커밋 메시지를 씁니다(8장).
+3. **커밋** 버튼을 누릅니다.
 
-   브라우저가 열리면 다음을 확인하고 **Create pull request** 를 누릅니다.
-   - base repository 가 `embedded-bigshort/smart-safe`, base 가 `main` 인지
-   - 제목·본문(6장)
+> 담긴 파일 없이 커밋을 누르면 «전부 담아서 커밋할까» 류의 질문이 뜹니다. **전부 담지 말고 취소**한 뒤 파일을 골라 담으세요. 비밀값이나 빌드 찌꺼기가 섞여 들어갑니다.
 
-   터미널에서 바로 열려면 `--web` 대신 `--title`·`--body-file` 을 줍니다.
-   - 6-2 양식을 저장소 폴더 **밖에** `pr-body.md` 로 저장해 채웁니다(저장소 폴더 바로 위 폴더). 저장소 안에 두면 커밋에 섞여 들어갈 수 있습니다.
-   - 저장소 폴더에서 아래를 실행하면 `../pr-body.md` 가 그 파일을 가리킵니다.
+### 4-5. 내 포크로 푸시
 
-   ```bash
-   gh pr create --repo embedded-bigshort/smart-safe --base main --head <내아이디>:feature/solenoid \
-     --title "솔레노이드 모듈 구현 - 통전 2.5초 자동 차단·잠김 상태 출력" \
-     --body-file ../pr-body.md
-   ```
+처음 푸시하는 브랜치는 커밋 버튼 자리에 뜨는 **게시 Branch** 를 누릅니다(위 그림 ④). 두 번째 푸시부터는 **왼쪽 아래 브랜치 이름 옆 동기화 아이콘(🔄)** 을 누릅니다.
 
-7. **리뷰 반영**
+> ⚠ 올릴 원격을 물으면 반드시 **`origin`**(내 포크)을 고릅니다. `upstream` 을 고르면 권한이 없어 실패합니다.
 
-   ```bash
-   pio run
-   git add src/main.cpp
-   git commit -m "솔레노이드 모듈 리뷰 반영 - 핀 번호 상수화"
-   git push
-   ```
+### 4-6. PR 열기 (브라우저)
 
-   - 같은 브랜치에 푸시하면 열려 있는 PR 에 자동으로 붙습니다. PR 을 새로 열지 않습니다.
-   - 푸시가 `rejected` 로 거절되면 9-6 대로 합니다(10장 1번).
+푸시까지 끝났으면 브라우저에서 PR 을 엽니다. 순서는 GitHub 공식 안내 [포크에서 끌어오기 요청 만들기](https://docs.github.com/ko/pull-requests/how-tos/create-pull-requests/creating-a-pull-request-from-a-fork) 를 따릅니다. GitHub 화면은 영어라 버튼 이름도 영어로 적습니다.
 
-8. **머지 후 정리**
+1. **원 저장소** 페이지를 엽니다 — `https://github.com/embedded-bigshort/smart-safe`
+2. 파일 목록 위 **노란 배너**에서 **Compare & pull request** 를 누릅니다. 배너에는 방금 푸시한 브랜치 이름이 보입니다.
+   - 배너가 없으면 **Pull requests** 탭 → **New pull request** 를 누릅니다.
+3. 열린 화면 위쪽의 **compare across forks** 를 누르면 고르는 칸이 넷이 됩니다. 네 칸을 아래처럼 맞춥니다.
 
-   ```bash
-   gh pr view <PR번호> --repo embedded-bigshort/smart-safe
-   ```
+   | 칸 | 고를 값 | 뜻 |
+   |---|---|---|
+   | base repository | `embedded-bigshort/smart-safe` | 받는 쪽 — 원 저장소 |
+   | base | `main` | 원 저장소의 main 으로 |
+   | head repository | `<내아이디>/smart-safe` | 보내는 쪽 — 내 포크 |
+   | compare | `feature/solenoid` | 내가 푸시한 브랜치 |
 
-   상태가 MERGED 인지 먼저 확인합니다. 그다음 5-3 의 네 줄로 main 을 최신화하고, 기능 브랜치를 지웁니다.
+4. 아래쪽 칸에 **제목**과 **본문**을 씁니다. 본문은 양식이 자동으로 들어와 있으니 빈칸만 채웁니다(6장).
+5. **Allow edits from maintainers** 가 보이면 켜 둡니다(6-4).
+6. **맨 마지막에** **Create pull request** 를 누릅니다. 옆 화살표 메뉴의 초안(Create draft pull request)은 고르지 않습니다(6-4).
 
-   ```bash
-   git branch -d feature/solenoid
-   git push origin --delete feature/solenoid
-   ```
+PR 이 열리면 7장대로 리뷰를 기다립니다.
 
-   - `git branch -d` 가 «not fully merged» 라며 거절할 수 있습니다. 관리자가 squash(커밋 합치기)나 rebase 방식으로 머지하면 생기는 일입니다. 이때는 **웹에서 PR 이 Merged 인 것을 확인한 뒤에만** `git branch -D feature/solenoid` 로 지웁니다.
-   - `git push origin --delete` 가 `remote ref does not exist` 로 끝나면, PR 화면의 «Delete branch» 등으로 이미 지워졌다는 뜻이니 무시합니다.
+<!-- 캡처 자리 — PR 화면(노란 배너, compare across forks 네 칸). 포크와 푸시된 브랜치가 실제로 있어야 찍을 수 있어 비워 둠.
+     첫 PR 때 찍어 docs/images/46-pr.png 로 저장한 뒤 아래 한 줄의 주석을 풀어 주세요
+![노란 배너와 compare across forks 네 칸](images/46-pr.png)
+-->
 
-### 4-2. GitHub Desktop
+### 4-7. 리뷰 반영
 
-1. **main 최신화**
-   1. 웹에서 내 포크(`https://github.com/<내아이디>/smart-safe`)를 엽니다. 파일 목록 위 **Sync fork** 를 누르고 **Update branch** 를 누릅니다(5-2).
-   2. Desktop 에서 위쪽 **Current Branch** 를 `main` 으로 바꿉니다. 그 전에 지금 브랜치의 변경을 커밋해 둡니다(5-1).
-   3. **Fetch origin** 을 누른 다음 **Pull origin** 을 누릅니다.
-2. **기능 브랜치 만들기**
-   1. **Current Branch** → **New Branch** 를 누릅니다.
-   2. Name 에 `feature/solenoid` 를 적습니다.
-   3. «Create branch based on...» 은 방금 최신화한 `main` 으로 둡니다.
-   4. **Create Branch** 를 누릅니다.
-3. **빌드 확인**: Desktop 에는 빌드 기능이 없습니다.
-   1. **Repository** 메뉴의 «Open in …»(외부 편집기) 항목으로 VS Code 를 엽니다.
-   2. 4-3 의 3단계대로 PlatformIO 빌드를 합니다.
-4. **커밋**
-   1. 왼쪽 **Changes** 목록에서 담을 파일만 체크합니다. 담지 않을 파일은 체크를 풉니다.
-   2. 아래 **Summary** 칸에 커밋 첫 줄을 씁니다(8장).
-   3. 덧붙일 설명이 있으면 **Description** 칸에 씁니다.
-   4. **Commit to feature/solenoid** 를 누릅니다.
-5. **푸시**: 처음에는 **Publish branch**, 이후에는 **Push origin** 을 누릅니다.
-6. **PR 열기**
-   1. **Preview Pull Request** 를 누릅니다. 바로 가려면 옆 드롭다운의 **Create Pull Request** 를 누릅니다.
-   2. 미리보기의 «base:» 가 원 저장소의 `main` 인지 확인합니다.
-   3. **Create Pull Request** 를 누르면 브라우저가 열립니다.
-   4. 웹에서 base repository 가 `embedded-bigshort/smart-safe` 인지 다시 보고, 제목·본문을 쓴 뒤 **Create pull request** 를 누릅니다.
-   - base 가 내 포크로 잡혀 있으면 2-3 의 Fork Behavior 가 «To contribute to the parent repository» 인지 확인하세요.
-7. **리뷰 반영**: 같은 브랜치에서 고친 뒤 **Commit to feature/solenoid** → **Push origin** 을 누릅니다. 열려 있는 PR 이 자동으로 갱신됩니다.
-8. **머지 후 정리**
-   1. 웹에서 PR 이 Merged 인지 확인합니다.
-   2. 1단계대로 main 을 최신화합니다.
-   3. **Current Branch** 에서 기능 브랜치를 고르고 메뉴 **Branch → Delete...** 를 누릅니다.
-   4. 내 포크(원격) 브랜치도 지울지 묻는 칸이 있으면 체크합니다.
-   5. 그런 칸이 없으면 웹에서 내 포크의 **Branches** 화면으로 가서 그 브랜치를 지웁니다.
+같은 브랜치에서 고친 뒤 **＋ → 커밋 → 왼쪽 아래 동기화 아이콘(🔄)**. 열려 있는 PR 에 자동으로 붙습니다. **PR 을 새로 열지 않습니다.**
 
-### 4-3. VS Code (소스 제어 패널)
+푸시가 거절되면 9-6 을 보세요.
 
-소스 제어 보기는 왼쪽 갈래 모양 아이콘입니다(macOS `⌃⇧G` / Windows `Ctrl+Shift+G`).
+### 4-8. 머지 후 정리
 
-1. **main 최신화**
-   - 쉬운 길:
-     1. 웹에서 내 포크의 **Sync fork → Update branch** 를 누릅니다(5-2).
-     2. VS Code 왼쪽 아래 상태 표시줄의 브랜치 이름을 눌러 `main` 으로 바꿉니다.
-     3. 소스 제어 보기 **…(More Actions) → Pull** 을 누릅니다.
-   - upstream 에서 직접 받는 길:
-     1. 상태 표시줄의 브랜치 이름을 눌러 `main` 으로 바꿉니다.
-     2. **…(More Actions) → Fetch** 를 누르거나, 명령 팔레트에서 **Git: Fetch From All Remotes** 를 실행합니다.
-     3. 명령 팔레트에서 **Git: Merge...** 를 실행하고 `upstream/main` 을 고릅니다.
-     4. **…(More Actions) → Push** 로 내 포크 main 에도 올립니다.
-   - 어느 길이든 `main` 으로 바꾸기 전에 지금 브랜치의 변경을 커밋해 둡니다(5-1).
-2. **기능 브랜치 만들기**: 상태 표시줄의 브랜치 이름을 누르고 **Create new branch...** 를 고른 뒤 `feature/solenoid` 를 입력합니다. 명령 팔레트의 **Git: Create Branch...** 도 같습니다.
-3. **빌드 확인**: 둘 중 하나로 빌드합니다. 아래 터미널 출력이 `[SUCCESS]` 로 끝나는지 봅니다. PlatformIO 버튼은 `platformio.ini` 가 있는 저장소 최상위 폴더 자체를 열어야(File → Open Folder) 나옵니다.
-   - 하단 상태 표시줄의 PlatformIO **✓(Build)** 버튼
-   - PlatformIO 사이드바 → Project Tasks → `esp32dev` → General → **Build**
-4. **커밋**
-   1. 소스 제어 보기에서 담을 파일 옆의 **+(Stage Changes)** 를 누릅니다.
-   2. 위쪽 메시지 칸에 커밋 메시지를 씁니다(8장).
-   3. **Commit** 을 누릅니다.
-   - 담긴 파일 없이 Commit 을 누르면 «전부 담아서 커밋할까» 류의 질문이 뜰 수 있습니다. 그때는 전부 담지 말고 취소한 뒤 파일을 골라 담으세요.
-5. **푸시**: **Publish Branch** 를 누릅니다. 이후에는 **Sync Changes** 나 **…(More Actions) → Push** 를 씁니다.
-   - 올릴 원격을 물으면 반드시 **origin**(내 포크)을 고릅니다. `upstream` 을 고르면 권한이 없어 실패합니다.
-6. **PR 열기**
-   1. 푸시 직후 브라우저로 원 저장소나 내 포크 페이지를 엽니다.
-   2. 노란 띠의 **Compare & pull request** 를 누릅니다.
-   3. 다음을 확인하고 **Create pull request** 를 누릅니다.
-      - base repository: `embedded-bigshort/smart-safe`, base: `main`
-      - head repository: `<내아이디>/smart-safe`, compare: `feature/solenoid`
-   - 노란 띠가 안 보이면 원 저장소의 **Pull requests** 탭 → **New pull request** → «compare across forks» 를 누르고 위 네 칸을 직접 고릅니다.
-   - (선택) «GitHub Pull Requests» 확장을 쓰면 VS Code 안에서도 PR 을 열 수 있습니다. 이때도 대상이 `embedded-bigshort/smart-safe` 의 `main` 인지 꼭 확인하세요.
-7. **리뷰 반영**: 같은 브랜치에서 고친 뒤 **+ → Commit → Sync Changes**(또는 Push) 를 누릅니다.
-8. **머지 후 정리**
-   1. 1단계대로 main 을 최신화합니다.
-   2. 명령 팔레트에서 **Git: Delete Branch** 를 실행해 `feature/solenoid` 를 지웁니다(로컬).
-   3. **…(More Actions)** 의 **Delete Remote Branch** 로 내 포크의 브랜치를 지웁니다.
+1. 웹에서 PR 이 **Merged** 인지 확인합니다.
+2. 4-1 로 main 을 최신화합니다.
+3. 명령 팔레트 **Git: Delete Branch** 로 기능 브랜치를 지웁니다(로컬).
+4. **…(More Actions) → Delete Remote Branch** 로 내 포크의 브랜치도 지웁니다.
 
----
+### 4-9. (선택) 터미널과 GitHub Desktop
+
+**이 문서는 VS Code 만 안내합니다.** 아래 도구로도 같은 일을 할 수 있지만, 안내를 늘리지 않으려고 공식 문서 링크만 둡니다.
+
+| 도구 | 쓰려면 | 공식 문서 |
+|---|---|---|
+| **터미널** (`git`·`gh`) | 추가 설치 없음(gh 는 따로 설치) | [GitHub CLI 매뉴얼](https://cli.github.com/manual/) |
+| **GitHub Desktop** | 따로 설치 — https://desktop.github.com | [GitHub Desktop 문서 (한국어)](https://docs.github.com/ko/desktop/overview/getting-started-with-github-desktop) |
+
+- 어느 도구를 쓰든 **2-4 설정, 6장 PR 양식, 8장 커밋 규칙, 10장 금지 사항은 똑같이** 지킵니다.
+- 9장 복구 명령은 전부 터미널 명령입니다. VS Code 를 쓰더라도 그때는 **Terminal → New Terminal** 로 터미널을 엽니다.
+- GitHub Desktop 으로 클론하면 «How are you planning to use this fork?» 가 뜹니다. 반드시 **To contribute to the parent project** 를 고르세요. 안 그러면 PR 이 원 저장소로 가지 않습니다.
 
 ## 5. 포크를 원 저장소와 맞추기 · 충돌 해결
 
@@ -374,7 +246,7 @@ git config --local --get user.email
 
 - **새 기능 브랜치를 만들기 직전, 매번.**
 - PR 이 오래 열려 있는 동안 main 이 많이 바뀌었을 때도 맞춥니다. PR 화면에 «This branch has conflicts» 가 뜨거나 관리자가 «main 과 충돌» 이라고 알려 오면 그때입니다.
-- **주의**: main 으로 바꾸기 전에 지금 브랜치의 변경을 커밋합니다. 커밋하지 않은 변경이 있으면 `git switch main` 이 «would be overwritten by checkout» 으로 막힐 수 있습니다. 막히면 `git stash` 로 잠시 치워 두고, 원래 브랜치로 돌아와서 `git stash pop` 합니다. GitHub Desktop 은 이때 변경을 치워 둘지(stash) 묻습니다.
+- **주의**: main 으로 바꾸기 전에 지금 브랜치의 변경을 커밋합니다. 커밋하지 않은 변경이 있으면 `git switch main` 이 «would be overwritten by checkout» 으로 막힐 수 있습니다. 막히면 `git stash` 로 잠시 치워 두고, 원래 브랜치로 돌아와서 `git stash pop` 합니다.
 
 ### 5-2. 웹 «Sync fork» 버튼 (가장 쉬움)
 
@@ -382,10 +254,7 @@ git config --local --get user.email
 2. 파일 목록 위의 **Sync fork** 드롭다운을 누릅니다.
 3. 원 저장소에서 들어올 커밋 내용을 확인하고 **Update branch** 를 누릅니다.
    - 드롭다운에 «Discard … commits» 버튼이 같이 보이면 **누르지 말고** 9-2 로 갑니다. 누르면 내 포크 main 에 있던 커밋이 사라집니다.
-4. 로컬 main 도 받아옵니다.
-   - 터미널: `git switch main` → `git pull`
-   - Desktop: **Fetch origin** → **Pull origin**
-   - VS Code: **…(More Actions) → Pull**
+4. VS Code 에서 로컬 main 도 받아옵니다 — 왼쪽 아래 브랜치를 `main` 으로 바꾸고 **…(More Actions) → Pull**.
 
 - 이때 충돌이 있으면, 깃허브가 충돌을 풀 PR 을 만들라고 안내합니다. 이건 **내 포크 main 에 내 커밋이 들어가 있다는 뜻**입니다(9-2). main 에서 작업하지 않았다면 Sync fork 에서 충돌은 나지 않습니다.
 - 같은 일을 터미널에서 하려면 `gh repo sync <내아이디>/smart-safe` 를 씁니다. 충돌이 있으면 동기화하지 못하고 멈춥니다. 이때 `--force` 는 **쓰지 않습니다**. 내 포크 main 을 원 저장소로 덮어써서 거기 있던 커밋이 사라집니다.
@@ -407,19 +276,13 @@ git push origin main
 
 먼저 5-2 나 5-3 으로 로컬 main 을 최신으로 만듭니다.
 
-**merge (초보 권장 — 강제 푸시가 필요 없음)**
+**merge (권장 — 강제 푸시가 필요 없음)**
 
-```bash
-git switch feature/solenoid
-git merge main -m "main 최신 반영 - feature/solenoid 에 합침"
-pio run
-git push
-```
+1. 왼쪽 아래 브랜치를 `feature/solenoid` 로 바꿉니다.
+2. 명령 팔레트 → **Git: Merge...** → `main` 을 고릅니다.
+3. **빌드를 다시 확인**하고(4-3) 왼쪽 아래 **동기화 아이콘(🔄)** 을 누릅니다.
 
-- `-m` 을 빼면 병합 커밋 메시지를 쓰는 편집기가 열립니다. 검은 편집기 화면(vim)이 뜨면 `Esc` → `:wq` → Enter 로 저장하고 닫습니다.
-- GitHub Desktop: 기능 브랜치에서 **Branch → Merge into current branch…** → `main` 을 고른 뒤 **Push origin** 을 누릅니다.
-- VS Code: 기능 브랜치에서 명령 팔레트 → **Git: Merge...** → `main` 을 고른 뒤 **Sync Changes**(또는 Push)를 누릅니다.
-- 어느 도구든 합친 뒤 빌드를 다시 확인합니다. 충돌이 나면 5-5 로 갑니다.
+충돌이 나면 5-5 로 갑니다. 터미널로 하려면 `git switch feature/solenoid` → `git merge main -m "main 최신 반영 - feature/solenoid 에 합침"` → `git push` 입니다.
 
 **rebase (익숙한 사람만)**
 
@@ -451,7 +314,6 @@ git push --force-with-lease
 3. **고치기**: 무엇을 남길지 정하고 `<<<<<<<`·`=======`·`>>>>>>>` 줄을 **모두 지운 뒤** 올바른 코드만 남깁니다. 남의 코드를 지워야 할 것 같으면 그 코드를 쓴 사람에게 먼저 묻습니다.
    - VS Code: 충돌 위에 뜨는 **Accept Current Change**·**Accept Incoming Change**·**Accept Both Changes**(둘 다)를 누릅니다. 또는 **Resolve in Merge Editor** 로 연 다음, 다 고쳤으면 **Complete Merge** 를 누릅니다.
      - merge 중에는 Current = 내 브랜치, Incoming = main 입니다. rebase 중에는 반대입니다.
-   - GitHub Desktop: 충돌 파일이 표시되면 VS Code 같은 편집기로 열어 위와 같이 고칩니다.
 4. **빌드 확인**: `pio run` 이 `[SUCCESS]` 여야 합니다. 충돌을 «글자상» 풀어도 코드가 깨질 수 있습니다.
 5. **담기**: `git add <파일>` 을 실행합니다(VS Code 는 **+ Stage Changes**).
 6. **마무리**
@@ -559,8 +421,8 @@ git push --force-with-lease
 3. 첫 줄은 **«[대상] [작업 요약] - [세부]»** 꼴로 씁니다.
 4. 여러 개를 나열할 때는 **가운뎃점(·)** 으로 잇습니다.
 5. 첫 줄은 한 줄로 끝냅니다. 더 설명할 게 있으면 본문을 따로 씁니다.
+   - VS Code: 메시지 칸에서 첫 줄을 쓰고 한 줄 띄운 뒤 본문을 씁니다.
    - 터미널: `git commit -m "첫 줄" -m "본문"`
-   - Desktop: Description 칸
 6. 한 커밋에는 한 가지 변경만 담습니다.
 7. git 이 자동으로 만드는 첫 줄(`Merge branch …`, `Revert "…"`)은 고치지 않아도 됩니다. 직접 쓰는 `-m` 메시지는 위 규칙을 따릅니다. 그래서 직접 병합할 때는 5-4 처럼 `-m` 을 줍니다.
 
@@ -585,7 +447,7 @@ git push --force-with-lease
 - **원인**: `origin` 이 내 포크가 아니라 원 저장소를 가리키고 있습니다. 읽기 권한이라 푸시가 거절됩니다.
 - **해결** (작업한 내용은 그대로 살립니다):
   1. 포크가 아직 없으면 2-2 로 먼저 만듭니다.
-  2. 그 저장소 폴더의 터미널에서 아래를 실행해 원격 이름을 바로잡습니다. Desktop·VS Code 사용자도 2-4 처럼 터미널을 열어서 하면 됩니다.
+  2. **Terminal → New Terminal** 로 터미널을 열고 아래를 실행해 원격 이름을 바로잡습니다.
 
      ```bash
      git remote -v
@@ -724,36 +586,20 @@ git push --force-with-lease
 
 ## 11. 참고한 공식 문서
 
-GitHub (2026-11-12 조회)
+**GitHub** (2026-11-12 조회)
 
-- 포크의 권한·가시성 (private 포크, 권한 회수 시 삭제, 소유자 열람): https://docs.github.com/en/pull-requests/reference/forks
-- 저장소 포크하기: https://docs.github.com/en/pull-requests/how-tos/work-with-forks/fork-a-repo
-- 포크 동기화 (Sync fork, `git fetch upstream`, `gh repo sync`): https://docs.github.com/en/pull-requests/how-tos/work-with-forks/syncing-a-fork
-- 포크에서 PR 만들기: https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/creating-a-pull-request-from-a-fork
-- 관리자의 PR 브랜치 편집 허용 (Allow edits from maintainers): https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork
-- 리뷰 요청하기: https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/requesting-a-pull-request-review
-- 조직 저장소 역할(Read·Triage·Write 가 할 수 있는 일): https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization
-- 코드 오너(CODEOWNERS) 제공 범위: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
-- 요금제별 기능: https://docs.github.com/en/get-started/learning-about-github/githubs-plans
-- 커밋 이메일 설정: https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address
-- 알림 설정(멘션·Watch): https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications
+- [포크의 권한·가시성](https://docs.github.com/en/pull-requests/reference/forks) — private 포크, 권한 회수 시 삭제, 소유자 열람
+- [저장소 포크하기 (한국어)](https://docs.github.com/ko/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)
+- [포크 동기화](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/syncing-a-fork) · [포크에서 PR 만들기](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/creating-a-pull-request-from-a-fork)
+- [관리자의 PR 브랜치 편집 허용](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork) · [리뷰 요청하기](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/requesting-a-pull-request-review)
+- [조직 저장소 역할](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization) · [요금제별 기능](https://docs.github.com/en/get-started/learning-about-github/githubs-plans) · [CODEOWNERS 제공 범위](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners)
+- [커밋 이메일 설정](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address) · [알림 설정](https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications)
 
-GitHub Desktop
+**VS Code** — 이 문서의 주 경로
 
-- 클론·포크 동작(How are you planning to use this fork?): https://docs.github.com/en/desktop/adding-and-cloning-repositories/cloning-and-forking-repositories-from-github-desktop
-- 브랜치 관리: https://docs.github.com/en/desktop/making-changes-in-a-branch/managing-branches-in-github-desktop
-- 커밋하기: https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop
-- 브랜치 동기화(Fetch·Pull·Push origin): https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/syncing-your-branch-in-github-desktop
-- Desktop 에서 PR 만들기: https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/creating-an-issue-or-pull-request-from-github-desktop
+- [소스 제어 개요](https://code.visualstudio.com/docs/sourcecontrol/overview) · [저장소·원격](https://code.visualstudio.com/docs/sourcecontrol/repos-remotes)
+- [브랜치](https://code.visualstudio.com/docs/sourcecontrol/branches-worktrees) · [충돌 해결](https://code.visualstudio.com/docs/sourcecontrol/merge-conflicts)
 
-GitHub CLI
+**다른 도구** (선택 — 4-9)
 
-- `gh repo fork`: https://cli.github.com/manual/gh_repo_fork
-- `gh repo sync`: https://cli.github.com/manual/gh_repo_sync
-- `gh pr create`: https://cli.github.com/manual/gh_pr_create
-
-VS Code
-
-- 저장소·원격(Clone, Add Remote, Fetch, Publish Branch): https://code.visualstudio.com/docs/sourcecontrol/repos-remotes
-- 브랜치(Create Branch, Merge, Delete Branch): https://code.visualstudio.com/docs/sourcecontrol/branches-worktrees
-- 충돌 해결(Accept Current/Incoming/Both, Merge Editor): https://code.visualstudio.com/docs/sourcecontrol/merge-conflicts
+- [GitHub CLI 매뉴얼](https://cli.github.com/manual/) · [GitHub Desktop 문서 (한국어)](https://docs.github.com/ko/desktop/overview/getting-started-with-github-desktop)
