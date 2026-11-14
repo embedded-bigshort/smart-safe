@@ -19,8 +19,13 @@ const PRIMARY_MQTT_WSS  = "https://sspi-mqtt.hwaserbit.kr/mqtt";
 const SECONDARY_HTTP_HOST = "https://sscloud.hwaserbit.kr";
 const SECONDARY_MQTT_WSS  = "https://sscloud-mqtt.hwaserbit.kr/mqtt";
 
-// 게이트웨이 인증용 내부 보안 시크릿 키
-const GATEWAY_SECRET = "bigshort-safe-secret-key-2026-v1";
+// 게이트웨이 인증용 내부 보안 시크릿 키 (워커 -> 라즈베리파이/클라우드 백엔드 전용)
+// Cloudflare Worker 대시보드의 Secret(GATEWAY_SECRET)이 있으면 그것을 우선 사용합니다.
+const DEFAULT_GATEWAY_SECRET = "723d4f56b5993fa3120f84c340f554f0046c32bedb6bf69513c506cd51d5dbc1";
+
+// [NEW] 외부 관리자 직접 제어 API (/cmd) 인증용 32바이트(256비트) 암호학적 난수 토큰
+// Cloudflare Worker 대시보드의 환경변수(CMD_AUTH_TOKEN)가 있으면 그것을 우선 사용합니다.
+const DEFAULT_CMD_AUTH_TOKEN = "0ce61e9972e04349297ece3518442be5dfc4692e51017e767381862e23f0da9c";
 
 // 디스코드 3초 제한을 지키기 위한 1순위 대기 상한 (1.2초)
 const PRIMARY_TIMEOUT_MS = 1200;
@@ -29,6 +34,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const upgradeHeader = request.headers.get("Upgrade");
+    const gatewaySecret = (env && env.GATEWAY_SECRET) ? env.GATEWAY_SECRET : DEFAULT_GATEWAY_SECRET;
 
     // =========================================================================
     // 0. 금고 단말(ESP32) WSS MQTT 단일 진입점 프록시 (wss://safe.hwaserbit.kr/mqtt)
@@ -102,7 +108,7 @@ export default {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-gateway-secret": GATEWAY_SECRET
+            "x-gateway-secret": gatewaySecret
           },
           body: rawBody,
           signal: controller.signal
@@ -129,7 +135,7 @@ export default {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "x-gateway-secret": GATEWAY_SECRET
+              "x-gateway-secret": gatewaySecret
             },
             body: rawBody,
             signal: AbortSignal.timeout(1200)
@@ -157,9 +163,35 @@ export default {
     }
 
     // =========================================================================
-    // 3. 범용 직접 제어 API (POST /cmd)
+    // 3. 범용 직접 제어 API (POST /cmd) - [보안 인증 필수]
     // =========================================================================
     if (url.pathname === "/cmd" && request.method === "POST") {
+      // [보안 인증 검증] Authorization: Bearer <token> 또는 x-api-key 확인
+      const expectedToken = (env && env.CMD_AUTH_TOKEN) ? env.CMD_AUTH_TOKEN : DEFAULT_CMD_AUTH_TOKEN;
+      const authHeader = request.headers.get("Authorization") || "";
+      const customKey = request.headers.get("x-api-key") || "";
+
+      let clientToken = "";
+      if (authHeader.toLowerCase().startsWith("bearer ")) {
+        clientToken = authHeader.slice(7).trim();
+      } else if (customKey) {
+        clientToken = customKey.trim();
+      }
+
+      // 유효한 토큰이 아니면 즉시 401 Unauthorized로 거부
+      if (!clientToken || clientToken !== expectedToken) {
+        return new Response(JSON.stringify({
+          error: "Unauthorized",
+          message: "유효한 관리자 인증 토큰(Bearer Token)이 필요합니다."
+        }, null, 2), {
+          status: 401,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "WWW-Authenticate": "Bearer realm=\"Safe Gateway Direct Control\""
+          }
+        });
+      }
+
       const rawBody = await request.text();
 
       // [1순위 시도]
@@ -171,7 +203,7 @@ export default {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-gateway-secret": GATEWAY_SECRET
+            "x-gateway-secret": gatewaySecret
           },
           body: rawBody,
           signal: controller.signal
@@ -195,7 +227,7 @@ export default {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-gateway-secret": GATEWAY_SECRET
+            "x-gateway-secret": gatewaySecret
           },
           body: rawBody,
           signal: AbortSignal.timeout(1200)

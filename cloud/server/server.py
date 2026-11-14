@@ -21,32 +21,60 @@ from datetime import datetime
 import paho.mqtt.client as paho_mqtt
 import paho.mqtt.publish as publish
 
+# .env 파일이 존재하면 환경변수로 자동 로드 (외부 패키지 없이 경량 처리)
+_env_file = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(_env_file):
+    try:
+        with open(_env_file, "r", encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith("#") and "=" in _line:
+                    _k, _v = _line.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip())
+    except Exception as _e:
+        print(f"[WARN] .env 로드 실패: {_e}")
+
 PORT = int(os.environ.get("PORT", "8000"))
 MQTT_HOST = os.environ.get("MQTT_HOST", "sscloud-mosquitto")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 TOPIC_CMD = "safe/cmd"
 ROLE = os.environ.get("ROLE", "secondary-cloud")
 NODE_NAME = os.environ.get("NODE_NAME", "racknerd-sscloud")
-GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "bigshort-safe-secret-key-2026-v1")
+GATEWAY_SECRET = os.environ.get("GATEWAY_SECRET", "723d4f56b5993fa3120f84c340f554f0046c32bedb6bf69513c506cd51d5dbc1")
 REMOTE_WSS_HOST = "sspi-mqtt.hwaserbit.kr"
 
-# 브로커 인증용 백엔드 계정 정보 (방어선 1)
-MQTT_USER = os.environ.get("MQTT_USER", "sspi_backend_server")
+# 브로커 인증용 백엔드 계정 정보 (방어선 1 - 클라우드 핫스페어 전용 계정)
+MQTT_USER = os.environ.get("MQTT_USER", "sscloud_backend_server")
 MQTT_PASS = os.environ.get("MQTT_PASS", "tok_srv_1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e")
 
-# 페이로드 무결성 및 리플레이 공격 방어용 비밀키 (방어선 2)
-HMAC_SECRET = os.environ.get("HMAC_SECRET", "sspi-payload-secret-hmac-key-2026-v1")
+# 페이로드 무결성 및 리플레이 공격 방어용 시스템 마스터 키 (KDF 파생 원본)
+HMAC_MASTER_KEY = os.environ.get("HMAC_MASTER_KEY", os.environ.get("HMAC_SECRET", "a7391e90b7587b761df5f33f264954c4c6ea2a105b2fe58a8f6ffac84789b399"))
 
-def create_signed_payload(cmd, source, extra=None):
-    """타임스탬프와 8자리 난수(Nonce)를 조합해 HMAC-SHA256 디지털 서명 날인"""
+# 실물 ESP32 단말 하드웨어 eFuse 실측 식별 정보
+DEFAULT_TARGET_MAC = os.environ.get("DEFAULT_TARGET_MAC", "b0:cb:d8:e2:dc:70")
+DEFAULT_TARGET_DSN = os.environ.get("DEFAULT_TARGET_DSN", "SSPI-SAFE-E2DC70")
+
+def derive_device_hmac_key(master_key: str, device_mac: str) -> str:
+    """마스터 키와 금고 하드웨어 MAC 주소를 결합해 해당 금고만의 64자리 전용 서명키 도출 (KDF)"""
+    seed = f"{master_key}:{device_mac.lower()}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+def create_signed_payload(cmd, source, extra=None, target_mac=None, target_dsn=None):
+    """타임스탬프, 8자리 논스, 동적 KDF 유도 서명을 결합해 무결성 패킷 생성"""
     timestamp = int(time.time())
     nonce = secrets.token_hex(4)
     msg_to_sign = f"{cmd}:{timestamp}:{nonce}"
-    sig = hmac.new(HMAC_SECRET.encode("utf-8"), msg_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    mac = target_mac or DEFAULT_TARGET_MAC
+    dsn = target_dsn or DEFAULT_TARGET_DSN
+
+    # 타겟 단말의 MAC 주소에 결속된 고유 서명키 동적 유도
+    device_hmac_key = derive_device_hmac_key(HMAC_MASTER_KEY, mac)
+    sig = hmac.new(device_hmac_key.encode("utf-8"), msg_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
     
     payload = {
         "cmd": cmd,
-        "device": "SSPI-SAFE-2026-01",
+        "device": dsn,
         "timestamp": timestamp,
         "nonce": nonce,
         "sig": sig,
@@ -134,8 +162,8 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
             req_data = {}
 
         if self.path == "/cmd":
-            action = req_data.get("action", "UNKNOWN")
-            payload = create_signed_payload(action, req_data.get("source", "api"), {"failover_active": True, "raw": req_data})
+            action = req_data.get("action", req_data.get("cmd", "UNKNOWN"))
+            payload = create_signed_payload(action, req_data.get("source", "api"), extra={"failover_active": True, "raw": req_data})
             success = publish_mqtt(TOPIC_CMD, json.dumps(payload))
             if success:
                 self._send_json(200, {
@@ -164,7 +192,7 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
                     action = "STATUS"
 
                 user_name = req_data.get("member", {}).get("user", {}).get("username", "unknown")
-                payload = create_signed_payload(action, "discord", {"user": user_name, "failover_active": True})
+                payload = create_signed_payload(action, "discord", extra={"user": user_name, "failover_active": True})
                 publish_mqtt(TOPIC_CMD, json.dumps(payload))
 
                 response_text = f"☁️ **[클라우드 백업 노드]** 금고 명령 `{action}`을 전송했습니다. (🚨 온프레미스 장애 감지 $\\rightarrow$ 클라우드 핫스페어로 자동 전환됨)"

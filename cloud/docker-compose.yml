@@ -40,6 +40,13 @@ services:
       - MQTT_PORT=1883
       - ROLE=secondary-cloud
       - NODE_NAME=racknerd-sscloud
+      - GATEWAY_SECRET=${GATEWAY_SECRET}
+      - HMAC_MASTER_KEY=${HMAC_MASTER_KEY}
+      - HMAC_SECRET=${HMAC_SECRET}
+      - DEFAULT_TARGET_MAC=${DEFAULT_TARGET_MAC}
+      - DEFAULT_TARGET_DSN=${DEFAULT_TARGET_DSN}
+      - MQTT_USER=${MQTT_USER}
+      - MQTT_PASS=${MQTT_PASS}
     depends_on:
       - sscloud-mosquitto
     networks:

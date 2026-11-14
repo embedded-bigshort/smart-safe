@@ -1,4 +1,4 @@
-name = "sspi-safe-gateway"
+name = "ss-gateway"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
 

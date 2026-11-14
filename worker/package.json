@@ -1,5 +1,5 @@
 {
-  "name": "sspi-safe-gateway",
+  "name": "ss-gateway",
   "version": "1.0.0",
   "description": "Cloudflare Failover Gateway for SSPI Smart Safe",
   "main": "src/index.js",
