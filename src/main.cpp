@@ -8,6 +8,7 @@
 #include <time.h>             // NTP 시간 동기화
 #include "mbedtls/md.h"       // HMAC-SHA256 디지털 서명 검증
 #include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
+#include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
 
 // ==========================================
 // 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
@@ -20,13 +21,53 @@
 // 단일 FQDN WSS 엔드포인트 (Cloudflare Gateway Worker가 온프레미스/클라우드 페일오버 자동 중계)
 const char* MQTT_URI = "wss://safe.hwaserbit.kr/mqtt";
 
-// 방어선 1: 기기 고유 DSN 및 비밀번호
-const char* DEVICE_DSN = "SSPI-SAFE-2026-01";
-const char* MQTT_USER  = "SSPI-SAFE-2026-01";
+// 방어선 1: 기기 고유 DSN 및 비밀번호 (부팅 시 eFuse MAC으로 동적 생성됨)
+char DEVICE_DSN[32] = "SSPI-SAFE-UNKNOWN";
+char MQTT_USER[32]  = "SSPI-SAFE-UNKNOWN";
 const char* MQTT_PASS  = "tok_safe_9f8a3c2e7b1d4e0a8f5c6b7a8d9e0f1a";
 
-// 방어선 2: 명령 무결성 및 리플레이 공격 방어용 비밀키
-const char* HMAC_SECRET = "sspi-payload-secret-hmac-key-2026-v1";
+// 방어선 2: 명령 무결성 및 리플레이 공격 방어용 시스템 마스터 키 (KDF 파생 원본)
+const char* HMAC_MASTER_KEY = "a7391e90b7587b761df5f33f264954c4c6ea2a105b2fe58a8f6ffac84789b399";
+
+// 런타임에 동적으로 유도될 금고 전용 고유 서명키 버퍼 (64자리 16진수 문자열 + NULL)
+char DERIVED_HMAC_KEY[65] = {0};
+
+// eFuse 고유 MAC 주소 기반 DSN 동적 명명 및 KDF 서명키 파생 함수
+void initDeviceIdentity() {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+
+    char macStr[18];
+    snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    // MAC 주소 뒤 3바이트(대문자)로 고유 DSN 생성 (예: SSPI-SAFE-E2DC70)
+    snprintf(DEVICE_DSN, sizeof(DEVICE_DSN), "SSPI-SAFE-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    strncpy(MQTT_USER, DEVICE_DSN, sizeof(MQTT_USER));
+
+    // KDF 연산: SHA256(HMAC_MASTER_KEY + ":" + macStr)
+    char seed[128];
+    snprintf(seed, sizeof(seed), "%s:%s", HMAC_MASTER_KEY, macStr);
+
+    byte hashResult[32];
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+    mbedtls_md_starts(&ctx);
+    mbedtls_md_update(&ctx, (const unsigned char*)seed, strlen(seed));
+    mbedtls_md_finish(&ctx, hashResult);
+    mbedtls_md_free(&ctx);
+
+    for (int i = 0; i < 32; i++) {
+        sprintf(&DERIVED_HMAC_KEY[i * 2], "%02x", (unsigned int)hashResult[i]);
+    }
+    DERIVED_HMAC_KEY[64] = '\0';
+
+    Serial.println("\n[하드웨어 식별 & KDF 보안 유도]");
+    Serial.printf(" - eFuse Base MAC : %s\n", macStr);
+    Serial.printf(" - 동적 DSN / ID  : %s\n", DEVICE_DSN);
+    Serial.printf(" - 파생 고유서명키: %s\n", DERIVED_HMAC_KEY);
+}
 
 // Cloudflare safe.hwaserbit.kr 신뢰 체인 (GTS Root R4 + ISRG Root X1 + GlobalSign Root CA)
 const char* CA_CERT_PEM = 
@@ -144,7 +185,7 @@ bool verifyHmacSha256(const char* cmd, long timestamp, const char* nonce, const 
 
     mbedtls_md_init(&ctx);
     mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(md_type), 1);
-    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)HMAC_SECRET, strlen(HMAC_SECRET));
+    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)DERIVED_HMAC_KEY, strlen(DERIVED_HMAC_KEY));
     mbedtls_md_hmac_update(&ctx, (const unsigned char*)msgToSign, strlen(msgToSign));
     mbedtls_md_hmac_finish(&ctx, hmacResult);
     mbedtls_md_free(&ctx);
@@ -266,6 +307,9 @@ void processIncomingCommand(const char* jsonStr) {
 void setup() {
     Serial.begin(115200);
     delay(1000);
+
+    // [하드웨어 식별] eFuse 공장 MAC 읽기 및 DSN / 동적 KDF 서명키 초기화
+    initDeviceIdentity();
 
     Serial.println("\n==================================================");
     Serial.println("  스마트 금고 (SSPI) ESP32 Firmware - BigShort");
@@ -420,8 +464,12 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
             Serial.printf("[MQTT] %s 토픽 구독 요청 완료\n", TOPIC_CMD);
 
             // 온라인 상태 retain 발행 (QoS 1, retain 1)
-            esp_mqtt_client_publish(client, TOPIC_STATUS, "{\"device\":\"SSPI-SAFE-2026-01\",\"state\":\"ONLINE\"}", 0, 1, 1);
-            Serial.printf("[MQTT] %s 온라인 상태 발행 완료 (retain=1)\n", TOPIC_STATUS);
+            {
+                char onlineMsg[128];
+                snprintf(onlineMsg, sizeof(onlineMsg), "{\"device\":\"%s\",\"state\":\"ONLINE\"}", DEVICE_DSN);
+                esp_mqtt_client_publish(client, TOPIC_STATUS, onlineMsg, 0, 1, 1);
+                Serial.printf("[MQTT] %s 온라인 상태 발행 완료: %s\n", TOPIC_STATUS, onlineMsg);
+            }
             break;
 
         case MQTT_EVENT_DISCONNECTED:
@@ -481,6 +529,9 @@ void initMqtt() {
         mqttCmdQueue = xQueueCreate(4, sizeof(MqttCommandMsg));
     }
 
+    static char s_lwt_msg[128];
+    snprintf(s_lwt_msg, sizeof(s_lwt_msg), "{\"device\":\"%s\",\"state\":\"OFFLINE\"}", DEVICE_DSN);
+
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.uri = MQTT_URI;
     mqtt_cfg.client_id = DEVICE_DSN;
@@ -489,7 +540,7 @@ void initMqtt() {
     mqtt_cfg.cert_pem = CA_CERT_PEM;
     mqtt_cfg.keepalive = 30;
     mqtt_cfg.lwt_topic = TOPIC_STATUS;
-    mqtt_cfg.lwt_msg = "{\"device\":\"SSPI-SAFE-2026-01\",\"state\":\"OFFLINE\"}";
+    mqtt_cfg.lwt_msg = s_lwt_msg;
     mqtt_cfg.lwt_qos = 1;
     mqtt_cfg.lwt_retain = 1;
     mqtt_cfg.event_handle = mqttEventHandler;
