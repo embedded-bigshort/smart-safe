@@ -4,4 +4,8 @@
 *.pyc
 __pycache__/
 .env
+*.env
+.dev.vars
+node_modules/
+dist/
 
