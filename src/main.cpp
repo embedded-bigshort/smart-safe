@@ -174,6 +174,12 @@ int pendingDropped = 0; // 칸이 넘쳐 버린 개수 (다음 접속 때 알린
 // 강제 개방 경보를 재부팅(전원 끊김) 뒤에도 유지하기 위한 NVS 저장소
 Preferences alarmStore;
 
+// Wi-Fi 상태 — 포털을 loop() 에서 처리하려고 전역으로 둔다
+WiFiManager wifiManager;
+bool networkStarted = false;              // OTA·NTP·MQTT 를 시작했는지 (Wi-Fi 가 처음 붙을 때 한 번)
+unsigned long lastWifiRetryMs = 0;
+const unsigned long WIFI_RETRY_MS = 30000; // Wi-Fi 가 끊겨 있을 때 저장된 네트워크 재시도 간격
+
 struct MqttCommandMsg {
     char payload[512];
 };
@@ -261,6 +267,7 @@ void initNTP();
 void initMqtt();
 void processIncomingCommand(const char* jsonStr);
 void flushPendingAndSync();
+void startNetworkServices(bool atBoot);
 const char* stateCode(SafeState s);
 // ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
@@ -375,31 +382,14 @@ void setup() {
         publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
     }
 
-    // 1. WiFiManager 웹 설정 포털을 통한 Wi-Fi 연결
+    // 1. WiFiManager 로 Wi-Fi 연결 — 실패해도 재부팅하지 않는다 (금고는 통신과 무관하게 동작해야 한다)
+    //    붙지 않으면 설정 포털을 뒤에서 열어 두고, loop() 가 저장된 Wi-Fi 를 주기적으로 다시 시도한다
     setupWiFiManager();
 
-    // 2. ArduinoOTA 초기화 (무선 업로드 대기)
-    setupOTA();
-
-    // 3. NTP 시간 동기화 대기 (TLS 인증서 검증 필수 요건)
-    initNTP();
-    Serial.println("[NTP] 시간 동기화 대기 중...");
-    time_t now = 0;
-    int retry = 0;
-    while (now < 1700000000 && retry < 30) {
-        delay(500);
-        now = time(nullptr);
-        Serial.print(".");
-        retry++;
+    // 2. Wi-Fi 가 붙었으면 네트워크 기능(OTA·NTP·MQTT) 시작 — 안 붙었으면 loop() 에서 붙는 순간 시작
+    if (WiFi.status() == WL_CONNECTED) {
+        startNetworkServices(true);
     }
-    if (now >= 1700000000) {
-        Serial.printf("\n[NTP] 시간 동기화 완료! 현재 Unix 타임스탬프: %ld\n", (long)now);
-    } else {
-        Serial.println("\n[NTP] 15초 안에 시간을 못 맞췄습니다 — 맞춰질 때까지 원격 명령만 거부하고 로컬 동작은 그대로 합니다");
-    }
-
-    // 4. 단일 WSS MQTT 클라이언트 초기화 및 기동 (esp-mqtt SNI 시험)
-    initMqtt();
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
     while (Serial.available() > 0) {
@@ -422,8 +412,23 @@ void loop() {
         flushPendingAndSync();
     }
 
-    // 1. ArduinoOTA 무선 업로드 핸들러
-    ArduinoOTA.handle();
+    // 0-2. Wi-Fi: 설정 포털 처리, 끊겨 있으면 30초마다 저장된 Wi-Fi 재시도, 처음 붙는 순간 네트워크 기능 시작
+    wifiManager.process();
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!networkStarted) {
+            Serial.printf("[WiFi] 연결됨 (IP %s) — 네트워크 기능을 시작합니다\n", WiFi.localIP().toString().c_str());
+            startNetworkServices(false);
+        }
+    } else if (!wifiManager.getConfigPortalActive() && millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
+        lastWifiRetryMs = millis();
+        Serial.println("[WiFi] 연결 안 됨 — 저장된 Wi-Fi 로 다시 시도합니다 (금고 로컬 동작은 계속)");
+        WiFi.begin();
+    }
+
+    // 1. ArduinoOTA 무선 업로드 핸들러 (네트워크 기능이 시작된 뒤에만)
+    if (networkStarted) {
+        ArduinoOTA.handle();
+    }
 
     // 2. 시리얼 가상 테스트 명령어 입력 처리
     handleSerialMockInput();
@@ -462,20 +467,45 @@ void loop() {
 // 9. 부속 모듈 구현 (WiFi, OTA, NTP, MQTT)
 // ==========================================
 void setupWiFiManager() {
-    WiFiManager wm;
-    wm.setConfigPortalTimeout(180);
+    // 포털을 «막지 않는» 방식으로 연다 — 예전에는 붙을 때까지 180초 동안 멈췄다가 실패하면 재부팅해서,
+    // Wi-Fi 가 없으면 금고가 아무 동작도 못 하고 재부팅만 되풀이했다 (구조안 «통신과 무관한 동작»과 어긋남)
+    wifiManager.setConfigPortalBlocking(false);
+    wifiManager.setConfigPortalTimeout(180);
+    wifiManager.setConnectTimeout(10);   // 저장된 Wi-Fi 시도는 10초까지만 기다린다 (부팅이 오래 멈추지 않게)
 
     Serial.println("[WiFi] 저장된 네트워크에 연결 시도 중...");
-    bool connected = wm.autoConnect("SSPI-SmartSafe-AP");
-
-    if (!connected) {
-        Serial.println("\n[WiFi] 연결 실패 또는 웹 설정 타임아웃! 재부팅합니다...");
-        delay(2000);
-        ESP.restart();
+    if (wifiManager.autoConnect("SSPI-SmartSafe-AP")) {
+        Serial.println("\n[WiFi] 연결 성공!");
+        Serial.printf("[WiFi] 할당된 IP: %s\n", WiFi.localIP().toString().c_str());
+    } else {
+        Serial.println("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 포털 SSPI-SmartSafe-AP 180초 열림, 이후 30초마다 저장된 Wi-Fi 재시도)");
     }
+}
 
-    Serial.println("\n[WiFi] 연결 성공!");
-    Serial.printf("[WiFi] 할당된 IP: %s\n", WiFi.localIP().toString().c_str());
+// Wi-Fi 가 처음 붙었을 때 한 번만: mDNS·OTA·NTP·MQTT 를 시작한다
+// atBoot = 부팅 직후 바로 붙은 경우 — 그때만 NTP 를 최대 15초 기다린다 (늦게 붙으면 기다리지 않고,
+// 시간이 맞춰지기 전 TLS 실패는 esp-mqtt 가 재접속으로 넘긴다)
+void startNetworkServices(bool atBoot) {
+    networkStarted = true;
+    setupOTA();
+    initNTP();
+    if (atBoot) {
+        Serial.println("[NTP] 시간 동기화 대기 중...");
+        time_t now = 0;
+        int retry = 0;
+        while (now < 1700000000 && retry < 30) {
+            delay(500);
+            now = time(nullptr);
+            Serial.print(".");
+            retry++;
+        }
+        if (now >= 1700000000) {
+            Serial.printf("\n[NTP] 시간 동기화 완료! 현재 Unix 타임스탬프: %ld\n", (long)now);
+        } else {
+            Serial.println("\n[NTP] 15초 안에 시간을 못 맞췄습니다 — 맞춰질 때까지 원격 명령만 거부하고 로컬 동작은 그대로 합니다");
+        }
+    }
+    initMqtt();
 }
 
 void setupOTA() {
@@ -483,9 +513,14 @@ void setupOTA() {
         Serial.println("[mDNS] ss-esp32.local 활성화 완료");
     }
 
+#ifndef SECRET_OTA_PASSWORD
+    // src/.env 에 OTA_PASSWORD 가 없으면 비밀번호 없는 OTA 가 열리지 않게 아예 켜지 않는다
+    Serial.println("[OTA] src/.env 에 OTA_PASSWORD 가 없어 무선 업로드를 켜지 않습니다 (USB 업로드만)");
+    return;
+#else
     ArduinoOTA.setPort(3232);
     ArduinoOTA.setHostname("ss-esp32");
-    ArduinoOTA.setPassword("sspi1234");
+    ArduinoOTA.setPassword(SECRET_OTA_PASSWORD);   // 값은 빌드 때 src/.env 에서 (scripts/load_firmware_secrets.py)
 
     ArduinoOTA
         .onStart([]() {
@@ -505,6 +540,7 @@ void setupOTA() {
 
     ArduinoOTA.begin();
     Serial.println("[OTA] ArduinoOTA 준비 완료 (ss-esp32.local:3232)");
+#endif
 }
 
 void initNTP() {
