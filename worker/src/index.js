@@ -19,13 +19,28 @@ const PRIMARY_MQTT_WSS  = "https://sspi-mqtt.hwaserbit.kr/mqtt";
 const SECONDARY_HTTP_HOST = "https://sscloud.hwaserbit.kr";
 const SECONDARY_MQTT_WSS  = "https://sscloud-mqtt.hwaserbit.kr/mqtt";
 
-// 게이트웨이 인증용 내부 보안 시크릿 키 (워커 -> 라즈베리파이/클라우드 백엔드 전용)
-// Cloudflare Worker 대시보드의 Secret(GATEWAY_SECRET)이 있으면 그것을 우선 사용합니다.
-// const DEFAULT_GATEWAY_SECRET = "키 값은 설명대로 격리하여 따로 등록";
-
-// 외부 관리자 직접 제어 API (/cmd) 인증용 32바이트(256비트) 암호학적 난수 토큰
-// Cloudflare Worker 대시보드의 환경변수(CMD_AUTH_TOKEN)가 있으면 그것을 우선 사용합니다.
-// const DEFAULT_CMD_AUTH_TOKEN = "키 값은 설명대로 안전하게 따로 등록";
+// ============================================================================
+// 비밀값 2개 — 소스가 아니라 Cloudflare 대시보드에만 등록한다 (2026-11-15 이관)
+// ----------------------------------------------------------------------------
+// 예전에는 아래 두 값이 이 파일에도 기본값(DEFAULT_GATEWAY_SECRET · DEFAULT_CMD_AUTH_TOKEN)으로
+// 적혀 있어서, 대시보드 값이 없으면 소스의 값이 대신 쓰였다. 지금은 소스에서 값과 상수를 모두 지웠고,
+// 워커는 대시보드에 등록된 Secret 만 읽는다 (코드에서는 env.GATEWAY_SECRET · env.CMD_AUTH_TOKEN).
+// → 이 파일에 값을 다시 적지 않는다. 값이 바뀌어도 소스는 고치지 않고 대시보드만 고친다.
+//
+//   이름            쓰임                                                같은 값을 둬야 하는 곳
+//   GATEWAY_SECRET  워커 → 백엔드 요청에 붙이는 x-gateway-secret 헤더    rpi/.env · cloud/.env 의 GATEWAY_SECRET
+//                   (백엔드는 이 헤더가 없거나 다르면 403 으로 막는다)
+//   CMD_AUTH_TOKEN  관리자 POST /cmd 의 Bearer 토큰 (워커에서만 검사)    없음 — 워커 대시보드에만
+//
+// 등록 위치 : Cloudflare 대시보드 → Workers & Pages → ss-gateway → Settings → Variables and Secrets
+//             종류 = 비밀(Secret), 환경 = 프로덕션. 화면 순서는 docs/environment-setup-guide.md §4
+// 값 받는 곳: 관리자에게 따로 받는다. 맥 로컬 참고본은 git 에 안 올라가는 worker/.env (형식 = worker/.env.example)
+// 등록이 빠지면: /cmd · /interactions 는 «비밀값 미등록» 503 으로 막힌다 (아래 missingSecretResponse).
+//               헬스체크 · 금고 WSS 접속은 이 값을 쓰지 않아 그대로 동작한다.
+// 값을 바꿀 때: GATEWAY_SECRET 은 대시보드와 두 서버 .env 를 같은 값으로 함께 바꾸고 두 서버를 재시작한다.
+//              CMD_AUTH_TOKEN 은 대시보드만 바꾸면 된다. 대시보드에서는 «변수 추가 및 배포» 까지 눌러야
+//              반영된다 (가이드 §4 ⑤ — 소스 코드를 다시 올릴 필요는 없다).
+// ============================================================================
 
 // 디스코드 3초 제한을 지키기 위한 1순위 대기 상한 (1.2초)
 const PRIMARY_TIMEOUT_MS = 1200;
