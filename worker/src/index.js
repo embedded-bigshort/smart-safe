@@ -21,11 +21,11 @@ const SECONDARY_MQTT_WSS  = "https://sscloud-mqtt.hwaserbit.kr/mqtt";
 
 // 게이트웨이 인증용 내부 보안 시크릿 키 (워커 -> 라즈베리파이/클라우드 백엔드 전용)
 // Cloudflare Worker 대시보드의 Secret(GATEWAY_SECRET)이 있으면 그것을 우선 사용합니다.
-// const DEFAULT_GATEWAY_SECRET = "소스 기본값 없음 — 대시보드 Secret GATEWAY_SECRET 에만 등록 (값은 두 서버 .env 의 GATEWAY_SECRET 과 같게)";
+// const DEFAULT_GATEWAY_SECRET = "클라우드 플레어 워커 대시보드의 비밀값 등록으로 이관 [2026-11-13] (Secret GATEWAY_SECRET)";
 
 // 외부 관리자 직접 제어 API (/cmd) 인증용 32바이트(256비트) 암호학적 난수 토큰
 // Cloudflare Worker 대시보드의 환경변수(CMD_AUTH_TOKEN)가 있으면 그것을 우선 사용합니다.
-// const DEFAULT_CMD_AUTH_TOKEN = "소스 기본값 없음 — 대시보드 Secret CMD_AUTH_TOKEN 에만 등록 (관리자만 보관)";
+// const DEFAULT_CMD_AUTH_TOKEN = "클라우드 플레어 워커 대시보드의 비밀값 등록으로 이관 [2026-11-13] (Secret CMD_AUTH_TOKEN)";
 
 // 디스코드 3초 제한을 지키기 위한 1순위 대기 상한 (1.2초)
 const PRIMARY_TIMEOUT_MS = 1200;
