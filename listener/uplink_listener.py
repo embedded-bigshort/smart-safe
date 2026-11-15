@@ -108,7 +108,8 @@ class DeviceState:
         self.active_broker = None     # 가장 최근에 실시간 ONLINE·이벤트를 보낸 브로커
         self.online = None            # True/False/None(모름)
         self.state = None             # 마지막으로 안 금고 상태 코드 (LOCKED 등)
-        self.offline_since = None     # 그 브로커에서 OFFLINE 을 받은 시각 (유예 중)
+        self.offline_since = None     # 그 브로커에서 OFFLINE 을 받은 시각 (유예 중, time.monotonic 기준)
+        self.offline_broker = None    # 그 OFFLINE 을 보낸 브로커
         self.offline_warned = False   # 유예를 넘겨 WARN 을 올렸는지
         self.last_alert_at = 0.0
 
@@ -128,23 +129,24 @@ def trigger_emergency_alert(device, state, detail, level="ALERT"):
     """경보 훅 자리. 디스코드 연동이 보류 중이라 지금은 기록만 한다 (쿨다운 ALERT_COOLDOWN_SEC).
     level 은 경보를 부른 사건의 등급을 그대로 따른다 (끊김 = WARN, 강제 개방 = ALERT)."""
     d = _dev(device)
-    if time.time() - d.last_alert_at < ALERT_COOLDOWN_SEC:
+    if d.last_alert_at and time.monotonic() - d.last_alert_at < ALERT_COOLDOWN_SEC:
         record("INFO", device, "경보 훅 쿨다운 중 — 이번 건은 발송 생략", state=state)
         return
-    d.last_alert_at = time.time()
+    d.last_alert_at = time.monotonic()
     record(level, device, "경보 훅 호출 (디스코드 연동 보류 중 — 발송 없이 기록만)", state=state, detail=detail)
 
 
 def _mark_live(d, device, broker):
     """이 브로커에서 실시간 신호가 왔다 = 금고가 지금 여기 붙어 있다."""
     if d.offline_warned:
-        gap = int(time.time() - d.offline_since) if d.offline_since else None
+        gap = int(time.monotonic() - d.offline_since) if d.offline_since else None
         record("INFO", device, f"연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=gap)
     elif d.active_broker and d.active_broker != broker:
         record("INFO", device, f"브로커 전환 {d.active_broker} → {broker}", broker=broker)
     d.active_broker = broker
     d.online = True
     d.offline_since = None
+    d.offline_broker = None
     d.offline_warned = False
 
 
@@ -154,9 +156,17 @@ def on_status(broker, payload, retained):
     with _lock:
         d = _dev(device)
         if retained:
-            # 구독 시작 때 받는 마지막 값 — 시작 값으로만 쓴다 (판정·경보에 안 씀)
-            if d.online is None and state == "ONLINE":
-                d.online, d.active_broker = True, broker
+            # 구독 시작 때 받는 마지막 값 — 시작 값으로만 쓴다 (경보를 «올리는» 데는 안 쓴다)
+            if state == "ONLINE":
+                if d.online is None:
+                    d.online, d.active_broker = True, broker
+                elif d.online is False and d.offline_broker and d.offline_broker != broker and not d.offline_warned:
+                    # 다른 브로커가 OFFLINE 을 냈어도, 이 브로커에는 금고가 ONLINE 으로 남아 있다
+                    # (리스너가 막 다시 붙어 옛 OFFLINE 을 늦게 받은 경우 등) → 유예를 취소한다
+                    d.online, d.active_broker = True, broker
+                    d.offline_since, d.offline_broker = None, None
+                    record("INFO", device, f"{broker} 의 retained ONLINE 으로 OFFLINE 유예 취소", broker=broker, retained=True)
+                    return
             record("INFO", device, f"시작 값(retained) {state}", broker=broker, retained=True)
             return
         if state == "ONLINE":
@@ -168,7 +178,8 @@ def on_status(broker, payload, retained):
                 record("INFO", device, f"옛 브로커의 늦은 OFFLINE — 무시 (지금 브로커 {d.active_broker})", broker=broker)
                 return
             d.online = False
-            d.offline_since = time.time()
+            d.offline_since = time.monotonic()
+            d.offline_broker = broker
             d.offline_warned = False
             record("INFO", device, f"OFFLINE 수신 — {OFFLINE_GRACE_SEC}초 동안 다시 붙는지 지켜봄", broker=broker)
         else:
@@ -190,6 +201,10 @@ def on_event(broker, payload, raw, retained):
         d.state = state
         common = dict(broker=broker, detail=detail, uptime=payload.get("uptime"),
                       device_ts=payload.get("ts"), queued=payload.get("queued", False))
+        ts = payload.get("ts")
+        if isinstance(ts, (int, float)) and time.time() - ts > 30:
+            # 금고에서 일어난 지 30초 넘게 지나 도착함 — 이 줄의 시각은 «받은 시각» 이다
+            common["late_sec"] = int(time.time() - ts)
         if state == "FORCED_ENTRY_ALARM":
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
@@ -210,10 +225,10 @@ def offline_watch():
         with _lock:
             for device, d in _devices.items():
                 if d.online is False and d.offline_since and not d.offline_warned \
-                        and time.time() - d.offline_since >= OFFLINE_GRACE_SEC:
+                        and time.monotonic() - d.offline_since >= OFFLINE_GRACE_SEC:
                     d.offline_warned = True
                     record("WARN", device, f"금고 연결 끊김 — {OFFLINE_GRACE_SEC}초 동안 어느 브로커에서도 ONLINE 없음",
-                           broker=d.active_broker, offline_sec=int(time.time() - d.offline_since))
+                           broker=d.active_broker, offline_sec=int(time.monotonic() - d.offline_since))
                     trigger_emergency_alert(device, "OFFLINE", "no ONLINE within grace", level="WARN")
 
 
