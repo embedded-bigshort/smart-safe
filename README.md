@@ -8,86 +8,116 @@
 
 ## 📌 프로젝트 소개
 
-물리적 강제 개방 및 단전 시에도 잠김 상태를 유지(Fail-Secure)하며, 네트워크가 단절되어도 로컬 인증(키패드/지문)으로 독립 동작하는 **상용 IoT 수준의 고신뢰성 스마트 금고 시스템**입니다.  
+임베디드 강의 기말 프로젝트로, ESP32 로 만든 금고가 **요즘 상용 IoT 기기가 통신하는 방식을 비슷하게 흉내 내 보는 것**을 목표로 삼았습니다.  
+사용자는 금고에 Wi-Fi 만 연결하고, 금고는 제조사(우리 팀)가 정해 둔 도메인 하나(`safe.hwaserbit.kr`)로만 서버와 통신하도록 해 보았습니다.
 
-특히 원격 제어망의 통신 장애나 정전 시, 온프레미스 라즈베리파이 메인 서버에서 클라우드 핫스페어 노드로 1.2초 만에 무중단 자동 우회되는 **이중화 페일오버(Failover) 게이트웨이**와, 명령 위조 및 리플레이 공격을 원천 차단하는 **2중 보안 체계(계정 통제 + HMAC-SHA256 디지털 서명)**를 갖추고 있습니다.
+이번 프로젝트에서 특히 시도해 본 것은 아래 세 가지입니다.
 
----
+- **서버 이중화(페일오버)** — 집에 둔 라즈베리파이(1순위)가 꺼져도 클라우드 VPS(2순위)로 넘어가서, 금고 제어와 경보 기록이 이어지도록 해 보았습니다.
+- **2중 보안** — 브로커 계정·토픽 권한(ACL)으로 «누가 무엇을 쓸 수 있는지» 를 나누고, 명령에는 HMAC-SHA256 서명·시각·일회 번호를 붙여 위조나 재전송을 막는 것을 지향했습니다.
+- **금고 이벤트 수신(리스너)** — 금고가 보내는 강제 개방·연결 끊김을 서버가 받아 기록하고 경보 등급으로 올리는 부분을 만들어 보았습니다.
 
-## 🏗 시스템 아키텍처
-
-단일 진입점(`safe.hwaserbit.kr`)을 통해 ESP32 단말과 관리자(디스코드 봇)가 복잡한 내부 인프라 주소 변경 없이 상시 연결을 유지합니다.
-
-```
-[Discord Bot / 관리자] 
-     ↕ (HTTP Interactions / API)
-[Cloudflare Serverless Gateway] (safe.hwaserbit.kr)
-     │ - 1.2초 타임아웃 감시 및 페일오버
-     │ - 단일 진입점 WSS 프록시 (/mqtt)
-     │ - 게이트웨이 전용 보안 헤더 검증
-     │
-     ├─ [1순위] 온프레미스 라즈베리파이 4 (sspi.hwaserbit.kr)
-     │       ├─ FastAPI 제어 백엔드 (:8000)
-     │       ├─ Mosquitto MQTT 브로커 (:1883 / :9001 WSS)
-     │       └─ 외부망 비동기 듀얼 퍼블리시
-     │
-     └─ [2순위 장애 시 자동 우회] 클라우드 핫스페어 VPS (sscloud.hwaserbit.kr)
-             ├─ FastAPI 핫스페어 백엔드 (:8000)
-             ├─ Mosquitto MQTT 브로커 (:1883 / :9001 WSS)
-             └─ Docker Compose 완비 스택
-     │
-     ▼ WSS TLS 443 (safe.hwaserbit.kr/mqtt)
-[ESP32 스마트 금고 단말]
-     ├─ Links2004/WebSockets 기반 TLS 443 WSS 클라이언트
-     ├─ NTP 동기화 기반 4단계 보안 파이프라인 (DSN·시간·논스·HMAC)
-     └─ FreeRTOS FSM 상태 머신 & 솔레노이드 과열 방지 타이머
-```
+학부생 팀이 짧은 기간에 시도한 것이라, 아래에 **실제로 돌려 보고 확인한 것**과 **아직 못 한 것**을 나눠 적었습니다.
 
 ---
 
-## 🛡️ 2중 보안 방어선 (Zero-Trust Security)
+## 🏗 시스템 구조
 
-외부 인터넷망을 경유하는 IoT 제어의 보안 취약점을 차단하기 위해 2단계의 상용급 암호학적 방어선을 구축했습니다.
+```
+[관리자 / (보류) 디스코드 봇]
+     │  HTTPS  POST /cmd (Bearer 토큰)
+     ▼
+[Cloudflare Worker 게이트웨이]  safe.hwaserbit.kr
+     │ - 1순위가 1.2초 안에 답하지 않으면 2순위로 넘김
+     │ - 금고 접속(/mqtt WSS)도 같은 방식으로 1순위 → 2순위
+     │ - 백엔드에는 게이트웨이 비밀 헤더(x-gateway-secret)를 붙여서만 보냄
+     │
+     ├─ [1순위] 라즈베리파이 (sspi) ── Cloudflare 터널
+     │       ├─ 제어 서버 sspi_server.py (파이썬 표준 http.server, 127.0.0.1:8000)
+     │       ├─ Mosquitto 브로커 (127.0.0.1:1883 / :9001 웹소켓)
+     │       └─ 이벤트 리스너 uplink_listener.py (systemd)
+     │
+     └─ [2순위] 클라우드 VPS (sscloud) ── 도커 컴포즈 4컨테이너
+             ├─ 제어 서버 · Mosquitto 브로커 · Cloudflare 터널
+             └─ 이벤트 리스너 (컨테이너)
+     │
+     │  두 서버는 명령을 «자기 브로커 + 상대 브로커» 양쪽에 넣고(이중 발행),
+     │  두 리스너는 «자기 브로커 + 상대 브로커» 를 함께 구독한다
+     ▼  WSS TLS 443 (wss://safe.hwaserbit.kr/mqtt)
+[ESP32 스마트 금고]
+     ├─ esp-mqtt 클라이언트 (서버 인증서 검증, LWT 로 끊김 알림)
+     ├─ 명령 검증 4단계: 대상 기기(DSN) · 시각(10초) · 일회 번호 · HMAC 서명
+     └─ 상태 머신(FSM) — 지금은 부품 도착 전이라 시리얼 입력으로 흉내
+```
 
-| 방어 계층 | 보안 기술 | 역할 및 동작 원리 |
+### 페일오버를 이렇게 동작하게 해 보았습니다
+
+워커는 금고가 **접속할 때 한 번만** 1·2순위를 고르고, 라즈베리파이가 살아나도 금고를 되돌리지 않습니다. 그래서 금고는 어느 쪽 브로커에든 오래 붙어 있을 수 있습니다. 이 점을 «금고를 되돌리는 처리» 대신 **서버 쪽이 두 브로커를 다 다루는 방식**으로 풀어 보았습니다.
+
+| 방향 | 방법 | 2026-11-15 실측 |
 |---|---|---|
-| **방어선 1** | **네트워크 출입 통제** | Mosquitto 브로커 익명 접속 원천 차단(`allow_anonymous false`), 단말 고유 DSN(`SSPI-SAFE-2026-01`) 및 32자리 난수 토큰 패스워드 인증 |
-| **방어선 2** | **명령 무결성 및 리플레이 방어** | 제어 명령 발행 시 4개 보안 필드 자동 날인: `cmd`, `timestamp`(Unix 초), `nonce`(8자리 난수), `sig`(`HMAC-SHA256`). ESP32에서 타임스탬프 유효시간(10초) 및 원형 큐 논스 캐시로 재전송 공격 차단 |
-| **인프라 보호** | **다이렉트 접근 차단** | 백엔드 노드 직접 호출 차단. Cloudflare Gateway를 통해서만 내부 비밀 키(`x-gateway-secret`)가 주입되어 `200 OK` 처리 (외부 다이렉트 호출 시 `403 Forbidden` 차단) |
-| **시크릿 격리** | **최소 권한 기반 환경변수 격리** | 컴포넌트별로 필요한 키만 분리하여 피해 반경 최소화 ([환경변수 셋팅 가이드](docs/environment-setup-guide.md)) |
+| 명령 (서버 → 금고) | 명령을 받은 서버가 자기 브로커와 상대 브로커에 모두 발행 (상대 쪽은 인증서 검증 + PUBACK 확인 + 결과 로그) | 금고가 sscloud 에 있을 때 라즈베리파이로 들어온 명령, 금고가 라즈베리파이에 있을 때 sscloud 로 들어온 명령 모두 금고 «보안 통과 3/3» 확인. 상대 브로커까지 1.2~2.2초 |
+| 이벤트 (금고 → 서버) | 두 노드의 리스너가 두 브로커를 함께 구독하고, «가장 최근에 실시간 ONLINE 을 보낸 브로커» 의 상태를 따름 | 금고가 sscloud 에 붙어 있을 때 일으킨 강제 개방이 라즈베리파이·sscloud 두 리스너에 모두 ALERT 로 기록됨. 금고가 브로커를 옮긴 뒤 옛 브로커가 17~45초 늦게 낸 OFFLINE 은 «무시» 로 처리되어 헛경보 0건 |
+| 끊김 판정 | 브로커가 대신 내는 OFFLINE(LWT)을 받으면 60초 동안 다시 붙는지 지켜본 뒤에만 경고 | 같은 브로커로 재부팅하면 OFFLINE 바로 뒤 ONLINE 이 와서 경고 없음. 전원 끊김을 흉내 내려고 리셋을 120초 붙잡았더니 38초 뒤 OFFLINE, 99초 뒤 WARN, 다시 붙자 «해소(끊긴 92초)» 기록 |
 
 ---
 
-## ⚙️ 금고 상태 머신 (FSM) 및 안전 메커니즘
+## 🛡️ 보안 — 지향한 것과 실제로 확인한 것
 
-ESP32 펌웨어는 상태 머신을 기반으로 구동되며, 하드웨어 파손과 오동작을 방지하는 안전 로직을 내장하고 있습니다.
+| 계층 | 해 본 것 | 확인한 방법 |
+|---|---|---|
+| 브로커 접속 | 익명 접속 막음(`allow_anonymous false`), 계정·비밀번호 인증. 안 쓰는 옛 금고 계정 삭제 | 옛 계정 로그인 → `not authorised` |
+| 토픽 권한 (ACL) | 금고는 자기 이벤트·상태 **쓰기**와 명령 **읽기**만, 백엔드는 명령 **쓰기**와 이벤트 **읽기**만 ([`cloud/mosquitto/acl`](cloud/mosquitto/acl)) | 백엔드 계정으로 쓴 가짜 «잠김» 이벤트·금고 계정으로 쓴 가짜 명령이 두 브로커 모두에서 전달되지 않음 |
+| 명령 서명 | 서버가 `cmd:timestamp:nonce` 에 HMAC-SHA256 서명, 금고가 기기·시각(10초)·일회 번호·서명 순으로 검사. 시간이 안 맞춰진 동안은 원격 명령을 받지 않음 | 시리얼 «보안 통과 3/3» |
+| 게이트웨이 | `/cmd` 는 Bearer 토큰, 백엔드는 게이트웨이 비밀 헤더 없으면 403. 허용 명령은 UNLOCK·SEAL·STATUS 뿐 | 토큰 없이 401, 허용 밖 명령 거부 |
+| 디스코드 경로 | 서명(Ed25519) 검증을 아직 못 붙여서, 붙일 때까지 `/interactions` 는 503 으로 닫아 둠 | 서명 없는 요청 → 503, 금고 수신 0건 |
+| 서버끼리 연결 | 상대 브로커 접속 때 인증서 검증을 켬 | 두 방향 모두 접속 응답 0 |
+| 비밀값 | 서버 비밀값은 `.env` 에서만 읽고 소스 기본값을 두지 않음 ([환경변수 셋팅 가이드](docs/environment-setup-guide.md)) | — |
+| 펌웨어 비밀값 | 금고 브로커 비밀번호·서명 마스터 키를 소스에서 빼고, 빌드할 때 `src/.env` 에서 읽어 넣음 ([`scripts/load_firmware_secrets.py`](scripts/load_firmware_secrets.py)). 예전 소스에 공개됐던 금고 비밀번호는 새 값으로 교체 | 옛 비밀번호 로그인 → 두 브로커 모두 `not authorised`, 새 비밀번호로 금고 접속 |
+
+**아직 남은 약점** (발표 때 «완성» 이 아니라 «한계» 로 다룰 부분)
+
+- 서명 키는 «마스터 키 하나 + 기기 MAC» 으로 계산하는 방식이라, 보드 하나에서 마스터 키가 읽히면 다른 기기의 키도 계산됩니다. 기기마다 다른 키를 쓰는 것처럼 보이지만 «기기별 격리» 라고 하기는 어렵습니다.
+- 워커 코드에 토큰 기본값이 들어 있고, 2순위로 넘어간 응답은 실패여도 HTTP 200 으로 감싸집니다.
+- 무선 업데이트(OTA) 비밀번호가 고정값입니다.
+
+---
+
+## ⚙️ 금고 상태 머신 (FSM)
 
 ```
 [LOCKED (잠김)]
-   │
-   │ 🔓 원격 UNLOCK 인증 성공 (HMAC 서명 일치)
+   │ 원격 UNLOCK 인증 성공 (서명 일치)
    ▼
-[OPENING_WINDOW (개방 유예 15초)] ──(15초 초과 시 자동 복귀)──> [LOCKED]
-   │
-   │ 👆 뚜껑 당김 감지 (마이크로 리밋 스위치 해제)
+[OPENING_WINDOW (열림 유예 15초)] ──(15초 지나면)──> [LOCKED]
+   │ 뚜껑 당김
    ▼
-[SOLENOID_ACTIVE (순간 통전 2.5초)]
-   │
-   │ ⏱️ 2.5초 자동 차단 (코일 과열 및 화재 방지)
+[SOLENOID_ACTIVE (솔레노이드 2.5초 통전)]
+   │ 2.5초 뒤 자동 차단 (코일 과열 방지)
    ▼
-[OPEN (완전 열림)]
-   │
-   │ 🚪 뚜껑 닫힘 감지
+[OPEN (열림)]
+   │ 뚜껑 닫힘
    ▼
-[CLOSING (닫힘 대기 3초)] ──(중간에 열리면)──> [OPEN]
-   │
-   │ ⏱️ 3초 연속 닫힘 유지 시
-   ▼
-[LOCKED (잠김 확정)]
+[CLOSING (닫힘 확인 3초)] ──(3초 유지)──> [LOCKED]
+
+잠김 상태에서 허락 없이 열림 → [FORCED_ENTRY_ALARM (강제 개방 경보)]
 ```
 
-- **솔레노이드 과열 방지**: 해제 명령 수신 즉시 통전하지 않고 15초의 개방 유예 시간을 두며, 사용자가 실제로 뚜껑을 당긴 순간에만 2.5초간 통전 후 즉시 차단합니다.
-- **채터링 및 불완전 닫힘 방어**: 마이크로 리밋 스위치의 기계적 접점 튐을 50ms 디바운스로 거르고, 3초간 연속으로 닫힘 상태가 유지될 때만 정상 잠김으로 인정합니다.
+- 솔레노이드는 명령을 받자마자 통전하지 않고, 15초 유예 안에 실제로 뚜껑을 당길 때만 2.5초 통전하도록 해서 코일 과열을 피하려 했습니다.
+- **강제 개방 경보는 NVS 에 저장해 두어, 전원을 끊었다 켜도 경보 상태로 다시 시작**하도록 해 보았습니다(잠김으로 돌아가야 풀림).
+- 금고가 브로커에 붙기 전·끊긴 동안 생긴 이벤트는 버리지 않고 최대 8건까지 모아 두었다가, 다시 붙으면 `"queued": true` 를 붙여 보내고 현재 상태를 한 번 더 알립니다.
+- 리밋 스위치·센서 입력과 덜 닫힘 경고(`AJAR_WARNING`)는 부품 도착 전이라 아직 코드가 없습니다. 지금은 시리얼 입력으로 흉내 냅니다.
+
+---
+
+## 📡 금고 이벤트 수신 리스너 (Uplink Listener)
+
+[`listener/uplink_listener.py`](listener/uplink_listener.py) — 같은 파일을 라즈베리파이(systemd)와 sscloud(컨테이너) 두 곳에 띄웁니다.
+
+- 구독: `safe/01/event`, `safe/01/status` (QoS 1, 리스너가 잠깐 꺼져도 브로커가 들고 있도록 지속 세션)
+- 등급: `FORCED_ENTRY_ALARM` = ALERT · `AJAR_WARNING` 과 60초 넘은 끊김 = WARN · 나머지 = INFO
+- 기록: 사람이 읽는 한 줄은 저널(`journalctl -u sspi-listener`)·`docker logs sscloud-listener`, 기계용 한 줄 JSON 은 `logs/sspi-events.jsonl` (2MB × 5개 회전)
+- 경보 발송(디스코드)은 연동이 보류 중이라 자리만 두고 기록만 남깁니다.
 
 ---
 
@@ -95,58 +125,64 @@ ESP32 펌웨어는 상태 머신을 기반으로 구동되며, 하드웨어 파�
 
 ```text
 embedded-bigshort-smartsafe/
-├── .github/
-│   ├── pull_request_template.md     # PR 본문 양식 (리뷰 요청 @devhwaseop 포함)
-│   └── workflows/auto-request-review.yml  # PR 이 열리면 devhwaseop 을 담당자·리뷰어로 자동 지정
-├── platformio.ini              # PlatformIO 빌드/업로드 환경 설정 (USB 및 무선 OTA)
-├── src/
-│   └── main.cpp                # ESP32 메인 펌웨어 (WSS MQTT + 2중 보안 검증 + FSM)
-├── worker/                     # Cloudflare Serverless Gateway Worker
-│   ├── src/index.js            # WSS 투명 프록시, API 라우팅, 1순위 1.2초 타임아웃 후 2순위로 페일오버
-│   └── wrangler.toml           # Cloudflare Worker 배포 설정
-├── rpi/                        # 1순위 온프레미스 노드 (Raspberry Pi 4)
-│   └── sspi_server.py          # 제어 백엔드(파이썬 표준 http.server), HMAC 날인, 듀얼 퍼블리시
-├── cloud/                      # 2순위 클라우드 핫스페어 노드 (RackNerd VPS)
-│   ├── docker-compose.yml      # Mosquitto + 제어 서버 + Cloudflared 3-컨테이너 스택
-│   ├── mosquitto/              # 브로커 계정 패스워드 및 보안 설정
-│   └── server/                 # 클라우드 제어 서버(http.server) Docker 빌드 파일
-└── docs/                       # 상세 아키텍처 및 보안 전수 점검 보고서
-    ├── fork-pr-guide.md        # 팀원용 포크 → PR 기여 안내
-    ├── platformio-setup-guide.md # 팀원용 VS Code + PlatformIO 개발 환경 만들기
-    ├── audit-overview.md       # 시스템 통합 점검표 및 페일오버 검증 확인
-    ├── audit-gateway-worker.md # L7 게이트웨이 워커 점검 보고서
-    ├── audit-primary-raspberrypi.md # 1순위 라즈베리파이 노드 점검 보고서
-    ├── audit-secondary-cloud.md     # 2순위 클라우드 핫스페어 노드 점검 보고서
-    ├── audit-esp32-firmware.md # ESP32 펌웨어 통신/보안/FSM 점검 보고서
-    ├── esp32-development.md    # ESP32 펌웨어 개발 기술 문서
-    └── sspi-development.md     # 라즈베리파이 인프라 구축 상세 가이드
+├── .github/                    # PR 양식·리뷰어 자동 지정
+├── platformio.ini              # PlatformIO 빌드/업로드 설정 (USB·무선 OTA)
+├── src/main.cpp                # ESP32 펌웨어 (esp-mqtt WSS · 명령 검증 · FSM · 이벤트 보관)
+├── worker/                     # Cloudflare Worker 게이트웨이 (단일 진입점·페일오버)
+├── rpi/                        # 1순위 라즈베리파이
+│   ├── sspi_server.py          # 제어 서버 (서명·로컬 발행·상대 브로커 이중 발행)
+│   ├── mosquitto/              # 브로커 설정·ACL (/etc/mosquitto 에 배포)
+│   └── systemd/                # 제어 서버·리스너 서비스 유닛
+├── cloud/                      # 2순위 클라우드 VPS (도커 컴포즈)
+│   ├── docker-compose.yml      # 브로커 · 제어 서버 · 리스너 · 터널
+│   ├── mosquitto/              # 브로커 설정·ACL
+│   └── server/                 # 클라우드 제어 서버
+├── listener/                   # 이벤트 수신 리스너 (두 노드 공용 원본 — sscloud 에는 cloud/ 옆에 복사해 빌드)
+├── scripts/                    # 빌드 때 src/.env 의 금고 비밀값을 넣는 PlatformIO 스크립트
+└── docs/                       # 개발 환경·기여 안내, 점검 보고서
 ```
 
 ---
 
-## 🚀 빠른 시작 가이드 (ESP32)
+## 🚀 빠른 시작 (ESP32)
 
-### 1. USB 유선 빌드 및 플래싱
+### 1. USB 빌드 및 업로드
+빌드 전에 [`src/.env.example`](src/.env.example) 을 `src/.env` 로 복사하고 `MQTT_PASS`·`HMAC_MASTER_KEY` 를 채웁니다(값은 관리자에게 따로 받습니다). 없으면 빌드는 되지만 서버 접속·원격 명령 검증이 안 되고, 시리얼 흉내 명령만 됩니다.
 ```bash
 pio run -e esp32dev -t upload
 ```
 
-### 2. Wi-Fi 설정 (비하드코딩 캡티브 포털)
-1. ESP32 전원 인가 후 스마트폰 Wi-Fi 목록에서 **`SSPI-SmartSafe-AP`** 연결.
-2. 자동 실행되는 웹 포털(또는 `192.168.4.1`)에서 시연용 Wi-Fi 선택 및 비밀번호 저장.
-3. ESP32 NVS에 저장 후 자동 재부팅 및 고정 WSS 단일 진입점(`wss://safe.hwaserbit.kr/mqtt`) 자동 접속.
+### 2. Wi-Fi 설정 (캡티브 포털)
+1. 금고 전원을 넣고 스마트폰 Wi-Fi 목록에서 **`SSPI-SmartSafe-AP`** 에 연결합니다.
+2. 열리는 웹 화면(또는 `192.168.4.1`)에서 쓸 Wi-Fi 를 고르고 비밀번호를 저장합니다.
+3. 금고가 재부팅한 뒤 `wss://safe.hwaserbit.kr/mqtt` 로 접속합니다.
 
-### 3. 무선 OTA 펌웨어 업데이트
-USB 케이블 없이 Wi-Fi 네트워크를 통해 무선으로 펌웨어를 배포합니다:
+### 3. 무선 OTA 업데이트
 ```bash
 pio run -e esp32_ota -t upload
 ```
-*(OTA 기본 인증 비밀번호: `sspi1234`)*
 
-### 4. 시리얼 가상 테스트 명령어 가이드
-하드웨어 센서 결합 전에도 시리얼 모니터(115200 bps)를 통해 금고의 전 동작을 검증할 수 있습니다:
-- **`o` 입력**: 뚜껑 열림/당김 가상 신호 (15초 유예 시간 중 솔레노이드 2.5초 통전 유발)
-- **`c` 입력**: 뚜껑 닫힘 가상 신호 (3초 카운트다운 후 잠김 확정 유발)
+### 4. 시리얼 흉내 명령 (115200 bps)
+부품이 오기 전에도 시리얼 모니터로 동작을 확인할 수 있게 해 두었습니다.
+
+| 입력 | 동작 |
+|---|---|
+| `u` | 인증 성공 흉내 (15초 열림 유예) |
+| `o` | 뚜껑 당김 (유예 중이면 솔레노이드 2.5초, 잠김 중이면 강제 개방 경보) |
+| `c` | 뚜껑 닫음 (3초 뒤 잠김) |
+| `f` | 강제 개방 경보 |
+| `r` | 잠김으로 되돌림 (경보도 풀림) |
+| `w` | Wi-Fi 설정 초기화 (설정 포털로 재부팅) |
+
+---
+
+## 🧪 아직 못 한 것
+
+- 리밋 스위치·센서·키패드·지문 같은 실제 부품 연결과 로컬 인증 (부품 도착 뒤)
+- Wi-Fi 가 안 될 때도 금고가 로컬로 계속 동작하게 하는 것 — 지금은 Wi-Fi 연결에 실패하면 재부팅을 되풀이합니다
+- 9V 배터리 백업과 «전원 끊김» 알림
+- 디스코드 봇 연동 (서명 검증 포함)
+- 기기마다 따로 발급하는 키(지금은 마스터 키 하나에서 계산)
 
 ---
 
@@ -154,9 +190,10 @@ pio run -e esp32_ota -t upload
 - 팀원은 저장소를 **포크해서 PR 로만** 기여합니다(원 저장소는 읽기 권한). 처음이면 [포크 → PR 기여 안내](docs/fork-pr-guide.md)를 따라 하세요.
 - 개발 환경이 아직 없으면 [VS Code + PlatformIO 개발 환경 만들기](docs/platformio-setup-guide.md)로 빌드까지 되는 것을 먼저 확인하세요.
 
-## 📚 상세 기술 및 점검 보고서
-- [시스템 통합 점검표 및 페일오버 확인 보고서](docs/audit-overview.md)
-- [Cloudflare Gateway Worker 점검 보고서](docs/audit-gateway-worker.md)
-- [1순위 온프레미스 라즈베리파이 점검 보고서](docs/audit-primary-raspberrypi.md)
-- [2순위 클라우드 핫스페어 노드 점검 보고서](docs/audit-secondary-cloud.md)
-- [ESP32 펌웨어 통신·보안·FSM 점검 보고서](docs/audit-esp32-firmware.md)
+## 📚 점검 보고서
+아래 보고서는 2026-11-11~14 시점에 작성한 것이라, 이후 바뀐 부분(ACL·리스너·이중 발행 수정)은 이 README 가 더 최신입니다.
+- [시스템 통합 점검표](docs/audit-overview.md)
+- [Cloudflare Worker 게이트웨이](docs/audit-gateway-worker.md)
+- [1순위 라즈베리파이](docs/audit-primary-raspberrypi.md)
+- [2순위 클라우드 VPS](docs/audit-secondary-cloud.md)
+- [ESP32 펌웨어](docs/audit-esp32-firmware.md)
