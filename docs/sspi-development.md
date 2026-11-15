@@ -20,7 +20,7 @@
                    ┌──────────┴──────────┐
           (1순위: 평상시)               (2순위: Pi 전원 차단 시)
                    │                               │
-        [Cloudflare Tunnel]              [EMQX Cloud Serverless]
+        [Cloudflare Tunnel]              [sscloud (랙너드 VPS)]
                    │                               │
                    ▼                               │
         [SSPI (Raspberry Pi 4)]                    │
@@ -32,9 +32,9 @@
                             [금고 ESP32]
 ```
 
-1. **로컬 주 브로커**: 평상시 ESP32와 초저지연(2~5ms) MQTT 통신을 수행함.
-2. **시연용 외부망 터널 (Cloudflare Tunnel)**: 모바일 핫스팟의 유동 사설망 환경을 넘어 공인 도메인(`*.hwaserbit.com`)을 부여하고 웹소켓(WSS) 통신을 제공함.
-3. **페일오버 검증 대상**: 시연 시 라즈베리파이 전원을 강제로 차단했을 때, Workers가 터널 단절을 감지하고 EMQX Cloud로 제어 명령을 자동 우회하는지 증명하는 물리적 장애 노드 역할을 함.
+1. **1순위 브로커**: 평상시 금고(ESP32)가 붙는 브로커. 금고도 외부 도메인(워커 → 터널)을 거쳐 붙는다.
+2. **시연용 외부망 터널 (Cloudflare Tunnel)**: 모바일 핫스팟의 유동 사설망 환경을 넘어 공인 도메인(`*.hwaserbit.kr`)을 부여하고 웹소켓(WSS) 통신을 제공함.
+3. **페일오버 검증 대상**: 2순위는 EMQX Cloud 대신 랙너드 VPS `sscloud` 로 바뀌었다(2026-11-11). 2026-11-16 라즈베리파이를 종료한 시험에서 금고가 16초 만에 sscloud 로 옮겨 붙고, 워커 명령이 2순위로 넘어가 금고에 닿는 것을 확인했다. 원래 문장 — 라즈베리파이 전원을 강제로 차단했을 때, Workers가 터널 단절을 감지하고 2순위로 제어 명령을 자동 우회하는지 증명하는 물리적 장애 노드 역할을 함.
 
 ---
 
@@ -75,15 +75,19 @@
 
 ## 4. Mosquitto MQTT 브로커 구축
 
-- **패키지**: `mosquitto`, `mosquitto-clients` (v2.0.21)
-- **외부 바인딩 및 WebSockets 설정 (`/etc/mosquitto/conf.d/default.conf`)**:
+- **패키지**: `mosquitto`, `mosquitto-clients` (v2.1.2 — 2026-11-16 공식 저장소 repo.mosquitto.org 로 올림, 처음 설치는 Debian 기본 v2.0.21)
+- **설정 (`/etc/mosquitto/conf.d/default.conf`, 원본 = 저장소 `rpi/mosquitto/default.conf`)** — 2026-11-15 갱신:
   ```text
-  listener 1883 0.0.0.0
-  allow_anonymous true
+  allow_anonymous false
+  password_file /etc/mosquitto/passwd
+  acl_file /etc/mosquitto/acl
 
-  listener 9001 0.0.0.0
+  listener 1883 127.0.0.1
+
+  listener 9001 127.0.0.1
   protocol websockets
   ```
+  처음에는 `0.0.0.0` 에 익명 접속을 열었다가(아래 실측은 그때 기록), 계정 인증(2026-11-11) → 계정별 토픽 권한·127.0.0.1 바인딩(2026-11-15)으로 좁혔다. 비밀번호·ACL 파일은 `mosquitto` 소유 0600.
 - **실측 검증**:
   - 포트 리슨 상태:
     - `tcp LISTEN 0.0.0.0:1883` (Raw TCP)
@@ -111,7 +115,8 @@
 - **주요 엔드포인트**:
   - `GET /health`: 헬스체크 (`{"status": "ok", "role": "primary-onpremise"}`)
   - `POST /cmd`: 금고 제어 명령 수신 $\rightarrow$ 로컬 Mosquitto 1883 `safe/cmd` 토픽으로 즉시 발행
-  - `POST /interactions`: 디스코드 인터랙션 웹훅 (PING 및 슬래시 명령/버튼 수신)
+  - `POST /interactions`: 디스코드 연동 보류 중 — 서명 검증을 붙일 때까지 503 으로 거부 (2026-11-15)
+- **이벤트 수신 리스너**: `/home/bigshort/app/uplink_listener.py` (`listener/uplink_listener.py`), `sspi-listener.service` — 라즈베리파이·sscloud 두 브로커를 함께 구독 (2026-11-15)
 - **실측 검증**:
   - 외부망에서 `curl -s https://sspi.hwaserbit.kr/health` 호출 시 200 OK 정상 수신.
   - 외부망에서 `POST https://sspi.hwaserbit.kr/cmd` 호출 시 Mosquitto 토픽 발행 성공 확인.

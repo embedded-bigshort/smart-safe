@@ -53,8 +53,7 @@ upload_speed = 921600
 [env:esp32_ota]
 upload_protocol = espota
 upload_port = ss-esp32.local
-upload_flags =
-    --auth=sspi1234
+; 무선 업로드 비밀번호는 src/.env 의 OTA_PASSWORD 를 업로드 직전에 붙인다 (scripts/load_firmware_secrets.py)
 ```
 
 ---
@@ -63,13 +62,13 @@ upload_flags =
 
 ### 3.1 WiFiManager 기반 캡티브 포털
 - **2.4GHz 전용 주의점**: ESP32는 하드웨어 특성상 2.4GHz Wi-Fi만 지원하므로, 모바일 핫스팟/공유기는 반드시 2.4GHz 단일 밴드로 설정해야 합니다.
-- **최초 부팅/미연결 시**: `SSPI-SmartSafe-AP` (오픈 AP) 생성.
+- **최초 부팅/미연결 시**: `SSPI-SmartSafe-AP` (오픈 AP) 생성. 2026-11-16 부터 포털은 금고 동작을 막지 않고 뒤에서 180초 열리며, 그동안·그 뒤에도 상태 머신은 계속 돈다. 포털이 닫히면 30초마다 저장된 Wi-Fi 에 다시 붙어 본다 (예전에는 실패하면 재부팅을 되풀이했다).
 - **설정 진입**: 스마트폰에서 AP 연결 시 `192.168.4.1` 캡티브 포털 자동 실행 $\rightarrow$ 핫스팟 선택 및 암호 입력 $\rightarrow$ 내부 NVS에 저장 후 자동 접속.
 - **설정 초기화**: 시리얼 모니터에서 `'w'` 입력 시 저장된 Wi-Fi 정보를 삭제하고 재부팅하여 포털을 다시 엽니다.
 
 ### 3.2 mDNS (`ss-esp32.local`) & ArduinoOTA
 - 호스트명: **`ss-esp32.local`** (mDNS 레스폰더 상시 활성화)
-- OTA 포트: `3232` (인증 비밀번호: `sspi1234`)
+- OTA 포트: `3232` (인증 비밀번호: `src/.env` 의 `OTA_PASSWORD` — 펌웨어와 업로드가 같은 값을 쓰고, 값이 없으면 펌웨어가 OTA 를 켜지 않는다)
 - **무선 업로드 명령**:
   ```bash
   pio run -e esp32_ota -t upload

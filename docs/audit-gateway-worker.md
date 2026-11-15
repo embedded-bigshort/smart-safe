@@ -27,8 +27,9 @@
   - 명령: `curl -s -i https://safe.hwaserbit.kr/health`
   - 결과: `HTTP/2 200 OK` (`role: failover-gateway`, `security_header_active: true`)
 - **제어 명령 라우팅 (`POST /cmd`)**:
-  - 명령: `curl -s -i -X POST https://safe.hwaserbit.kr/cmd -H "Content-Type: application/json" -d '{"action": "UNLOCK"}'`
-  - 결과: `HTTP/2 200 OK` (`x-gateway-routed-to: primary-onpremise`)
+  - 명령: `curl -s -i -X POST https://safe.hwaserbit.kr/cmd -H "Authorization: Bearer <CMD_AUTH_TOKEN>" -H "Content-Type: application/json" -d '{"action": "STATUS"}'`
+  - 결과: `HTTP/2 200 OK` (`x-gateway-routed-to: primary-onpremise`) · 토큰이 없거나 틀리면 `401` (2026-11-15 확인)
+  - 라즈베리파이가 꺼져 있으면 `x-gateway-routed-to: secondary-cloud` 로 넘어가 금고까지 닿는 것을 확인했다(2026-11-16).
 - **WSS MQTT 웹소켓 핸드셰이크 (`wss://safe.hwaserbit.kr/mqtt`)**:
   - 명령: `curl --http1.1 -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" https://safe.hwaserbit.kr/mqtt`
   - 결과: **`HTTP/1.1 101 Switching Protocols`** (Sec-WebSocket-Protocol: mqtt 확인)
@@ -37,5 +38,7 @@
 
 ## 3. 보안 적용 및 잔여 과제
 
-- [x] **백엔드 다이렉트 차단 키 연동**: Worker가 백엔드로 보낼 때 내부 비밀 키 자동 주입 완료.
-- [ ] **디스코드 웹훅 Ed25519 서명 검증**: 디스코드 봇 애플리케이션 등록 시 `DISCORD_PUBLIC_KEY`를 이용한 서명 검증 로직 추가 필요.
+- [x] **백엔드 다이렉트 차단 키 연동**: Worker가 백엔드로 보낼 때 내부 비밀 키 자동 주입.
+- [x] **비밀값 소스 분리**: `GATEWAY_SECRET`·`CMD_AUTH_TOKEN` 은 Cloudflare 대시보드 Secret 으로만 등록(2026-11-13 이관, 소스 기본값은 2026-11-15 제거). 값이 빠지면 «비밀값 미등록» 503 으로 알린다(로컬 커밋 `c6ac254` — 다음 배포 때 반영).
+- [ ] **디스코드 웹훅 Ed25519 서명 검증**: 디스코드 봇 애플리케이션 등록 시 `DISCORD_PUBLIC_KEY`를 이용한 서명 검증 로직 추가 필요. 그 전까지 두 서버가 `/interactions` 를 503 으로 닫아 둔다(2026-11-15).
+- [ ] **2순위 실패 응답**: 2순위로 넘어간 응답은 실패여도 HTTP 200 으로 감싸서 돌려준다 — 본문의 `success` 로 판단해야 한다.

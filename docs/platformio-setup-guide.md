@@ -78,6 +78,8 @@ platform = espressif32
 board = esp32dev
 framework = arduino
 monitor_speed = 115200
+; src/.env 의 금고 비밀값(MQTT_PASS·HMAC_MASTER_KEY·OTA_PASSWORD)을 빌드 때 넣는다 — 소스에는 값을 두지 않는다
+extra_scripts = pre:scripts/load_firmware_secrets.py
 lib_deps = 
 	bblanchon/ArduinoJson @ ^7.0.0
 	tzapu/WiFiManager @ ^2.0.17
@@ -88,14 +90,14 @@ upload_speed = 921600
 [env:esp32_ota]
 upload_protocol = espota
 upload_port = ss-esp32.local
-upload_flags = 
-	--auth=sspi1234
+; 무선 업로드 비밀번호는 src/.env 의 OTA_PASSWORD 를 업로드 직전에 붙인다 (scripts/load_firmware_secrets.py)
 ```
 
 | 줄 | 뜻 |
 |---|---|
 | `default_envs = esp32dev` | 환경을 안 고르면 USB 환경으로 빌드한다 |
 | `[env]` | 아래 두 환경이 공통으로 물려받는 설정 |
+| `extra_scripts = pre:scripts/load_firmware_secrets.py` | 빌드할 때 `src/.env` 의 비밀값(금고 브로커 비밀번호·서명 마스터 키·OTA 비밀번호)을 펌웨어에 넣는다. `src/.env` 는 저장소에 안 올라가니 [`src/.env.example`](../src/.env.example) 을 복사해 관리자에게 받은 값을 채운다. **없어도 빌드·USB 업로드·시리얼 흉내 명령은 되지만, 서버 접속과 무선 업로드는 안 된다** |
 | `platform`·`board`·`framework` | ESP32 DevKit 을 아두이노 프레임워크로 빌드한다 |
 | `monitor_speed = 115200` | 시리얼 속도. `main.cpp` 의 `Serial.begin(115200)` 과 같아야 글자가 안 깨진다 |
 | `lib_deps` | 밖에서 받는 라이브러리. `@ ^7.0.0` 은 «7.x 안에서 최신» |
@@ -187,9 +189,9 @@ pio run -e esp32_ota -t upload
 2. 내 PC 와 보드가 **같은 네트워크**에 있어야 합니다. 게스트 Wi-Fi 나 기기 간 통신을 막는 학교 Wi-Fi 에서는 안 됩니다.
 3. `ping ss-esp32.local` 에 응답이 와야 합니다. `cannot resolve` 면 업로드도 안 됩니다.
 
-관련 값은 `main.cpp` 와 `platformio.ini` 에 **짝으로** 들어 있습니다 — mDNS 이름 `ss-esp32`, 포트 `3232`, 비밀번호 `sspi1234`.
+mDNS 이름 `ss-esp32`·포트 `3232` 는 `main.cpp` 와 `platformio.ini` 에 **짝으로** 들어 있고, 비밀번호는 `src/.env` 의 `OTA_PASSWORD` 하나를 펌웨어와 업로드가 같이 씁니다(값은 관리자에게 받습니다). `src/.env` 에 값이 없으면 펌웨어가 무선 업로드를 아예 켜지 않습니다.
 
-> **셋 중 하나만 고쳐도 OTA 가 깨집니다.** 바꿀 일이 생기면 두 파일을 같은 커밋에서 고치고 PR 본문에 적으세요.
+> **이름·포트를 한쪽만 고치면 OTA 가 깨집니다.** 바꿀 일이 생기면 두 파일을 같은 커밋에서 고치고 PR 본문에 적으세요.
 
 자세한 설명은 [ESP32 펌웨어 문서 3-2](esp32-development.md#32-mdns-ss-esp32local--arduinoota).
 
