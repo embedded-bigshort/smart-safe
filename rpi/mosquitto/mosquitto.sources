@@ -1,0 +1,7 @@
+# 라즈베리파이 Mosquitto 공식 저장소 (/etc/apt/sources.list.d/mosquitto.sources) — Debian 기본 2.0.21 대신 2.1.x 를 받으려고 등록
+# 서명 키 = https://repo.mosquitto.org/debian/mosquitto-repo.gpg → /etc/apt/keyrings/mosquitto-repo.gpg (2026-11-16)
+Types: deb
+URIs: https://repo.mosquitto.org/debian
+Suites: trixie
+Components: main
+Signed-By: /etc/apt/keyrings/mosquitto-repo.gpg
