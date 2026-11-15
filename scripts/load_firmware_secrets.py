@@ -8,6 +8,7 @@ Import("env")  # noqa: F821 (PlatformIO 가 넣어 주는 이름)
 KEYS = {
     "MQTT_PASS": "SECRET_MQTT_PASS",              # 금고 브로커 계정 비밀번호
     "HMAC_MASTER_KEY": "SECRET_HMAC_MASTER_KEY",  # 명령 서명키 파생용 마스터 키 (rpi/.env·cloud/.env 와 같은 값)
+    "OTA_PASSWORD": "SECRET_OTA_PASSWORD",        # 무선 업로드(OTA) 비밀번호 — 없으면 펌웨어가 OTA 를 켜지 않는다
 }
 
 path = os.path.join(env.subst("$PROJECT_DIR"), "src", ".env")  # noqa: F821
@@ -27,6 +28,17 @@ for key, macro in KEYS.items():
         env.Append(CPPDEFINES=[(macro, env.StringifyMacro(value))])  # noqa: F821
     else:
         missing.append(key)
+
+# 무선 업로드(esp32_ota 환경)는 같은 OTA_PASSWORD 로 인증한다 — platformio.ini 에 값을 적지 않으려는 것
+# (업로드 직전에 붙이므로 값이 빌드 로그에 찍히지 않는다)
+ota_pw = values.get("OTA_PASSWORD", "")
+if env.GetProjectOption("upload_protocol", "") == "espota":  # noqa: F821
+    if ota_pw:
+        def _add_ota_auth(source, target, env):
+            env.Append(UPLOADERFLAGS=["--auth=" + ota_pw])
+        env.AddPreAction("upload", _add_ota_auth)  # noqa: F821
+    else:
+        print("[비밀값] src/.env 에 OTA_PASSWORD 가 없어 무선 업로드 인증을 붙일 수 없습니다")
 
 if missing:
     print(f"[비밀값] src/.env 에 {', '.join(missing)} 가 없어 자리표시 값으로 빌드합니다 "
