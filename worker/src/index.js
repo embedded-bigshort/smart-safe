@@ -30,11 +30,26 @@ const SECONDARY_MQTT_WSS  = "https://sscloud-mqtt.hwaserbit.kr/mqtt";
 // 디스코드 3초 제한을 지키기 위한 1순위 대기 상한 (1.2초)
 const PRIMARY_TIMEOUT_MS = 1200;
 
+// 대시보드에 비밀값이 등록되지 않았을 때 돌려주는 응답
+// — 요청을 통과시키지 않고(닫힌 쪽으로 실패), 왜 막혔는지를 알린다. 값 자체는 출력하지 않는다.
+function missingSecretResponse(name) {
+  console.error(`[설정 오류] Cloudflare 대시보드에 비밀값 ${name} 이(가) 등록되지 않았습니다`);
+  return new Response(JSON.stringify({
+    error: "Gateway secret not configured",
+    secret: name,
+    message: `비밀값 ${name} 이(가) Cloudflare 대시보드(Workers & Pages → ss-gateway → Settings → Variables and Secrets)에 등록되지 않아 요청을 처리할 수 없습니다. 등록 방법은 docs/environment-setup-guide.md §4 를 보세요.`
+  }, null, 2), {
+    status: 503,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const upgradeHeader = request.headers.get("Upgrade");
-    const gatewaySecret = (env && env.GATEWAY_SECRET) ? env.GATEWAY_SECRET : DEFAULT_GATEWAY_SECRET;
+    // 비밀값은 대시보드 Secret 으로만 받는다 (소스에 기본값 없음) — 없으면 쓰는 자리에서 missingSecretResponse
+    const gatewaySecret = (env && env.GATEWAY_SECRET) ? env.GATEWAY_SECRET : "";
 
     // =========================================================================
     // 0. 금고 단말(ESP32) WSS MQTT 단일 진입점 프록시 (wss://safe.hwaserbit.kr/mqtt)
@@ -97,6 +112,11 @@ export default {
         return new Response(JSON.stringify({ type: 1 }), {
           headers: { "Content-Type": "application/json" }
         });
+      }
+
+      // 백엔드로 넘길 게이트웨이 비밀값이 없으면 넘기지 않고 원인을 알린다
+      if (!gatewaySecret) {
+        return missingSecretResponse("GATEWAY_SECRET");
       }
 
       // [1순위 시도] 온프레미스 라즈베리파이 (비밀 헤더 주입)
@@ -167,7 +187,11 @@ export default {
     // =========================================================================
     if (url.pathname === "/cmd" && request.method === "POST") {
       // [보안 인증 검증] Authorization: Bearer <token> 또는 x-api-key 확인
-      const expectedToken = (env && env.CMD_AUTH_TOKEN) ? env.CMD_AUTH_TOKEN : DEFAULT_CMD_AUTH_TOKEN;
+      const expectedToken = (env && env.CMD_AUTH_TOKEN) ? env.CMD_AUTH_TOKEN : "";
+      // 비교할 토큰이 등록되지 않았으면 누구도 인증할 수 없다 — 401 대신 원인을 알린다
+      if (!expectedToken) {
+        return missingSecretResponse("CMD_AUTH_TOKEN");
+      }
       const authHeader = request.headers.get("Authorization") || "";
       const customKey = request.headers.get("x-api-key") || "";
 
@@ -190,6 +214,11 @@ export default {
             "WWW-Authenticate": "Bearer realm=\"Safe Gateway Direct Control\""
           }
         });
+      }
+
+      // 인증은 됐지만 백엔드로 넘길 게이트웨이 비밀값이 없으면 넘기지 않고 원인을 알린다
+      if (!gatewaySecret) {
+        return missingSecretResponse("GATEWAY_SECRET");
       }
 
       const rawBody = await request.text();
