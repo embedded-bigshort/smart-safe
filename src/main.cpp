@@ -9,6 +9,7 @@
 #include "mbedtls/md.h"       // HMAC-SHA256 디지털 서명 검증
 #include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
 #include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
+#include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
 
 // ==========================================
 // 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
@@ -16,18 +17,27 @@
 #define PIN_LED_INDICATOR 2   // ESP32 내장 LED (솔레노이드 통전 시뮬레이션용)
 
 // ==========================================
-// 2. 네트워크 및 보안 설정 (100% 외부망 단일 진입점)
+// 2. 네트워크 및 보안 설정 (외부망 단일 진입점)
 // ==========================================
 // 단일 FQDN WSS 엔드포인트 (Cloudflare Gateway Worker가 온프레미스/클라우드 페일오버 자동 중계)
 const char* MQTT_URI = "wss://safe.hwaserbit.kr/mqtt";
 
+// 비밀값은 소스에 적지 않는다 — 빌드할 때 scripts/load_firmware_secrets.py 가 src/.env 에서 읽어 넣는다
+// (src/.env 가 없으면 아래 자리표시 값으로 빌드되어 서버 접속·원격 명령 검증이 안 된다)
+#ifndef SECRET_MQTT_PASS
+#define SECRET_MQTT_PASS "SET-MQTT_PASS-IN-src/.env"
+#endif
+#ifndef SECRET_HMAC_MASTER_KEY
+#define SECRET_HMAC_MASTER_KEY "SET-HMAC_MASTER_KEY-IN-src/.env"
+#endif
+
 // 방어선 1: 기기 고유 DSN 및 비밀번호 (부팅 시 eFuse MAC으로 동적 생성됨)
 char DEVICE_DSN[32] = "SSPI-SAFE-UNKNOWN";
 char MQTT_USER[32]  = "SSPI-SAFE-UNKNOWN";
-const char* MQTT_PASS  = "tok_safe_9f8a3c2e7b1d4e0a8f5c6b7a8d9e0f1a";
+const char* MQTT_PASS  = SECRET_MQTT_PASS;
 
 // 방어선 2: 명령 무결성 및 리플레이 공격 방어용 시스템 마스터 키 (KDF 파생 원본)
-const char* HMAC_MASTER_KEY = "a7391e90b7587b761df5f33f264954c4c6ea2a105b2fe58a8f6ffac84789b399";
+const char* HMAC_MASTER_KEY = SECRET_HMAC_MASTER_KEY;
 
 // 런타임에 동적으로 유도될 금고 전용 고유 서명키 버퍼 (64자리 16진수 문자열 + NULL)
 char DERIVED_HMAC_KEY[65] = {0};
@@ -66,7 +76,8 @@ void initDeviceIdentity() {
     Serial.println("\n[하드웨어 식별 & KDF 보안 유도]");
     Serial.printf(" - eFuse Base MAC : %s\n", macStr);
     Serial.printf(" - 동적 DSN / ID  : %s\n", DEVICE_DSN);
-    Serial.printf(" - 파생 고유서명키: %s\n", DERIVED_HMAC_KEY);
+    // 서명키는 비밀값이라 시리얼(로그)에는 앞 8자만 남긴다
+    Serial.printf(" - 파생 고유서명키: %.8s… (앞 8자만 표시)\n", DERIVED_HMAC_KEY);
 }
 
 // Cloudflare safe.hwaserbit.kr 신뢰 체인 (GTS Root R4 + ISRG Root X1 + GlobalSign Root CA)
@@ -144,7 +155,24 @@ const char* TOPIC_STATUS = "safe/01/status";
 
 // esp-mqtt 클라이언트 핸들 및 큐
 esp_mqtt_client_handle_t mqttClient = NULL;
-bool mqttConnected = false;
+volatile bool mqttConnected = false;
+// 접속(재접속) 직후 loop() 에서 밀린 이벤트와 현재 상태를 한 번 보내게 하는 표시
+// (MQTT 이벤트 처리기는 다른 태스크라서, 상태 머신 값은 loop() 쪽에서만 만진다)
+volatile bool mqttNeedSync = false;
+
+// 브로커에 붙기 전·끊긴 동안 생긴 이벤트를 버리지 않고 모아 두는 칸 (접속되면 순서대로 보낸다)
+// 전원이 꺼지면 사라진다 — 강제 개방 경보만은 NVS 에 따로 걸어 둔다(아래 alarmLatch)
+#define PENDING_EVENT_MAX 8
+struct PendingEvent {
+    char json[256];
+};
+PendingEvent pendingEvents[PENDING_EVENT_MAX];
+int pendingHead = 0;   // 가장 오래된 칸
+int pendingCount = 0;
+int pendingDropped = 0; // 칸이 넘쳐 버린 개수 (다음 접속 때 알린다)
+
+// 강제 개방 경보를 재부팅(전원 끊김) 뒤에도 유지하기 위한 NVS 저장소
+Preferences alarmStore;
 
 struct MqttCommandMsg {
     char payload[512];
@@ -158,6 +186,8 @@ QueueHandle_t mqttCmdQueue = NULL;
 String recentNonces[NONCE_CACHE_SIZE];
 int nonceIdx = 0;
 
+// 이미 처리한 논스인지 보기만 한다 (기록은 서명까지 통과한 뒤 rememberNonce 로)
+// — 서명 없는 가짜 명령으로 캐시를 채워 진짜 논스를 밀어내는 일을 막으려는 순서
 bool isNonceReused(const char* nonce) {
     if (!nonce || strlen(nonce) == 0) return true;
     for (int i = 0; i < NONCE_CACHE_SIZE; i++) {
@@ -165,9 +195,12 @@ bool isNonceReused(const char* nonce) {
             return true; // 이미 처리된 논스 (리플레이 공격)
         }
     }
+    return false;
+}
+
+void rememberNonce(const char* nonce) {
     recentNonces[nonceIdx] = String(nonce);
     nonceIdx = (nonceIdx + 1) % NONCE_CACHE_SIZE;
-    return false;
 }
 
 // ==========================================
@@ -227,7 +260,8 @@ void setupOTA();
 void initNTP();
 void initMqtt();
 void processIncomingCommand(const char* jsonStr);
-
+void flushPendingAndSync();
+const char* stateCode(SafeState s);
 // ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
@@ -258,17 +292,19 @@ void processIncomingCommand(const char* jsonStr) {
     }
 
     // 2단계 검증: 타임스탬프 10초 유효시간 검증 (NTP 동기화 기준)
+    // 시간이 안 맞춰진 동안에는 리플레이를 가려낼 수 없으므로 원격 명령을 받지 않는다
+    // (예전에는 이때 검사를 건너뛰고 통과시켰다). 로컬 동작(시리얼·지문 등)은 이것과 무관하다.
     time_t now = time(nullptr);
-    if (now > 1700000000) { // NTP 동기화 완료 상태
-        long diff = labs((long)now - timestamp);
-        if (diff > 10) {
-            Serial.printf("[보안 거부] 타임스탬프 유효시간(10초) 초과! (오차: %ld초, 리플레이 공격 의심)\n", diff);
-            return;
-        }
-        Serial.printf("[보안 통과 1/3] 타임스탬프 유효 확인 (오차: %ld초)\n", diff);
-    } else {
-        Serial.println("[NTP 대기] 시간 미동기화 상태: 타임스탬프 검증 임시 통과");
+    if (now <= 1700000000) {
+        Serial.println("[보안 거부] NTP 시간 미동기화 상태 — 타임스탬프를 검증할 수 없어 원격 명령을 거부합니다");
+        return;
     }
+    long diff = labs((long)now - timestamp);
+    if (diff > 10) {
+        Serial.printf("[보안 거부] 타임스탬프 유효시간(10초) 초과! (오차: %ld초, 리플레이 공격 의심)\n", diff);
+        return;
+    }
+    Serial.printf("[보안 통과 1/3] 타임스탬프 유효 확인 (오차: %ld초)\n", diff);
 
     // 3단계 검증: 논스(Nonce) 중복 검사 (리플레이 방어)
     if (isNonceReused(nonce)) {
@@ -283,6 +319,7 @@ void processIncomingCommand(const char* jsonStr) {
         return;
     }
     Serial.println("[보안 통과 3/3] ★ HMAC-SHA256 디지털 서명 무결성 검증 완료!");
+    rememberNonce(nonce);
 
     // 모든 보안 검증 통과 -> FSM 상태 전이
     Serial.printf("[명령 집행] 유효 명령 '%s' (발신원: %s) 집행 시작\n", cmd, source);
@@ -297,7 +334,8 @@ void processIncomingCommand(const char* jsonStr) {
         digitalWrite(PIN_LED_INDICATOR, LOW);
         changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");
     } else if (strcmp(cmd, "STATUS") == 0) {
-        publishEvent("STATUS_QUERY", "Current state reported");
+        // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
+        publishEvent(stateCode(currentState), "STATUS_QUERY");
     }
 }
 
@@ -313,7 +351,7 @@ void setup() {
 
     Serial.println("\n==================================================");
     Serial.println("  스마트 금고 (SSPI) ESP32 Firmware - BigShort");
-    Serial.println("  100% External WSS Gateway Failover & Dual Security");
+    Serial.println("  External WSS Gateway Failover & Dual Security");
     Serial.println("==================================================");
     Serial.println("[시리얼 가상 테스트 명령어]");
     Serial.println(" 'u': 인증 성공 (15초 열림 유예 시작)");
@@ -326,6 +364,16 @@ void setup() {
 
     pinMode(PIN_LED_INDICATOR, OUTPUT);
     digitalWrite(PIN_LED_INDICATOR, LOW);
+
+    // [경보 유지] 재부팅(전원 끊김) 전에 강제 개방 경보가 풀리지 않았으면 경보 상태로 다시 시작한다
+    // — 전원을 끊었다 켜는 것만으로 경보가 지워지지 않게 하려는 것. 잠김(LOCKED)으로 돌아가면 풀린다.
+    alarmStore.begin("safe", false);
+    if (alarmStore.getBool("alarm", false)) {
+        currentState = STATE_FORCED_ENTRY;
+        stateTimer = millis();
+        Serial.println("[경보 유지] 재부팅 전 강제 개방 경보가 풀리지 않았습니다 — 경보 상태로 시작합니다");
+        publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
+    }
 
     // 1. WiFiManager 웹 설정 포털을 통한 Wi-Fi 연결
     setupWiFiManager();
@@ -344,7 +392,11 @@ void setup() {
         Serial.print(".");
         retry++;
     }
-    Serial.printf("\n[NTP] 시간 동기화 완료! 현재 Unix 타임스탬프: %ld\n", (long)now);
+    if (now >= 1700000000) {
+        Serial.printf("\n[NTP] 시간 동기화 완료! 현재 Unix 타임스탬프: %ld\n", (long)now);
+    } else {
+        Serial.println("\n[NTP] 15초 안에 시간을 못 맞췄습니다 — 맞춰질 때까지 원격 명령만 거부하고 로컬 동작은 그대로 합니다");
+    }
 
     // 4. 단일 WSS MQTT 클라이언트 초기화 및 기동 (esp-mqtt SNI 시험)
     initMqtt();
@@ -362,6 +414,12 @@ void loop() {
         if (xQueueReceive(mqttCmdQueue, &msg, 0) == pdTRUE) {
             processIncomingCommand(msg.payload);
         }
+    }
+
+    // 0-1. (재)접속 직후: 밀린 이벤트를 순서대로 보내고 현재 상태를 한 번 다시 알린다
+    if (mqttConnected && mqttNeedSync) {
+        mqttNeedSync = false;
+        flushPendingAndSync();
     }
 
     // 1. ArduinoOTA 무선 업로드 핸들러
@@ -470,6 +528,8 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
                 esp_mqtt_client_publish(client, TOPIC_STATUS, onlineMsg, 0, 1, 1);
                 Serial.printf("[MQTT] %s 온라인 상태 발행 완료: %s\n", TOPIC_STATUS, onlineMsg);
             }
+            // 밀린 이벤트·현재 상태 재발행은 loop() 에서 (상태 머신 값은 loop 태스크만 만진다)
+            mqttNeedSync = true;
             break;
 
         case MQTT_EVENT_DISCONNECTED:
@@ -554,23 +614,44 @@ void initMqtt() {
     }
 }
 
+// 서버로 보내는 상태 코드 (괄호 설명 없이 이름만 — 리스너가 그대로 비교한다)
+const char* stateCode(SafeState s) {
+    switch (s) {
+        case STATE_LOCKED:          return "LOCKED";
+        case STATE_OPENING_WINDOW:  return "OPENING_WINDOW";
+        case STATE_SOLENOID_ACTIVE: return "SOLENOID_ACTIVE";
+        case STATE_OPEN:            return "OPEN";
+        case STATE_CLOSING:         return "CLOSING";
+        case STATE_AJAR_WARNING:    return "AJAR_WARNING";
+        case STATE_FORCED_ENTRY:    return "FORCED_ENTRY_ALARM";
+    }
+    return "UNKNOWN";
+}
+
+// 시리얼에만 쓰는 사람용 설명
+const char* stateLabel(SafeState s) {
+    switch (s) {
+        case STATE_OPENING_WINDOW:  return "OPENING_WINDOW (15s)";
+        case STATE_SOLENOID_ACTIVE: return "SOLENOID_ACTIVE (2.5s)";
+        case STATE_CLOSING:         return "CLOSING (3s wait)";
+        default:                    return stateCode(s);
+    }
+}
+
 void changeState(SafeState newState, const char* reason) {
     currentState = newState;
     stateTimer = millis();
 
-    const char* stateName = "UNKNOWN";
-    switch (currentState) {
-        case STATE_LOCKED:          stateName = "LOCKED"; break;
-        case STATE_OPENING_WINDOW:  stateName = "OPENING_WINDOW (15s)"; break;
-        case STATE_SOLENOID_ACTIVE: stateName = "SOLENOID_ACTIVE (2.5s)"; break;
-        case STATE_OPEN:            stateName = "OPEN"; break;
-        case STATE_CLOSING:         stateName = "CLOSING (3s wait)"; break;
-        case STATE_AJAR_WARNING:    stateName = "AJAR_WARNING"; break;
-        case STATE_FORCED_ENTRY:    stateName = "FORCED_ENTRY_ALARM"; break;
+    // 강제 개방 경보는 NVS 에 걸어 두고, 잠김으로 돌아가야 푼다 (재부팅으로 경보가 지워지지 않게)
+    if (newState == STATE_FORCED_ENTRY) {
+        alarmStore.putBool("alarm", true);
+    } else if (newState == STATE_LOCKED && alarmStore.getBool("alarm", false)) {
+        alarmStore.putBool("alarm", false);
+        Serial.println("[경보 유지] 잠김으로 돌아가 강제 개방 경보를 풀었습니다");
     }
 
-    Serial.printf("[FSM 전이] -> %s (이유: %s)\n", stateName, reason);
-    publishEvent(stateName, reason);
+    Serial.printf("[FSM 전이] -> %s (이유: %s)\n", stateLabel(newState), reason);
+    publishEvent(stateCode(newState), reason);
 }
 
 void handleSerialMockInput() {
@@ -633,16 +714,82 @@ void handleSerialMockInput() {
     }
 }
 
-void publishEvent(const char* eventType, const char* detail) {
-    if (!mqttConnected || mqttClient == NULL) return;
-
+// 이벤트 한 건을 JSON 으로 만든다. ts = 일어난 시각(NTP 가 맞춰졌을 때만), uptime = 부팅 후 초
+static void buildEventJson(char* out, size_t outLen, const char* state, const char* detail) {
     JsonDocument doc;
     doc["device"] = DEVICE_DSN;
-    doc["state"] = eventType;
+    doc["state"] = state;
     doc["detail"] = detail;
     doc["uptime"] = millis() / 1000;
+    time_t now = time(nullptr);
+    if (now > 1700000000) doc["ts"] = (long)now;
+    serializeJson(doc, out, outLen);
+}
 
+// 접속 중이면 QoS 1 로 보낸다 (PUBACK 을 못 받으면 esp-mqtt 가 재접속 때 다시 보낸다)
+static bool sendEventJson(const char* json) {
+    if (!mqttConnected || mqttClient == NULL) return false;
+    int msgId = esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, json, 0, 1, 0);
+    return msgId >= 0;
+}
+
+// 브로커에 안 붙어 있으면 칸에 모아 둔다 (예전에는 여기서 그냥 버렸다 — 2026-11-15 실측 T5)
+static void queuePendingEvent(const char* json) {
+    if (pendingCount == PENDING_EVENT_MAX) {
+        // 칸이 차면 가장 오래된 것을 버린다 (지금 상태는 재접속 때 다시 보내므로)
+        pendingHead = (pendingHead + 1) % PENDING_EVENT_MAX;
+        pendingCount--;
+        pendingDropped++;
+    }
+    int idx = (pendingHead + pendingCount) % PENDING_EVENT_MAX;
+    strncpy(pendingEvents[idx].json, json, sizeof(pendingEvents[idx].json) - 1);
+    pendingEvents[idx].json[sizeof(pendingEvents[idx].json) - 1] = '\0';
+    pendingCount++;
+    Serial.printf("[이벤트 보관] 브로커 미접속 — 접속되면 보냅니다 (보관 %d건)\n", pendingCount);
+}
+
+void publishEvent(const char* eventType, const char* detail) {
     char buffer[256];
-    serializeJson(doc, buffer);
-    esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, buffer, 0, 0, 0);
+    buildEventJson(buffer, sizeof(buffer), eventType, detail);
+    if (!sendEventJson(buffer)) {
+        queuePendingEvent(buffer);
+    }
+}
+
+// (재)접속 직후 loop() 에서 한 번: 밀린 이벤트를 순서대로 보내고, 현재 상태를 한 번 더 알린다
+// — 서버가 놓친 전이가 있어도 «지금 상태»는 맞춰지게 하려는 것 (2026-11-15 실측 T5·T6)
+void flushPendingAndSync() {
+    int sent = 0;
+    while (pendingCount > 0) {
+        // 보관했던 이벤트에는 "queued":true 를 붙여, 받는 쪽이 늦게 도착한 것임을 알게 한다
+        JsonDocument doc;
+        char buffer[288];
+        if (deserializeJson(doc, pendingEvents[pendingHead].json) == DeserializationError::Ok) {
+            doc["queued"] = true;
+            serializeJson(doc, buffer, sizeof(buffer));
+        } else {
+            strncpy(buffer, pendingEvents[pendingHead].json, sizeof(buffer) - 1);
+            buffer[sizeof(buffer) - 1] = '\0';
+        }
+        if (!sendEventJson(buffer)) break; // 또 끊겼으면 다음 접속 때 이어서
+        pendingHead = (pendingHead + 1) % PENDING_EVENT_MAX;
+        pendingCount--;
+        sent++;
+    }
+    if (sent > 0 || pendingDropped > 0) {
+        Serial.printf("[이벤트 보관] 밀린 이벤트 %d건 전송 (칸이 넘쳐 버린 것 %d건)\n", sent, pendingDropped);
+    }
+
+    char detail[48];
+    if (pendingDropped > 0) {
+        snprintf(detail, sizeof(detail), "RECONNECT_SYNC (dropped=%d)", pendingDropped);
+        pendingDropped = 0;
+    } else {
+        snprintf(detail, sizeof(detail), "RECONNECT_SYNC");
+    }
+    char buffer[256];
+    buildEventJson(buffer, sizeof(buffer), stateCode(currentState), detail);
+    if (sendEventJson(buffer)) {
+        Serial.printf("[MQTT] 재접속 상태 동기화 발행: %s\n", stateCode(currentState));
+    }
 }
