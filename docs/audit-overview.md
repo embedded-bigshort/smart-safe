@@ -1,8 +1,16 @@
 # SSPI 스마트 금고 전체 인프라 구축 및 보안 전수 점검표
 
 - **프로젝트**: 한남대학교 2026-2 임베디드시스템및실습01 기말 팀 프로젝트 (팀 빅쇼트)
-- **최종 점검일**: 2026-11-11
-- **기준 철학**: 상용 IoT 제로 컨피그, 100% 외부망 기준 L7 페일오버, 다이렉트 침투 차단, 2중 방어선
+- **최종 점검일**: 2026-11-11 (2026-11-16 갱신 — 아래 «갱신» 상자)
+- **지향한 것**: 상용 IoT 처럼 Wi-Fi 만 연결하면 되는 금고, 외부 도메인만 쓰는 L7 페일오버, 백엔드 직접 호출 차단, 2중 방어선
+
+
+> **2026-11-15~16 갱신 — 이 점검표 뒤에 바뀐 것** (실측 기록 원본 = 팀 볼트 «현재 구현진행상황»)
+> - **페일오버 명령 경로**: 두 서버끼리의 이중 발행이 양쪽 다 로그인에 실패하고 있었던 것을 고쳤다(인증서 검증 켬·결과 로그). 금고가 어느 쪽 브로커에 붙어 있어도 명령이 닿는 것을 양방향으로 확인했다.
+> - **브로커**: 두 브로커 모두 Mosquitto 2.1.2, 계정별 토픽 권한(ACL), 옛 금고 계정 삭제, 비밀번호·ACL 파일은 브로커 계정 소유·0600. 라즈베리파이 브로커는 127.0.0.1 에만 연다.
+> - **이벤트 수신 리스너**: 두 노드에 같은 리스너를 띄워 두 브로커를 함께 구독한다. 라즈베리파이를 끈 동안에도 sscloud 리스너가 강제 개방을 기록했고, 다시 켠 라즈베리파이 리스너는 꺼져 있던 동안의 이벤트를 브로커 세션에서 받아 왔다.
+> - **디스코드 경로(`/interactions`)**: 서명 검증을 붙일 때까지 서버가 503 으로 닫아 둔다.
+> - **아직 남은 것**: 디스코드 서명 검증, 2순위로 넘어간 실패 응답이 200 으로 감싸지는 워커 동작, 센서 등 하드웨어 결합.
 
 ---
 
@@ -10,17 +18,17 @@
 
 | 컴포넌트 | 담당 노드 | 도메인 / 엔드포인트 | 구현 상태 | 보안 점검 | 상세 문서 링크 |
 |---|---|---|:---:|:---:|---|
-| **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | **100% 완료** | 다이렉트 시크릿 헤더 주입 및 WSS 프록시 페일오버 완비 | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
-| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 다이렉트 접근 403 차단 및 HMAC-SHA256 디지털 서명 발행 완비 | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
-| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | **100% 완료** | 3-컨테이너 격리 스택 및 1.2초 무응답 시 자동 페일오버 완비 | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
-| **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | **100% 완료** | WSS 암호화 세션, 2중 보안(계정+서명) 4단계 검증 및 FSM 동작 확인 완료 | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
+| **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | 동작 확인 | 다이렉트 시크릿 헤더 주입 및 WSS 프록시 페일오버 완비 | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
+| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 다이렉트 접근 403 차단 및 HMAC-SHA256 디지털 서명 발행 완비 | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
+| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 3-컨테이너 격리 스택 및 1.2초 무응답 시 자동 페일오버 완비 | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
+| **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | 동작 확인 (센서 결합 전) | WSS 암호화 세션, 2중 보안(계정+서명) 4단계 검증 및 FSM 동작 확인 완료 | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
 
 ---
 
 ## 2. 보안 무결성 매트릭스
 
 1. **외부 노출 포트 최소화**: 모든 서버는 공인 IP에 인바운드 포트를 0개 개방 (Cloudflare Tunnel 아웃바운드 터널링).
-2. **다이렉트 침투 원천 차단**: 게이트웨이 시크릿 헤더(`x-gateway-secret`) 없이는 라즈베리파이/클라우드 노드로의 직접 호출이 `403 Forbidden`으로 즉시 차단됨 확인.
+2. **백엔드 직접 호출 차단**: 게이트웨이 시크릿 헤더(`x-gateway-secret`) 없이는 라즈베리파이/클라우드 노드로의 직접 호출이 `403 Forbidden`으로 즉시 차단됨 확인.
 3. **단일 진입점 허브-앤-스포크**: 외부 클라이언트(디스코드, 모바일 앱, ESP32)는 오직 `safe.hwaserbit.kr` 단 하나의 FQDN만 바라봄.
 4. **최소 권한 기반 시크릿 격리 (PoLP & Blast Radius 축소)**: 환경변수와 비밀키를 단일 `.env`에 합치지 않고 컴포넌트별(`worker/`, `rpi/`, `src/`)로 권한 스코프를 물리적으로 분리. 외부와 맞닿은 게이트웨이(Worker)가 침해당해도 내부 Mosquitto 계정이나 금고 하드웨어 HMAC 서명키가 노출되지 않도록 피해 반경을 엄격히 제한.
 
@@ -28,7 +36,7 @@
 
 ## 3. 노드 수평 확장성 (Scalable Multi-Node Fan-Out)
 
-현재의 듀얼 퍼블리시 구조는 향후 3순위(OCI), 4순위(AWS) 등 **노드가 N개로 증가해도 완벽하게 수평 확장**됩니다:
+지금은 상대 노드 하나(`REMOTE_WSS_HOST`)에만 이중 발행하지만, 같은 방식으로 3순위·4순위 노드를 늘릴 수 있게 하는 것을 지향했습니다 (아래는 그 구상이며 아직 구현·시험하지 않았습니다):
 - 백엔드 제어 서버의 `REMOTE_WSS_HOSTS = ["sscloud-mqtt...", "oci-mqtt..."]` 리스트에 도메인 한 줄만 추가하면, 비동기 스레드 풀이 $O(1)$의 무차단 방식으로 전 노드에 명령을 팬아웃(Fan-Out) 복제.
 - 복잡하고 무거운 엔터프라이즈 브로커 클러스터링(Raft 합의 알고리즘 등) 설정 없이도, 초경량 비동기 복제로 노드를 무제한 병렬 확장 가능.
 
@@ -37,9 +45,9 @@
 ## 4. 2중 보안 방어선 구현 및 실측 검증 완료 (레벨 1 + 레벨 3)
 
 1. **방어선 1: 기기별 MQTT 고유 계정 (네트워크 출입 통제 & 브로커 접근 주체 분리)**
-   - 역할: 인가되지 않은 외부 봇넷/잡상인의 Mosquitto 브로커 접속 및 DoS 공격 원천 차단, 노드별 발행 주체 감사 추적성 확보.
+   - 역할: 인가되지 않은 접속을 막고, 노드별로 누가 발행했는지 구분할 수 있게 한다. 2026-11-15 부터 계정별 토픽 권한(ACL)으로 «누가 어느 토픽에 쓰고 읽는지» 까지 나눈다.
    - 구성:
-     - 금고 단말: ESP32 eFuse 고유 MAC 연동 동적 DSN `SSPI-SAFE-E2DC70` / 32자리 난수 토큰 비밀번호
+     - 금고 단말: ESP32 eFuse 고유 MAC 연동 동적 DSN `SSPI-SAFE-E2DC70` / 비밀번호는 빌드 때 `src/.env` 에서 (2026-11-15 교체)
      - 1순위 온프레미스 제어 서버: `sspi_backend_server` 전용 계정
      - 2순위 클라우드 핫스페어 서버: `sscloud_backend_server` 전용 계정 (감사 로그에서 제어 주체 1초 식별)
    - 실측: `allow_anonymous false` 잠금 상태에서 익명 접속 Exit code 5 즉시 차단 확인, 고유 계정으로만 `CONNACK 0x00` 승인 확인.

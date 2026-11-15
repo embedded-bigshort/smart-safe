@@ -27,7 +27,7 @@
 | **1. 게이트웨이** | Cloudflare Worker (`ss-gateway`) | [`worker/.env.example`](../worker/.env.example) | [`worker/.env`](../worker/.env)<br>(대시보드 Secret — [4장](#4-게이트웨이-비밀값을-대시보드에-넣는-법)) | `CMD_AUTH_TOKEN`<br>`GATEWAY_SECRET` |
 | **2. 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | [`rpi/.env.example`](../rpi/.env.example) | `/home/bigshort/app/.env`<br>([`rpi/.env`](../rpi/.env)) | `GATEWAY_SECRET`<br>`HMAC_SECRET`<br>`MQTT_USER`, `MQTT_PASS` |
 | **3. 클라우드 핫스페어** | RackNerd VPS (`sscloud`) | [`cloud/.env.example`](../cloud/.env.example) | `/mnt/work/.../.env`<br>([`cloud/.env`](../cloud/.env)) | `TUNNEL_TOKEN`<br>`GATEWAY_SECRET`<br>`HMAC_SECRET`<br>`MQTT_USER`, `MQTT_PASS` |
-| **4. 금고 단말** | ESP32 Board | [`src/.env.example`](../src/.env.example) | [`src/.env`](../src/.env) | `DEVICE_MAC`<br>`DEVICE_DSN`<br>`HMAC_MASTER_KEY`<br>`DERIVED_HMAC_KEY` |
+| **4. 금고 단말** | ESP32 Board | [`src/.env.example`](../src/.env.example) | [`src/.env`](../src/.env) | `MQTT_PASS`·`HMAC_MASTER_KEY`·`OTA_PASSWORD` (빌드 때 펌웨어에 들어감 — `scripts/load_firmware_secrets.py`)<br>`DEVICE_MAC`·`DEVICE_DSN`·`DERIVED_HMAC_KEY` (참고용) |
 
 ---
 
@@ -35,10 +35,14 @@
 
 1. **`GATEWAY_SECRET` (내부 사원증 통행증)**:
    - `worker/.env` $\leftrightarrow$ `rpi/.env` $\leftrightarrow$ `cloud/.env`
-   - 위 3개 위치의 값이 반드시 **100% 동일**해야 게이트웨이가 전달한 요청을 백엔드가 403 차단하지 않고 정상 수신합니다.
+   - 위 3개 위치의 값이 글자 하나까지 같아야 게이트웨이가 전달한 요청을 백엔드가 403 으로 막지 않고 받습니다. (`worker/.env` 는 참고본이고 실제 워커 값은 대시보드 Secret — 4장)
 2. **`HMAC_MASTER_KEY` (금고 고유 서명키 파생용 마스터 키)**:
    - `rpi/.env` $\leftrightarrow$ `cloud/.env` $\leftrightarrow$ `src/.env`
-   - 백엔드와 금고가 동일한 마스터 키를 기반으로 `SHA256(HMAC_MASTER_KEY + DEVICE_MAC)`을 유도하므로, 마스터 키가 **100% 동일**해야 유효한 UNLOCK 명령으로 집행됩니다.
+   - 백엔드와 금고가 같은 마스터 키로 `SHA256(HMAC_MASTER_KEY + DEVICE_MAC)` 을 만들기 때문에, 세 곳의 마스터 키가 같아야 서명 검사를 통과합니다. 금고 쪽 값은 `src/.env` 에 두면 빌드할 때 펌웨어에 들어갑니다.
+3. **`MQTT_PASS` (금고 브로커 비밀번호, `src/.env`)**:
+   - 두 브로커 `passwd` 의 `SSPI-SAFE-XXXXXX` 계정 비밀번호와 같아야 금고가 브로커에 로그인합니다.
+4. **`OTA_PASSWORD` (무선 업로드 비밀번호, `src/.env`)**:
+   - 펌웨어의 ArduinoOTA 와 `pio run -e esp32_ota -t upload` 가 같은 값을 씁니다. 없으면 펌웨어가 OTA 를 켜지 않습니다.
 
 ---
 
