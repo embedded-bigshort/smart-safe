@@ -1,0 +1,24 @@
+# 라즈베리파이(1순위) 금고 이벤트 수신 리스너 — /etc/systemd/system/sspi-listener.service
+# 비밀값(MQTT_PASS)은 /home/bigshort/app/.env 에서 읽는다 (제어 서버와 같은 파일)
+[Unit]
+Description=SSPI Smart Safe Uplink Listener (두 브로커 구독)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bigshort
+WorkingDirectory=/home/bigshort/app
+Environment=NODE_NAME=sspi
+Environment=LOCAL_BROKER_NAME=sspi
+Environment=LOCAL_MQTT_HOST=127.0.0.1
+Environment=LOCAL_MQTT_PORT=1883
+Environment=REMOTE_BROKER_NAME=sscloud
+Environment=REMOTE_WSS_HOST=sscloud-mqtt.hwaserbit.kr
+Environment=EVENT_LOG=/home/bigshort/app/logs/sspi-events.jsonl
+ExecStart=/usr/bin/python3 -u /home/bigshort/app/uplink_listener.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

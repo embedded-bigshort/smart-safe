@@ -54,6 +54,35 @@ services:
       - sscloud-net
 
   # ----------------------------------------------------------------------------
+  # [컨테이너 4] 금고 이벤트 수신 리스너 (Uplink Listener)
+  # - 자기 브로커(sscloud-mosquitto:1883)와 상대 브로커(wss://sspi-mqtt.hwaserbit.kr/mqtt)를 함께 구독
+  # - 라즈베리파이가 꺼진 동안에도 강제 개방·연결 끊김 기록이 남게 하려는 2순위 쪽 리스너
+  # - 원본 = 저장소 최상위 listener/ (배포할 때 이 폴더 옆에 listener/ 로 복사한다)
+  # ----------------------------------------------------------------------------
+  sscloud-listener:
+    build:
+      context: ./listener
+      dockerfile: Dockerfile
+    container_name: sscloud-listener
+    restart: always
+    environment:
+      - NODE_NAME=sscloud
+      - LOCAL_BROKER_NAME=sscloud
+      - LOCAL_MQTT_HOST=sscloud-mosquitto
+      - LOCAL_MQTT_PORT=1883
+      - REMOTE_BROKER_NAME=sspi
+      - REMOTE_WSS_HOST=sspi-mqtt.hwaserbit.kr
+      - MQTT_USER=${MQTT_USER}
+      - MQTT_PASS=${MQTT_PASS}
+      - EVENT_LOG=/app/logs/sspi-events.jsonl
+    volumes:
+      - listener-logs:/app/logs
+    depends_on:
+      - sscloud-mosquitto
+    networks:
+      - sscloud-net
+
+  # ----------------------------------------------------------------------------
   # [컨테이너 3] Cloudflare Tunnel 데몬 (Zero Trust)
   # - 외부 트래픽을 호스트 포트 개방 없이 도커 내부 네트워크(sscloud-net)로 안전하게 터널링
   # - .env 파일의 TUNNEL_TOKEN 값을 자동으로 읽어 실행합니다.
@@ -70,7 +99,7 @@ services:
       - sscloud-net
 
 # ------------------------------------------------------------------------------
-# 3개 컨테이너 간의 독립 가상 브리지 네트워크 (호스트 포트 충돌 방지)
+# 4개 컨테이너 간의 독립 가상 브리지 네트워크 (호스트 포트 충돌 방지)
 # ------------------------------------------------------------------------------
 networks:
   sscloud-net:
@@ -79,3 +108,4 @@ networks:
 volumes:
   mosquitto-data:
   mosquitto-log:
+  listener-logs:

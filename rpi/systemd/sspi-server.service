@@ -1,0 +1,14 @@
+[Unit]
+Description=SSPI Smart Safe Primary Server
+After=network.target mosquitto.service
+
+[Service]
+Type=simple
+User=bigshort
+WorkingDirectory=/home/bigshort/app
+ExecStart=/usr/bin/python3 /home/bigshort/app/sspi_server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
