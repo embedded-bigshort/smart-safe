@@ -1,0 +1,20 @@
+# 스마트 금고 브로커 ACL (라즈베리파이·sscloud 두 브로커 같은 내용)
+# 계정마다 쓸 수 있는 토픽과 읽을 수 있는 토픽을 나눈다. 여기에 없는 계정·토픽은 모두 거부된다.
+# - 금고: 자기 이벤트·상태만 쓰고, 명령만 읽는다 (다른 금고 이벤트·명령 위조 불가)
+# - 백엔드 서버: 명령만 쓰고, 금고 이벤트·상태만 읽는다 (가짜 «잠김»·«경보» 이벤트 쓰기 불가)
+
+# 금고 (기기 계정 = eFuse MAC 기반 DSN)
+user SSPI-SAFE-E2DC70
+topic write safe/01/event
+topic write safe/01/status
+topic read safe/cmd
+
+# 1순위 라즈베리파이 백엔드 (제어 서버·리스너·이중 발행)
+user sspi_backend_server
+topic write safe/cmd
+topic read safe/01/#
+
+# 2순위 클라우드 백엔드 (제어 서버·리스너·이중 발행)
+user sscloud_backend_server
+topic write safe/cmd
+topic read safe/01/#
