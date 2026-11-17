@@ -200,8 +200,13 @@ except ImportError:  # 패키지가 없으면 디스코드만 닫고 /cmd 는 �
     InvalidSignature = Exception
 
 DISCORD_PUBLIC_KEY = os.environ.get("DISCORD_PUBLIC_KEY", "").strip()
-# 금고를 다룰 수 있는 디스코드 사용자 ID (쉼표로 구분). 비어 있으면 모두 거부하고 누른 사람의 ID 만 기록한다
-DISCORD_ALLOWED_USER_IDS = {x.strip() for x in os.environ.get("DISCORD_ALLOWED_USER_IDS", "").split(",") if x.strip()}
+# 금고를 다룰 수 있는 사람 — ID 를 넣지 않는다 (사용자 2026-11-17 «막 id 넣어주고 그럴 필요 없이»)
+#   관리자     = 그 채널에서 디스코드 «관리자» 권한이 있는 사람(서버 주인 포함) — 인터랙션의 member.permissions
+#   금고 사용자 = 이름이 DISCORD_USER_ROLE_NAME 인 역할을 가진 사람 — 인터랙션의 member.roles 를 서버 역할 목록과 맞춘다
+DISCORD_USER_ROLE_NAME = os.environ.get("DISCORD_USER_ROLE_NAME", "금고 사용자").strip()
+DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()   # 서버 역할 목록을 읽는 데만 쓴다
+DISCORD_ADMINISTRATOR = 1 << 3
+DISCORD_ROLE_REFRESH_SEC = 60   # 역할을 만들거나 이름을 바꾼 뒤 이 안에 반영된다
 # 금고를 다룰 수 있는 디스코드 채널 ID (쉼표로 구분). 비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 기록한다
 DISCORD_ALLOWED_CHANNEL_IDS = {x.strip() for x in os.environ.get("DISCORD_ALLOWED_CHANNEL_IDS", "").split(",") if x.strip()}
 DISCORD_TIMESTAMP_TOLERANCE_SEC = 300   # 워커와 같은 기준 — 가로챈 요청을 나중에 다시 보내는 것을 줄인다
@@ -237,6 +242,8 @@ R_MESSAGE, R_DEFER_MESSAGE, R_DEFER_UPDATE, R_UPDATE = 4, 5, 6, 7
 _discord_lock = threading.Lock()
 _seen_interactions = {}      # 인터랙션 id → 받은 시각 (같은 요청이 두 번 오면 한 번만 처리)
 _used_confirm_messages = {}  # «열기» 확인 버튼이 달린 메시지 id → 누른 시각 (한 번만 쓰게)
+_role_ids = {}               # 디스코드 서버 ID → «금고 사용자» 역할 ID 들 (역할 감시가 채운다 — 인터랙션 중엔 디스코드에 묻지 않는다)
+_role_state = {}             # 기록용 — 바뀔 때만 한 줄 남긴다
 _prefs_cache = {}            # 사람별 알림 설정 — 로컬 브로커 retained 를 계속 받아 둔다(설정 카드를 바로 그리려고)
 
 
@@ -321,6 +328,65 @@ def _set_prefs(user_id, prefs):
     with _discord_lock:
         _prefs_cache[user_id] = dict(prefs)
     return publish_mqtt(TOPIC_PANEL_PREFS.format(user_id), json.dumps(prefs), retain=True)
+
+
+def _discord_get(path):
+    req = urllib.request.Request(f"{DISCORD_API}{path}",
+                                 headers={"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "User-Agent": DISCORD_UA})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        return json.loads(res.read().decode("utf-8"))
+
+
+def _note_role_state(key, text):
+    """역할 감시의 상태 한 줄 — 같은 내용이면 다시 적지 않는다 (60초마다 같은 줄이 쌓이지 않게)."""
+    if _role_state.get(key) != text:
+        _role_state[key] = text
+        log(f"[역할] {text}")
+
+
+def _refresh_roles():
+    """허용 채널이 속한 디스코드 서버마다 «금고 사용자» 역할 ID 를 읽어 둔다. 못 읽으면 이전 값을 그대로 쓴다."""
+    for ch in sorted(DISCORD_ALLOWED_CHANNEL_IDS):
+        try:
+            gid = str(_role_state.get(f"guild:{ch}") or _discord_get(f"/channels/{ch}").get("guild_id") or "")
+            _role_state[f"guild:{ch}"] = gid
+            ids = {r["id"] for r in _discord_get(f"/guilds/{gid}/roles") if r.get("name") == DISCORD_USER_ROLE_NAME}
+        except Exception as e:
+            _note_role_state(f"err:{ch}", f"채널 {ch} 의 역할 목록을 못 읽음 — 이전 값 유지 ({type(e).__name__}: {e})")
+            continue
+        _role_state.pop(f"err:{ch}", None)
+        with _discord_lock:
+            _role_ids[gid] = ids
+        _note_role_state(f"ids:{gid}", f"«{DISCORD_USER_ROLE_NAME}» 역할 {len(ids)}개 (서버 {gid})"
+                         + ("" if ids else " — 그 역할이 없어 관리자만 금고를 다룬다"))
+
+
+def start_role_watch():
+    """역할 목록을 60초마다 다시 읽는다 — 관리자가 역할을 만들거나 사람을 넣고 빼면 그대로 따라간다."""
+    if not DISCORD_BOT_TOKEN:
+        log("[역할] 봇 토큰(DISCORD_BOT_TOKEN)이 없어 역할을 못 읽는다 — 관리자만 금고를 다룬다")
+        return
+
+    def loop():
+        while True:
+            _refresh_roles()
+            time.sleep(DISCORD_ROLE_REFRESH_SEC)
+    threading.Thread(target=loop, name="role-watch", daemon=True).start()
+
+
+def _grade(member, guild_id):
+    """«관리자» / «금고 사용자» / None — 인터랙션에 같이 온 권한·역할만 본다(디스코드에 다시 묻지 않음)."""
+    try:
+        perms = int(member.get("permissions") or 0)
+    except (TypeError, ValueError):
+        perms = 0
+    if perms & DISCORD_ADMINISTRATOR:
+        return "관리자"
+    with _discord_lock:
+        ids = set(_role_ids.get(str(guild_id or ""), set()))
+    if {str(r) for r in member.get("roles") or []} & ids:
+        return "금고 사용자"
+    return None
 
 
 def start_prefs_watch():
@@ -489,23 +555,31 @@ def handle_discord_interaction(raw_bytes, headers):
         # 허용 채널을 채울 때 이 줄의 channel_id 를 쓴다 (user_id 도 같이 남겨 한 번 눌러 둘 다 얻는다)
         log(f"[인터랙션 거부] 허용 안 한 채널 channel_id={channel_id} user_id={user_id} 이름={who} 명령={key}")
         return 200, {"type": R_MESSAGE, "data": _eph("이 채널에서는 금고를 다룰 수 없어요.")}
-    if user_id not in DISCORD_ALLOWED_USER_IDS:
-        # 허용 목록을 채울 때 이 줄의 user_id 를 쓴다
-        log(f"[인터랙션 거부] 허용 목록에 없는 사용자 user_id={user_id} 이름={who} 명령={key} channel_id={channel_id}")
-        return 200, {"type": R_MESSAGE, "data": _eph("이 금고를 다룰 권한이 없어요.")}
+    grade = _grade(member, inter.get("guild_id"))
+    if grade is None:
+        log(f"[인터랙션 거부] 관리자 권한·«{DISCORD_USER_ROLE_NAME}» 역할 없음 user_id={user_id} 이름={who} 명령={key} "
+            f"역할={member.get('roles')} channel_id={channel_id}")
+        return 200, {"type": R_MESSAGE, "data": _eph(
+            f"이 금고를 다룰 권한이 없어요. «{DISCORD_USER_ROLE_NAME}» 역할이 필요해요 — 서버 관리자에게 부탁해 주세요.")}
+    with _discord_lock:
+        known = user_id in _prefs_cache
+    if not known:
+        # 처음 다룬 사람 — 기본 알림 설정을 남겨 리스너가 경고·열림 알림 대상으로 알게 한다 (응답을 늦추지 않게 따로)
+        threading.Thread(target=_set_prefs, args=(user_id, dict(PREF_DEFAULT)), daemon=True).start()
+        log(f"[등록] 처음 다룬 사람 — 기본 알림 설정 저장 user_id={user_id} 이름={who} 등급={grade}")
 
     if action == "PANEL":
         _note("PANEL", user_id, who)
         threading.Thread(target=_delete_later, args=(app_id, token, 6), daemon=True).start()
         return 200, {"type": R_MESSAGE, "data": _eph("조작 카드를 맨 아래에 다시 띄울게요.")}
     if action == "CONFIRM_UNLOCK":
-        log(f"[인터랙션] 열기 확인 물음 user_id={user_id} 이름={who}")
+        log(f"[인터랙션] 열기 확인 물음 user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _confirm_message()}
     if action == "PIN":
         log(f"[인터랙션] 임시 비밀번호 — 키패드 연결 전이라 안내만 user_id={user_id}")
         return 200, {"type": R_MESSAGE, "data": _eph("🔑 임시 비밀번호는 금고 키패드가 연결되면 쓸 수 있어요.")}
     if action == "SETTINGS":
-        log(f"[인터랙션] 알림 설정 열기 user_id={user_id} 이름={who}")
+        log(f"[인터랙션] 알림 설정 열기 user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _settings_message(_pref_of(user_id))}
     if action == "PREF":
         name = key.rsplit(":", 1)[-1]
@@ -526,9 +600,9 @@ def handle_discord_interaction(raw_bytes, headers):
 
     start_offset = _log_size()   # 발행 «전» 위치부터 봐야 빠른 응답을 놓치지 않는다
     sent_at = time.time()
-    _note("ACTOR", user_id, who, action=action)          # 명령보다 먼저 — 리스너가 이름을 먼저 받게
+    _note("ACTOR", user_id, who, action=action, grade=grade)          # 명령보다 먼저 — 리스너가 이름을 먼저 받게
     payload = create_signed_payload(action, "discord", dict(PAYLOAD_EXTRA_BASE, discord_user=user_id))
-    log(f"[인터랙션] {key} → {action} mode={mode} nonce={payload['nonce']} user_id={user_id} 이름={who}")
+    log(f"[인터랙션] {key} → {action} mode={mode} nonce={payload['nonce']} user_id={user_id} 이름={who} 등급={grade}")
     if not publish_mqtt(TOPIC_CMD, json.dumps(payload)):
         fail = "명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요."
         if mode == "confirm":
@@ -619,7 +693,8 @@ if __name__ == '__main__':
     log(f"SSPI Cloud Secondary Server running on 0.0.0.0:{PORT} (이중 발행 대상 {REMOTE_WSS_HOST})")
     closed = discord_closed_reason()
     log("디스코드 인터랙션 " + (f"닫힘 — {closed}" if closed else
-        f"열림 (허용 사용자 {len(DISCORD_ALLOWED_USER_IDS)}명, 허용 채널 {len(DISCORD_ALLOWED_CHANNEL_IDS)}개, 응답 확인 기록 {LISTENER_EVENT_LOG})"))
+        f"열림 (관리자 = 디스코드 관리자 권한, 금고 사용자 = «{DISCORD_USER_ROLE_NAME}» 역할, 허용 채널 {len(DISCORD_ALLOWED_CHANNEL_IDS)}개, 응답 확인 기록 {LISTENER_EVENT_LOG})"))
     if not closed:
         start_prefs_watch()
+        start_role_watch()
     server.serve_forever()

@@ -111,7 +111,8 @@ def alert_card(first_line, title, detail, color):
 
 
 def mentions(ids):
-    return " ".join(f"<@{i}>" for i in ids)
+    """사람 ID 는 <@ID>, 앞에 & 를 붙인 역할 ID 는 <@&ID> 로."""
+    return " ".join(f"<@&{i[1:]}>" if str(i).startswith("&") else f"<@{i}>" for i in ids)
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +188,10 @@ class Panel:
         return V2 | (SILENT if (self.silent or not ping) else 0)
 
     def _allowed(self, ids):
-        return {"parse": []} if (self.silent or not ids) else {"parse": [], "users": list(ids)}
+        if self.silent or not ids:
+            return {"parse": []}
+        return {"parse": [], "users": [i for i in ids if not str(i).startswith("&")],
+                "roles": [str(i)[1:] for i in ids if str(i).startswith("&")]}
 
     def post(self, components, ping_ids=()):
         st, msg = self._req("POST", f"/channels/{self.channel}/messages", {
