@@ -127,7 +127,9 @@ NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_E
 # 지문 번호 → 이름 (선택, «1=화섭,2=민수»). 없으면 «1번 지문» 으로 적는다
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
 FP_MATCH_KEEP_SEC = 5    # 지문 일치(FP_MATCH) 뒤 이 안에 열리면 그 지문으로 연 것으로 본다
-ALARM_WHAT = {"ILLEGAL_OPEN_ATTEMPT": "잠긴 채로 열림", "TAMPER_DETECTED": "강제 개방",
+# 경보 카드 둘째 줄 — 제목(«강제 개방 감지»)을 되풀이하지 않고 무슨 일인지 적는다 (사용자 2026-11-17 «이대로 바꿔»).
+# 금고에는 파손 감지기가 없다(뚫림 감지 판 = 발표 때 설명만) — TAMPER_DETECTED 는 펌웨어 시리얼 시험 키 `f` 에서만 난다.
+ALARM_WHAT = {"ILLEGAL_OPEN_ATTEMPT": "잠긴 채로 문이 열림", "TAMPER_DETECTED": "시리얼(시험)",
               "ALARM_RESTORED_AFTER_REBOOT": "재부팅 뒤 경보 유지"}
 
 # ---------------------------------------------------------------------------
@@ -368,7 +370,9 @@ def _conn_line(d):
         # 리스너가 켜진 뒤 금고에서 실시간 신호를 아직 못 받았다 — retained ONLINE 은 옛 값일 수 있다(2026-11-17 실측:
         # 라즈베리파이가 꺼져 있던 동안의 ONLINE 이 남아 «연결됨» 으로 잘못 보였다)
         return f"⚪ 연결 확인 전 · 마지막 경로 {where}"
-    return f"🟢 연결됨 · {where} · {dp.ts_rel(d.last_seen)} 확인"
+    # 연결된 동안엔 시각을 안 적는다 — 카드는 사건 때만 다시 그려져 «N분 전 확인» 이 계속 늘어 오래 못 본 것처럼 읽힌다.
+    # 연결 여부는 금고 keepalive 30초 + 브로커 LWT + 끊김 유예가 이미 주기적으로 본다 (사용자 2026-11-17 «이렇게 하면 될듯?»)
+    return f"🟢 연결됨 · {where}"
 
 
 def _control_args(d):
@@ -376,7 +380,7 @@ def _control_args(d):
     state = d.state or "?"
     if state == "FORCED_ENTRY_ALARM":
         return (STATE_TITLE[state],
-                f"{dp.ts_short(d.alarm_at or time.time())} 침입 감지 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
     return STATE_TITLE.get(state, "❔ 상태 모름"), _conn_line(d), False
 
 
@@ -475,7 +479,7 @@ def _panel_alert(d, kind, detail):
     """경보·경고·끊김 → 새 카드(사람 부름) + 맨 아래 조작 카드."""
     now = time.time()
     if kind == "FORCED":
-        args = ("🚨 금고가 강제로 열렸어요. 바로 확인해 주세요.", "🚨 침입 감지",
+        args = ("🚨 금고가 강제로 열렸어요. 바로 확인해 주세요.", "🚨 강제 개방 감지",
                 f"{dp.ts_short(d.alarm_at or now)} · {ALARM_WHAT.get(detail, '경보')}", dp.RED, _ping("alarm"))
     elif kind == "AJAR":
         args = ("⚠️ 금고 문이 덜 닫혔어요. 잠금고리를 걸어 주세요.", "⚠️ 덜 닫힘",
@@ -605,7 +609,7 @@ def on_event(broker, payload, raw, retained):
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
             else:
                 d.alarm_at = ts if isinstance(ts, (int, float)) and not common.get("late_sec") else time.time()
-                record("ALERT", device, "침입 감지: FORCED_ENTRY_ALARM", state=state, **common)
+                record("ALERT", device, "강제 개방 감지: FORCED_ENTRY_ALARM", state=state, **common)
                 trigger_emergency_alert(device, state, detail, broker=broker, retained=retained, panel_kind="FORCED",
                                         card=build_card("FORCED", device, broker, detail, payload.get("ts"),
                                                         common.get("late_sec"), payload.get("queued", False)))
