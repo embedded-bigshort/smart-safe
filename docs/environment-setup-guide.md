@@ -49,10 +49,9 @@
 | `rpi/.env.example` | `DEFAULT_TARGET_DSN` | [상대경로: rpi/sspi_server.py] 명령을 보낼 기본 금고 — 없으면 서버 코드의 기본값을 쓴다 |
 | `rpi/.env.example` | `HMAC_SECRET` | [옛 이름] HMAC_MASTER_KEY 의 예전 이름 — 서버는 HMAC_MASTER_KEY 를 먼저 읽고 그게 없을 때만 이 값을 쓴다 (같은 값을 넣거나 비워 둠) |
 | `rpi/.env.example` | `DISCORD_PUBLIC_KEY` | 디스코드 연동 (2026-11-17) Developer Portal → 앱 → General Information 의 Public Key (서명 재확인용, 비밀은 아님) |
-| `rpi/.env.example` | `DISCORD_ALLOWED_USER_IDS` | 금고를 다룰 수 있는 디스코드 사용자 ID, 쉼표로 구분 (비어 있으면 모두 거부하고 누른 사람 ID 만 서버 기록에 남김) |
 | `rpi/.env.example` | `DISCORD_ALLOWED_CHANNEL_IDS` | 금고를 다룰 수 있는 디스코드 채널 ID, 쉼표로 구분 (비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 서버 기록에 남김) |
 | `rpi/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
-| `rpi/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token) |
+| `rpi/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드·역할 목록 읽기 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token). 금고를 다룰 수 있는 사람은 ID 를 넣지 않고 디스코드 «관리자» 권한과 «금고 사용자» 역할로 정한다 |
 | `rpi/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
 | `rpi/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
 | `cloud/.env.example` | `TUNNEL_TOKEN` | [상대경로: cloud/docker-compose.yml] Cloudflare Zero Trust Tunnel 커넥터 토큰 |
@@ -64,10 +63,9 @@
 | `cloud/.env.example` | `DEFAULT_TARGET_DSN` | [상대경로: cloud/server/server.py·listener] 명령을 보낼 기본 금고 — compose 가 그대로 넘기므로 비우면 빈 값이 되어 대상 금고가 정해지지 않는다 (반드시 채움) |
 | `cloud/.env.example` | `HMAC_SECRET` | [옛 이름] HMAC_MASTER_KEY 의 예전 이름 — 서버는 HMAC_MASTER_KEY 를 먼저 읽고 그게 없을 때만 이 값을 쓴다 (같은 값을 넣거나 비워 둠) |
 | `cloud/.env.example` | `DISCORD_PUBLIC_KEY` | 디스코드 연동 (2026-11-17) Developer Portal → 앱 → General Information 의 Public Key (서명 재확인용, 비밀은 아님) |
-| `cloud/.env.example` | `DISCORD_ALLOWED_USER_IDS` | 금고를 다룰 수 있는 디스코드 사용자 ID, 쉼표로 구분 (비어 있으면 모두 거부하고 누른 사람 ID 만 서버 기록에 남김) |
 | `cloud/.env.example` | `DISCORD_ALLOWED_CHANNEL_IDS` | 금고를 다룰 수 있는 디스코드 채널 ID, 쉼표로 구분 (비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 서버 기록에 남김) |
 | `cloud/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
-| `cloud/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token) |
+| `cloud/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드·역할 목록 읽기 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token). 금고를 다룰 수 있는 사람은 ID 를 넣지 않고 디스코드 «관리자» 권한과 «금고 사용자» 역할로 정한다 |
 | `cloud/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
 | `cloud/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
 | `src/.env.example` | `DEVICE_MAC` | [참고용 — 빌드가 읽지 않음] eFuse 공장 출하 고유 MAC 주소 (펌웨어가 실행 중에 읽는다, esptool read_mac 으로 확인) |

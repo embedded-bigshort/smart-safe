@@ -93,8 +93,11 @@ SUPPRESS_NOTIFICATIONS = 4096   # 사람이 할 일이 없는 알림(해소)은 
 # 디스코드 금고 채널 카드 (봇 토큰은 비밀값 — .env 에만). 둘 중 하나라도 없으면 채널 카드는 끈다
 DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 DISCORD_PANEL_CHANNEL_ID = os.environ.get("DISCORD_PANEL_CHANNEL_ID", "").strip()
-# 경보 때 부를 사람 = 서버의 허용 사용자와 같은 목록
-DISCORD_ALLOWED_USER_IDS = [x.strip() for x in os.environ.get("DISCORD_ALLOWED_USER_IDS", "").split(",") if x.strip()]
+# 부를 사람 — ID 를 넣지 않는다 (사용자 2026-11-17 «막 id 넣어주고 그럴 필요 없이»): 경보 = «금고 사용자» 역할 멘션,
+# 경고·열림 = 그 알림을 켜 둔 사람 중 지금도 관리자 권한이나 그 역할이 있는 사람(부르기 직전에 디스코드에 확인)
+DISCORD_USER_ROLE_NAME = os.environ.get("DISCORD_USER_ROLE_NAME", "금고 사용자").strip()
+DISCORD_ADMINISTRATOR = 1 << 3
+ROLE_CACHE_SEC = 60
 # 1(기본) = 무음 시험 — 모든 카드에 «무음» 을 붙이고 아무도 부르지 않는다. 실제로 쓸 때만 0
 DISCORD_SILENT = os.environ.get("DISCORD_SILENT", "1").strip() != "0"
 DISCORD_API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
@@ -346,11 +349,67 @@ def _pref(uid):
     return dict(PREF_DEFAULT, **_prefs.get(uid, {}))
 
 
+_guild = {"id": None, "owner": None, "roles_at": 0.0, "user_roles": set(), "admin_roles": set(), "state": None}
+_member_roles = {}              # 디스코드 사용자 ID → (읽은 시각, 역할 ID 집합)
+
+
 def _ping(kind):
-    """부를 사람 — 경보는 등록된 모두, 경고·열림은 그 알림을 켠 사람만."""
+    """부를 사람의 종류만 정해 둔다 — 실제 대상은 카드 작업 줄에서 디스코드에 확인하며 고른다(_resolve_ping)."""
+    return kind
+
+
+def _guild_roles():
+    """패널 채널이 속한 서버의 «금고 사용자» 역할·관리자 권한 역할을 60초마다 다시 읽는다 (카드 작업 줄에서만 부른다)."""
+    g = _guild
+    if time.time() - g["roles_at"] < ROLE_CACHE_SEC:
+        return g
+    try:
+        if not g["id"]:
+            _, ch = PANEL._req("GET", f"/channels/{DISCORD_PANEL_CHANNEL_ID}")
+            g["id"] = str((ch or {}).get("guild_id") or "")
+            _, gi = PANEL._req("GET", f"/guilds/{g['id']}")
+            g["owner"] = str((gi or {}).get("owner_id") or "")
+        st, roles = PANEL._req("GET", f"/guilds/{g['id']}/roles")
+        if not isinstance(roles, list):
+            raise RuntimeError(f"http={st}")
+        g["user_roles"] = {r["id"] for r in roles if r.get("name") == DISCORD_USER_ROLE_NAME}
+        g["admin_roles"] = {r["id"] for r in roles if int(r.get("permissions") or 0) & DISCORD_ADMINISTRATOR}
+        g["roles_at"] = time.time()
+        state = f"«{DISCORD_USER_ROLE_NAME}» 역할 {len(g['user_roles'])}개 · 관리자 권한 역할 {len(g['admin_roles'])}개"
+    except Exception as e:
+        state = f"역할 목록을 못 읽음 — 이전 값 유지 ({type(e).__name__}: {e})"
+    if state != g["state"]:         # 바뀔 때만 한 줄
+        g["state"] = state
+        record("INFO", "-", f"디스코드 {state}", guild=g["id"])
+    return g
+
+
+def _authorized(uid, g):
+    """지금도 관리자(서버 주인·관리자 권한 역할)이거나 «금고 사용자» 역할이 있는가 — 60초 동안 기억."""
+    if uid and uid == g.get("owner"):
+        return True
+    at, roles = _member_roles.get(uid, (0.0, set()))
+    if time.time() - at >= ROLE_CACHE_SEC:
+        try:
+            st, m = PANEL._req("GET", f"/guilds/{g['id']}/members/{uid}")
+            if st == 200:
+                roles = {str(r) for r in (m or {}).get("roles") or []}
+            elif st == 404:            # 서버를 나갔다
+                roles = set()
+            _member_roles[uid] = (time.time(), roles)
+        except Exception as e:
+            record("WARN", "-", "디스코드 사용자 역할 확인 실패 — 이전 값으로 판단", user_id=uid, error=f"{type(e).__name__}: {e}")
+    return bool(roles & (g["user_roles"] | g["admin_roles"]))
+
+
+def _resolve_ping(kind):
+    """경보 = «금고 사용자» 역할 멘션(역할은 «누구나 멘션 가능» 이어야 울린다) · 경고·열림 = 켜 둔 사람 중 지금도 자격 있는 사람."""
+    if not kind or PANEL is None:
+        return []
+    g = _guild_roles()
     if kind == "alarm":
-        return list(DISCORD_ALLOWED_USER_IDS)
-    return [u for u in DISCORD_ALLOWED_USER_IDS if _pref(u).get(kind)]
+        return [f"&{r}" for r in sorted(g["user_roles"])]
+    return [u for u in sorted(_prefs) if _pref(u).get(kind) and _authorized(u, g)]
 
 
 def _panel_mine(d):
@@ -408,7 +467,7 @@ def _who_line(now, action=None, fixed=None):
 
 def _flow_open(title, now, ping, action=None, fixed=None):
     PANEL.freeze_control(title, _who_line(now, action, fixed), dp.GREEN)
-    PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, ping)
+    PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, _resolve_ping(ping))
 
 
 def _flow_locked(title, now, control, action=None, fixed=None):
@@ -424,7 +483,7 @@ def _flow_alert(first, title, detail, color, ping, control):
     for old in PANEL.find_all(dp.CARD_CONTROL):
         PANEL.delete(old)
     PANEL.cache[dp.CARD_CONTROL] = None
-    PANEL.post_alert(first, title, detail, color, ping)
+    PANEL.post_alert(first, title, detail, color, _resolve_ping(ping))
     PANEL.show_control(*control)
 
 
@@ -693,7 +752,7 @@ def make_client(broker_name, host, port, transport):
 def main():
     record("INFO", "-", "리스너 시작", node=NODE_NAME, local=f"{LOCAL_BROKER_NAME}@{LOCAL_MQTT_HOST}:{LOCAL_MQTT_PORT}",
            remote=f"{REMOTE_BROKER_NAME}@wss://{REMOTE_WSS_HOST}/mqtt", grace_sec=OFFLINE_GRACE_SEC, log=EVENT_LOG,
-           discord=(f"채널 카드 켜짐 ({'무음 시험' if DISCORD_SILENT else '알림 켬'}, 부를 사람 {len(DISCORD_ALLOWED_USER_IDS)}명)"
+           discord=(f"채널 카드 켜짐 ({'무음 시험' if DISCORD_SILENT else '알림 켬'}, 경보 멘션 = «{DISCORD_USER_ROLE_NAME}» 역할)"
                     if PANEL is not None else ("웹훅 설정됨" if DISCORD_WEBHOOK_URL else "웹훅 미설정 — 기록만")))
     clients = [
         make_client(LOCAL_BROKER_NAME, LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, "tcp"),
