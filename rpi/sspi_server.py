@@ -310,7 +310,7 @@ def _settings_message(prefs, ephemeral=True):
         {"type": 17, "accent_color": 0x5865F2, "components": [
             {"type": 10, "content": "**🔔 알림 설정**\n-# 폰 알림 받을 항목 · 나에게만 보임"},
             {"type": 14, "divider": True, "spacing": 1},
-            row("🚨 경보", "침입·강제 개방 · 항상 받음", True, "safe:pref:alarm", locked=True),
+            row("🚨 경보", "강제 개방 · 항상 받음", True, "safe:pref:alarm", locked=True),
             row("⚠️ 경고", "덜 닫힘·연결 끊김·비밀번호 5회 오류", prefs["warn"], "safe:pref:warn"),
             row("🔓 열림", "원격·키패드로 열 때 나를 부름", prefs["activity"], "safe:pref:activity")]}]}
 
