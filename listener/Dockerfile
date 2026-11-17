@@ -6,6 +6,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY uplink_listener.py .
+COPY uplink_listener.py discord_panel.py ./
 
 CMD ["python", "-u", "uplink_listener.py"]

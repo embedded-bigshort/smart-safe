@@ -2,7 +2,7 @@
  * SSPI 스마트 금고 Failover Gateway Worker
  * - 단일 진입 도메인: safe.hwaserbit.kr
  * - 역할:
- *   1. 디스코드 인터랙션 웹훅 (POST /interactions) 1.2초 타임아웃 감시 및 페일오버
+ *   1. 디스코드 인터랙션 웹훅 (POST /interactions) — 디스코드 Ed25519 서명 검증 후 1.2초 타임아웃 감시 및 페일오버
  *   2. 직접 제어 명령 (POST /cmd) 자동 페일오버
  *   3. 헬스체크 (GET /health)
  *   4. [NEW] 금고 단말 전용 WSS MQTT 투명 프록시 (GET /mqtt, Upgrade: websocket)
@@ -29,6 +29,42 @@ const SECONDARY_MQTT_WSS  = "https://sscloud-mqtt.hwaserbit.kr/mqtt";
 
 // 디스코드 3초 제한을 지키기 위한 1순위 대기 상한 (1.2초)
 const PRIMARY_TIMEOUT_MS = 1200;
+
+// 디스코드 요청의 타임스탬프가 지금과 이만큼(초) 넘게 차이 나면 거부한다
+// — 가로챈 요청을 한참 뒤에 다시 보내는 것을 줄이려는 것 (에이전트 판단, 디스코드 문서에는 기준이 없다)
+const DISCORD_TIMESTAMP_TOLERANCE_SEC = 300;
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+// 디스코드 Ed25519 서명 검사 — 서명 대상은 «X-Signature-Timestamp 값 + 요청 본문 원문» 이다 (디스코드 공식 문서).
+// 공개키는 Cloudflare 대시보드 Secret DISCORD_PUBLIC_KEY 로만 받는다.
+async function verifyDiscordSignature(request, rawBytes, publicKeyBytes) {
+  const signature = request.headers.get("X-Signature-Ed25519") || "";
+  const timestamp = request.headers.get("X-Signature-Timestamp") || "";
+  if (!signature || !timestamp) return { ok: false, reason: "서명 헤더 없음" };
+  const sigBytes = hexToBytes(signature);
+  if (!sigBytes || sigBytes.length !== 64) return { ok: false, reason: "서명 형식 틀림" };
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > DISCORD_TIMESTAMP_TOLERANCE_SEC) {
+    return { ok: false, reason: "타임스탬프가 허용 범위 밖" };
+  }
+  const tsBytes = new TextEncoder().encode(timestamp);
+  const message = new Uint8Array(tsBytes.length + rawBytes.length);
+  message.set(tsBytes, 0);
+  message.set(rawBytes, tsBytes.length);
+  try {
+    const key = await crypto.subtle.importKey("raw", publicKeyBytes, { name: "Ed25519" }, false, ["verify"]);
+    const valid = await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, message);
+    return valid ? { ok: true } : { ok: false, reason: "서명 불일치" };
+  } catch (e) {
+    return { ok: false, reason: `검증 오류 ${e.name}` };
+  }
+}
 
 // 대시보드에 비밀값이 등록되지 않았을 때 돌려주는 응답
 // — 요청을 통과시키지 않고(닫힌 쪽으로 실패), 왜 막혔는지를 알린다. 값 자체는 출력하지 않는다.
@@ -99,7 +135,27 @@ export default {
     // 2. 디스코드 인터랙션 웹훅 (POST /interactions)
     // =========================================================================
     if (url.pathname === "/interactions" && request.method === "POST") {
-      const rawBody = await request.text();
+      // 공개키가 없으면 누구 요청인지 가릴 수 없다 — 넘기지 않고 원인을 알린다
+      const publicKeyHex = (env && env.DISCORD_PUBLIC_KEY) ? env.DISCORD_PUBLIC_KEY.trim() : "";
+      if (!publicKeyHex) {
+        return missingSecretResponse("DISCORD_PUBLIC_KEY");
+      }
+      const publicKeyBytes = hexToBytes(publicKeyHex);
+      if (!publicKeyBytes || publicKeyBytes.length !== 32) {
+        console.error("[설정 오류] DISCORD_PUBLIC_KEY 가 32바이트 16진수가 아닙니다 (Developer Portal 의 Public Key 를 그대로 넣었는지 확인)");
+        return missingSecretResponse("DISCORD_PUBLIC_KEY");
+      }
+
+      // 서명은 본문 «원문 바이트» 로 검사해야 하므로 글자로 바꾸기 전에 받아 둔다
+      const rawBytes = new Uint8Array(await request.arrayBuffer());
+      const verified = await verifyDiscordSignature(request, rawBytes, publicKeyBytes);
+      if (!verified.ok) {
+        // 디스코드는 엔드포인트를 등록한 뒤에도 일부러 틀린 서명을 보내 401 이 오는지 본다 (공식 문서)
+        console.warn(`[인터랙션 거부] 디스코드 서명 검증 실패 — ${verified.reason}`);
+        return new Response("invalid request signature", { status: 401 });
+      }
+      const rawBody = new TextDecoder().decode(rawBytes);
+
       let reqData = {};
       try {
         reqData = JSON.parse(rawBody);
@@ -107,7 +163,7 @@ export default {
         return new Response("Invalid JSON", { status: 400 });
       }
 
-      // Discord PING (Type 1) 핸드셰이크는 Worker 엣지에서 즉시 PONG 응답
+      // Discord PING (Type 1) 핸드셰이크는 서명 확인 뒤 Worker 엣지에서 즉시 PONG 응답
       if (reqData.type === 1) {
         return new Response(JSON.stringify({ type: 1 }), {
           headers: { "Content-Type": "application/json" }
@@ -119,6 +175,14 @@ export default {
         return missingSecretResponse("GATEWAY_SECRET");
       }
 
+      // 서버도 같은 서명을 한 번 더 확인할 수 있게 서명 헤더 두 개를 그대로 넘긴다 (본문은 원문 바이트 그대로)
+      const interactionHeaders = {
+        "Content-Type": "application/json",
+        "x-gateway-secret": gatewaySecret,
+        "x-signature-ed25519": request.headers.get("X-Signature-Ed25519"),
+        "x-signature-timestamp": request.headers.get("X-Signature-Timestamp")
+      };
+
       // [1순위 시도] 온프레미스 라즈베리파이 (비밀 헤더 주입)
       try {
         const controller = new AbortController();
@@ -126,11 +190,8 @@ export default {
 
         const primaryRes = await fetch(`${PRIMARY_HTTP_HOST}/interactions`, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-gateway-secret": gatewaySecret
-          },
-          body: rawBody,
+          headers: interactionHeaders,
+          body: rawBytes,
           signal: controller.signal
         });
         clearTimeout(timeoutId);
@@ -153,11 +214,8 @@ export default {
         try {
           const secondaryRes = await fetch(`${SECONDARY_HTTP_HOST}/interactions`, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-gateway-secret": gatewaySecret
-            },
-            body: rawBody,
+            headers: interactionHeaders,
+            body: rawBytes,
             signal: AbortSignal.timeout(1200)
           });
 

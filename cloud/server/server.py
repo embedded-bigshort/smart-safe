@@ -4,7 +4,7 @@ SSPI 스마트 금고 2순위 클라우드 핫스페어 제어 서버 (Secondary
 - 포트: 8000
 - 역할:
   1. GET  /health       : 헬스체크 응답 (Cloudflare Gateway 타임아웃 감지용)
-  2. POST /interactions : 디스코드 연동 보류 중 — 서명 검증을 붙이기 전까지 503 으로 거부
+  2. POST /interactions : 디스코드 버튼·슬래시 — 서명 재확인·허용 사용자·정해 둔 명령(UNLOCK·SEAL·STATUS)만 발행
   3. POST /cmd          : 직접 제어 명령 수신 (JSON: {"action": "UNLOCK", ...})
 - MQTT 브로커 연동: 내부 도커 네트워크 sscloud-mosquitto:1883 토픽 safe/cmd 발행
 """
@@ -16,6 +16,8 @@ import os
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 import paho.mqtt.client as paho_mqtt
 import paho.mqtt.publish as publish
@@ -109,7 +111,7 @@ def _new_mqtt_client(transport="tcp"):
     return paho_mqtt.Client(transport=transport)
 
 
-def _dual_publish_remote(topic, payload_str):
+def _dual_publish_remote(topic, payload_str, retain=False):
     """같은 명령을 상대 노드 브로커에도 넣는다 — 금고가 어느 브로커에 붙어 있든 받게 하려는 것.
 
     예전에는 인증서 검증을 끈 채 0.5초 뒤 결과를 보지 않고 끝내서,
@@ -137,7 +139,7 @@ def _dual_publish_remote(topic, payload_str):
             raise TimeoutError("접속 응답(connack) 없음")
         if result["connack"] != 0:
             raise ConnectionRefusedError(f"상대 브로커가 거부함 (connack={result['connack']})")
-        info = client.publish(topic, payload_str, qos=1)
+        info = client.publish(topic, payload_str, qos=1, retain=retain)
         mid = info.mid
         info.wait_for_publish(timeout=REMOTE_PUBLISH_TIMEOUT)
         if not info.is_published():
@@ -153,7 +155,7 @@ def _dual_publish_remote(topic, payload_str):
             pass
         client.loop_stop()
 
-def publish_mqtt(topic, payload_str):
+def publish_mqtt(topic, payload_str, retain=False):
     success = False
     try:
         publish.single(
@@ -162,15 +164,385 @@ def publish_mqtt(topic, payload_str):
             hostname=MQTT_HOST,
             port=MQTT_PORT,
             auth={"username": MQTT_USER, "password": MQTT_PASS},
-            keepalive=5
+            keepalive=5,
+            retain=retain
         )
         success = True
     except Exception as e:
         log(f"[로컬 발행] 실패 → {MQTT_HOST}:{MQTT_PORT} topic={topic} 이유={type(e).__name__}: {e}")
 
     # 상대 노드 브로커로도 백그라운드 발행 (워커의 2순위 응답 상한 1.2초를 넘기지 않으려고 기다리지 않는다)
-    threading.Thread(target=_dual_publish_remote, args=(topic, payload_str), daemon=True).start()
+    threading.Thread(target=_dual_publish_remote, args=(topic, payload_str, retain), daemon=True).start()
     return success
+
+# 디스코드 결과 메시지의 «경로» 칸에 찍는 이 노드 이름, 디스코드로 낸 명령에 붙이는 값
+NODE_LABEL = "sscloud"
+PAYLOAD_EXTRA_BASE = {"failover_active": True}
+
+# ---------------------------------------------------------------------------
+# 디스코드 인터랙션 (/interactions) — 금고 채널 조작 카드의 버튼·슬래시
+# ---------------------------------------------------------------------------
+# 워커가 디스코드 서명(Ed25519)을 확인해 넘기지만, 게이트웨이 비밀값만 가진 쪽이 워커를 건너뛰고
+# 여기로 바로 넣는 길도 막으려고 서명을 한 번 더 확인한다. 공개키가 없으면 /interactions 는 닫힌 채(503)다.
+#
+# 채널 카드를 그리는 것은 리스너(listener/discord_panel.py)다. 여기서는 받은 버튼을 확인해 금고에 명령을 보내고
+# «누가 무엇을 눌렀는지» 를 백엔드 전용 토픽으로 리스너에 알린다(두 브로커에 같이 — 어느 노드 리스너가
+# 채널을 맡든 받게). 누른 사람에게만 필요한 확인·설정·실패 안내는 «나에게만 보이는» 메시지로 하고,
+# 조작 한 번에 메시지 하나 — 그 자리에서 고치고, 끝나면 지운다.
+#
+# ⚠ 워커는 1순위 응답을 1.2초까지만 기다리고 2순위로 넘긴다. 여기서 1.2초를 넘기면 같은 버튼이 두 서버에서
+# 두 번 처리되므로, 응답은 늘 바로 돌려주고 금고 응답 기다리기·메시지 고치기는 뒤(스레드)에서 한다.
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except ImportError:  # 패키지가 없으면 디스코드만 닫고 /cmd 는 그대로 돈다
+    Ed25519PublicKey = None
+    InvalidSignature = Exception
+
+DISCORD_PUBLIC_KEY = os.environ.get("DISCORD_PUBLIC_KEY", "").strip()
+# 금고를 다룰 수 있는 디스코드 사용자 ID (쉼표로 구분). 비어 있으면 모두 거부하고 누른 사람의 ID 만 기록한다
+DISCORD_ALLOWED_USER_IDS = {x.strip() for x in os.environ.get("DISCORD_ALLOWED_USER_IDS", "").split(",") if x.strip()}
+# 금고를 다룰 수 있는 디스코드 채널 ID (쉼표로 구분). 비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 기록한다
+DISCORD_ALLOWED_CHANNEL_IDS = {x.strip() for x in os.environ.get("DISCORD_ALLOWED_CHANNEL_IDS", "").split(",") if x.strip()}
+DISCORD_TIMESTAMP_TOLERANCE_SEC = 300   # 워커와 같은 기준 — 가로챈 요청을 나중에 다시 보내는 것을 줄인다
+DISCORD_REPLY_WAIT_SEC = 8              # 금고 응답(리스너 기록)을 기다리는 상한
+DISCORD_API = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
+DISCORD_UA = "DiscordBot (https://safe.hwaserbit.kr, 1.0)"
+# 같은 노드의 리스너가 남기는 한 줄 JSON — 명령을 보낸 뒤 금고가 실제로 바뀌었는지 여기서 확인한다
+LISTENER_EVENT_LOG = os.environ.get(
+    "LISTENER_EVENT_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sspi-events.jsonl"))
+
+# 백엔드끼리만 쓰는 토픽 (금고는 읽지도 쓰지도 못한다 — ACL)
+TOPIC_PANEL_NOTE = "safe/01/panel/note"          # 누가 무엇을 눌렀는지 → 채널을 맡은 리스너가 카드에 적는다
+TOPIC_PANEL_PREFS = "safe/01/panel/prefs/{}"     # 사람별 알림 설정 (retained)
+PREF_DEFAULT = {"warn": True, "activity": False}
+
+# 받는 명령은 이 두 표에 있는 것뿐이다 (그 밖은 아무것도 발행하지 않는다)
+# «봉인» 은 «잠금» 으로 바뀌었다(2026-11-17) — 명령을 다시 등록하기 전 옛 이름도 받는다
+DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉인": "SEAL", "상태": "STATUS"}
+DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLOCK", "safe:seal": "SEAL",
+                   "safe:status": "STATUS", "safe:settings": "SETTINGS", "safe:pref:warn": "PREF",
+                   "safe:pref:activity": "PREF", "safe:pin": "PIN"}
+# 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
+EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY"}
+STATE_KO = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림 · 곧 자동 잠금", "SOLENOID_ACTIVE": "🚪 문 열림",
+            "OPEN": "🚪 문 열림", "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
+BROKER_KO = {"sspi": "라즈베리파이", "sscloud": "클라우드"}
+EPHEMERAL = 1 << 6
+COMPONENTS_V2 = 1 << 15
+NO_MENTIONS = {"parse": []}
+# 인터랙션 응답 종류 (디스코드 공식): 메시지 · «생각 중» · 버튼 확인만 · 버튼 달린 메시지 고치기
+R_MESSAGE, R_DEFER_MESSAGE, R_DEFER_UPDATE, R_UPDATE = 4, 5, 6, 7
+
+_discord_lock = threading.Lock()
+_seen_interactions = {}      # 인터랙션 id → 받은 시각 (같은 요청이 두 번 오면 한 번만 처리)
+_used_confirm_messages = {}  # «열기» 확인 버튼이 달린 메시지 id → 누른 시각 (한 번만 쓰게)
+_prefs_cache = {}            # 사람별 알림 설정 — 로컬 브로커 retained 를 계속 받아 둔다(설정 카드를 바로 그리려고)
+
+
+def discord_closed_reason():
+    """디스코드 인터랙션을 열 수 없는 이유. 열 수 있으면 빈 문자열."""
+    if Ed25519PublicKey is None:
+        return "파이썬 cryptography 패키지 없음"
+    if not DISCORD_PUBLIC_KEY:
+        return "DISCORD_PUBLIC_KEY 미설정"
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(DISCORD_PUBLIC_KEY))
+    except Exception:
+        return "DISCORD_PUBLIC_KEY 형식 틀림 (32바이트 16진수여야 함)"
+    return ""
+
+
+def verify_discord_signature(raw_bytes, signature, timestamp):
+    """서명 대상 = X-Signature-Timestamp 값 + 본문 원문 (디스코드 공식 문서). 통과하면 빈 문자열, 아니면 이유."""
+    if not signature or not timestamp:
+        return "서명 헤더 없음"
+    try:
+        ts = float(timestamp)
+    except ValueError:
+        return "타임스탬프 형식 틀림"
+    if abs(time.time() - ts) > DISCORD_TIMESTAMP_TOLERANCE_SEC:
+        return "타임스탬프가 허용 범위 밖"
+    try:
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(DISCORD_PUBLIC_KEY))
+        key.verify(bytes.fromhex(signature), timestamp.encode("utf-8") + raw_bytes)
+    except (InvalidSignature, ValueError):
+        return "서명 불일치"
+    return ""
+
+
+def _remember_once(table, key, keep_sec=900):
+    """처음 보는 key 면 기록하고 True, 이미 본 것이면 False. 15분 지난 것은 지운다."""
+    now = time.time()
+    with _discord_lock:
+        for k in [k for k, t in table.items() if now - t > keep_sec]:
+            del table[k]
+        if key in table:
+            return False
+        table[key] = now
+        return True
+
+
+# --- 나에게만 보이는 메시지 ----------------------------------------------------
+def _eph(text, components=None):
+    data = {"content": text, "flags": EPHEMERAL, "allowed_mentions": NO_MENTIONS}
+    if components is not None:
+        data["components"] = components
+    return data
+
+
+def _confirm_message():
+    return _eph("원격으로 열까요? 15초 후 자동으로 잠겨요.", [{"type": 1, "components": [
+        {"type": 2, "style": 1, "label": "열기", "emoji": {"name": "🔓"}, "custom_id": "safe:unlock_confirm"}]}])
+
+
+def _settings_message(prefs, ephemeral=True):
+    """알림 설정 카드 — 줄마다 설명 + 오른쪽 켜짐/꺼짐 버튼. 경보는 늘 켜짐(끌 수 없음)."""
+    def row(title, sub, on, custom_id, locked=False):
+        return {"type": 9, "components": [{"type": 10, "content": f"**{title}**\n-# {sub}"}],
+                "accessory": {"type": 2, "style": 3 if on else 2, "label": "켜짐" if on else "꺼짐",
+                              "custom_id": custom_id, "disabled": locked}}
+    return {"flags": (EPHEMERAL if ephemeral else 0) | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS, "components": [
+        {"type": 17, "accent_color": 0x5865F2, "components": [
+            {"type": 10, "content": "**🔔 알림 설정**\n-# 폰 알림 받을 항목 · 나에게만 보임"},
+            {"type": 14, "divider": True, "spacing": 1},
+            row("🚨 경보", "침입·강제 개방 · 항상 받음", True, "safe:pref:alarm", locked=True),
+            row("⚠️ 경고", "덜 닫힘·연결 끊김·비밀번호 5회 오류", prefs["warn"], "safe:pref:warn"),
+            row("🔓 열림", "원격·키패드로 열 때 나를 부름", prefs["activity"], "safe:pref:activity")]}]}
+
+
+# --- 사람별 알림 설정 (retained) -------------------------------------------------
+def _pref_of(user_id):
+    with _discord_lock:
+        return dict(PREF_DEFAULT, **_prefs_cache.get(user_id, {}))
+
+
+def _set_prefs(user_id, prefs):
+    with _discord_lock:
+        _prefs_cache[user_id] = dict(prefs)
+    return publish_mqtt(TOPIC_PANEL_PREFS.format(user_id), json.dumps(prefs), retain=True)
+
+
+def start_prefs_watch():
+    """사람별 알림 설정(retained)을 로컬 브로커에서 계속 받아 둔다 — 설정 카드를 1.2초 안에 그리려고."""
+    client = _new_mqtt_client("tcp")
+    client.username_pw_set(MQTT_USER, MQTT_PASS)
+
+    def on_connect(c, userdata, flags, rc, *args):
+        c.subscribe(TOPIC_PANEL_PREFS.format("+"), 1)
+        log(f"[알림 설정] 로컬 브로커 구독 시작 rc={getattr(rc, 'value', rc)}")
+
+    def on_message(c, userdata, msg):
+        uid = msg.topic.rsplit("/", 1)[-1]
+        try:
+            data = json.loads(msg.payload.decode("utf-8"))
+        except Exception:
+            return
+        with _discord_lock:
+            _prefs_cache[uid] = {k: bool(data.get(k, v)) for k, v in PREF_DEFAULT.items()}
+
+    client.on_connect, client.on_message = on_connect, on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.connect_async(MQTT_HOST, int(MQTT_PORT), keepalive=30)
+    client.loop_start()
+    return client
+
+
+# --- 리스너에 알리기 ---------------------------------------------------------------
+def _note(kind, user_id, who, **fields):
+    """누가 무엇을 눌렀는지 — 채널 카드를 맡은 리스너가 기록 카드에 이름을 적는다."""
+    body = dict(type=kind, at=round(time.time(), 3), node=NODE_LABEL, user_id=user_id, who=who, **fields)
+    ok = publish_mqtt(TOPIC_PANEL_NOTE, json.dumps(body, ensure_ascii=False))
+    log(f"[패널 알림] {kind} " + " ".join(f"{k}={v}" for k, v in fields.items()) + f" user_id={user_id} 발행={ok}")
+    return ok
+
+
+# --- 금고 응답 확인 · 메시지 고치기 -------------------------------------------------
+def _log_size():
+    try:
+        return os.path.getsize(LISTENER_EVENT_LOG)
+    except OSError:
+        return 0
+
+
+def _wait_for_safe_reply(action, start_offset, sent_at):
+    """리스너 기록에서 이 명령에 대한 금고 응답 이벤트를 찾는다. 찾으면 그 줄(dict), 없으면 None."""
+    want = EXPECTED_DETAIL[action]
+    offset = start_offset
+    deadline = time.monotonic() + DISCORD_REPLY_WAIT_SEC
+    while time.monotonic() < deadline:
+        try:
+            size = os.path.getsize(LISTENER_EVENT_LOG)
+            if size < offset:      # 그사이 로그가 회전됐다 — 새 파일 처음부터 본다
+                offset = 0
+            if size > offset:
+                with open(LISTENER_EVENT_LOG, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read()
+                complete = chunk.rfind(b"\n") + 1     # 다 쓰인 줄까지만 읽는다
+                offset += complete
+                for line in chunk[:complete].splitlines():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("device") == DEFAULT_TARGET_DSN and row.get("detail") == want:
+                        return row
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return None
+
+
+def _webhook(method, app_id, token, suffix="/messages/@original", data=None):
+    """인터랙션 토큰으로 응답 메시지를 고치거나 지우거나 덧붙인다 (토큰은 15분 유효)."""
+    req = urllib.request.Request(
+        f"{DISCORD_API}/webhooks/{app_id}/{token}{suffix}",
+        data=json.dumps(data).encode("utf-8") if data is not None else None, method=method,
+        headers={"Content-Type": "application/json", "User-Agent": DISCORD_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            return res.status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()[:200].decode("utf-8", "replace")
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _delete_later(app_id, token, after_sec):
+    time.sleep(after_sec)
+    _webhook("DELETE", app_id, token)
+
+
+def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
+    """금고 응답을 기다렸다가 누른 사람에게만 보이는 메시지를 정리한다. 채널 카드는 리스너가 고친다.
+    mode: confirm(열기 확인 버튼) · card(조작 카드 버튼) · slash(슬래시 명령)."""
+    row = _wait_for_safe_reply(action, start_offset, sent_at)
+    took = time.time() - sent_at
+    st, err = None, ""
+    if row:
+        result = f"금고 응답 {row.get('state')} broker={row.get('broker')}"
+        if mode == "confirm" or (mode == "slash" and action != "STATUS"):
+            st, err = _webhook("DELETE", app_id, token)          # 할 일 끝 — 확인 창을 지운다
+        elif mode == "slash":
+            state = row.get("state", "?")
+            st, err = _webhook("PATCH", app_id, token, data={
+                "content": f"{STATE_KO.get(state, state)} · {BROKER_KO.get(row.get('broker'), row.get('broker'))} · "
+                           f"{took:.1f}초", "allowed_mentions": NO_MENTIONS})
+    else:
+        result = f"금고 응답 없음 ({DISCORD_REPLY_WAIT_SEC}s)"
+        text = f"금고가 {DISCORD_REPLY_WAIT_SEC}초 안에 답하지 않았어요. 전원과 연결을 확인해 주세요."
+        if mode == "card":
+            st, err = _webhook("POST", app_id, token, suffix="", data=_eph(text))
+        else:
+            st, err = _webhook("PATCH", app_id, token, data={"content": text, "components": [],
+                                                             "allowed_mentions": NO_MENTIONS})
+    log(f"[인터랙션 결과] action={action} mode={mode} nonce={nonce} {result} 걸린시간={took:.1f}s "
+        f"디스코드={st}" + (f" 이유={err}" if err else ""))
+
+
+def handle_discord_interaction(raw_bytes, headers):
+    """돌려주는 값: (HTTP 상태 코드, 응답 JSON). 명령 발행은 허용 사용자·허용 채널·정해 둔 명령일 때만 한다."""
+    closed = discord_closed_reason()
+    if closed:
+        log(f"[인터랙션 거부] 디스코드 연동 닫힘 — {closed}")
+        return 503, {"error": "Discord interactions disabled", "message": closed}
+
+    reason = verify_discord_signature(raw_bytes, headers.get("x-signature-ed25519", ""),
+                                      headers.get("x-signature-timestamp", ""))
+    if reason:
+        log(f"[인터랙션 거부] 디스코드 서명 확인 실패 — {reason}")
+        return 401, {"error": "invalid request signature"}
+
+    try:
+        inter = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return 400, {"error": "Invalid JSON"}
+
+    itype = inter.get("type")
+    if itype == 1:
+        return 200, {"type": 1}
+    if not _remember_once(_seen_interactions, str(inter.get("id"))):
+        log(f"[인터랙션 거부] 이미 처리한 인터랙션 id={inter.get('id')}")
+        return 409, {"error": "duplicate interaction"}
+
+    data = inter.get("data") or {}
+    member = inter.get("member") or {}
+    user = member.get("user") or inter.get("user") or {}
+    user_id = str(user.get("id", ""))
+    who = member.get("nick") or user.get("global_name") or user.get("username") or user_id
+    channel_id = str(inter.get("channel_id") or (inter.get("channel") or {}).get("id") or "")
+    app_id, token = inter.get("application_id"), inter.get("token")
+    if itype == 2:
+        key = f"/{data.get('name')}"
+        action = DISCORD_SLASH.get(data.get("name"))
+    elif itype == 3:
+        key = data.get("custom_id")
+        action = DISCORD_BUTTONS.get(data.get("custom_id"))
+    else:
+        key, action = f"type={itype}", None
+
+    if action is None:
+        log(f"[인터랙션 거부] 정해 둔 명령이 아님 {key} user_id={user_id}")
+        return 200, {"type": R_MESSAGE, "data": _eph("정해 둔 명령이 아니라서 처리하지 않았어요.")}
+    if channel_id not in DISCORD_ALLOWED_CHANNEL_IDS:
+        # 허용 채널을 채울 때 이 줄의 channel_id 를 쓴다 (user_id 도 같이 남겨 한 번 눌러 둘 다 얻는다)
+        log(f"[인터랙션 거부] 허용 안 한 채널 channel_id={channel_id} user_id={user_id} 이름={who} 명령={key}")
+        return 200, {"type": R_MESSAGE, "data": _eph("이 채널에서는 금고를 다룰 수 없어요.")}
+    if user_id not in DISCORD_ALLOWED_USER_IDS:
+        # 허용 목록을 채울 때 이 줄의 user_id 를 쓴다
+        log(f"[인터랙션 거부] 허용 목록에 없는 사용자 user_id={user_id} 이름={who} 명령={key} channel_id={channel_id}")
+        return 200, {"type": R_MESSAGE, "data": _eph("이 금고를 다룰 권한이 없어요.")}
+
+    if action == "PANEL":
+        _note("PANEL", user_id, who)
+        threading.Thread(target=_delete_later, args=(app_id, token, 6), daemon=True).start()
+        return 200, {"type": R_MESSAGE, "data": _eph("조작 카드를 맨 아래에 다시 띄울게요.")}
+    if action == "CONFIRM_UNLOCK":
+        log(f"[인터랙션] 열기 확인 물음 user_id={user_id} 이름={who}")
+        return 200, {"type": R_MESSAGE, "data": _confirm_message()}
+    if action == "PIN":
+        log(f"[인터랙션] 임시 비밀번호 — 키패드 연결 전이라 안내만 user_id={user_id}")
+        return 200, {"type": R_MESSAGE, "data": _eph("🔑 임시 비밀번호는 금고 키패드가 연결되면 쓸 수 있어요.")}
+    if action == "SETTINGS":
+        log(f"[인터랙션] 알림 설정 열기 user_id={user_id} 이름={who}")
+        return 200, {"type": R_MESSAGE, "data": _settings_message(_pref_of(user_id))}
+    if action == "PREF":
+        name = key.rsplit(":", 1)[-1]
+        prefs = _pref_of(user_id)
+        prefs[name] = not prefs[name]
+        ok = _set_prefs(user_id, prefs)
+        log(f"[알림 설정] {name}={prefs[name]} user_id={user_id} 이름={who} 발행={ok}")
+        # 버튼 달린 메시지를 그 자리에서 고친다 (고칠 때는 «나에게만» 플래그를 다시 주지 않는다)
+        return 200, {"type": R_UPDATE, "data": _settings_message(prefs, ephemeral=False)}
+
+    mode = "confirm" if key == "safe:unlock_confirm" else ("slash" if itype == 2 else "card")
+    if mode == "confirm":
+        msg_id = str((inter.get("message") or {}).get("id", ""))
+        if not _remember_once(_used_confirm_messages, msg_id):
+            log(f"[인터랙션 거부] 이미 누른 열기 확인 버튼 message_id={msg_id} user_id={user_id}")
+            return 200, {"type": R_UPDATE, "data": {"content": "이미 누른 확인이에요. 다시 열려면 조작 카드에서 열기를 눌러 주세요.",
+                                                    "components": [], "allowed_mentions": NO_MENTIONS}}
+
+    start_offset = _log_size()   # 발행 «전» 위치부터 봐야 빠른 응답을 놓치지 않는다
+    sent_at = time.time()
+    _note("ACTOR", user_id, who, action=action)          # 명령보다 먼저 — 리스너가 이름을 먼저 받게
+    payload = create_signed_payload(action, "discord", dict(PAYLOAD_EXTRA_BASE, discord_user=user_id))
+    log(f"[인터랙션] {key} → {action} mode={mode} nonce={payload['nonce']} user_id={user_id} 이름={who}")
+    if not publish_mqtt(TOPIC_CMD, json.dumps(payload)):
+        fail = "명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요."
+        if mode == "confirm":
+            return 200, {"type": R_UPDATE, "data": {"content": fail, "components": [], "allowed_mentions": NO_MENTIONS}}
+        return 200, {"type": R_MESSAGE, "data": _eph(fail)}
+    threading.Thread(target=_after_command, daemon=True,
+                     args=(app_id, token, mode, action, start_offset, sent_at, payload["nonce"])).start()
+    if mode == "confirm":
+        return 200, {"type": R_UPDATE, "data": {"content": "🔓 여는 중…", "components": [],
+                                                "allowed_mentions": NO_MENTIONS}}
+    if mode == "card":
+        return 200, {"type": R_DEFER_UPDATE}          # 카드는 리스너가 고친다 — 여기서는 받았다는 표시만
+    return 200, {"type": R_DEFER_MESSAGE, "data": {"flags": EPHEMERAL}}
+
 
 class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
     def _send_json(self, status_code, data):
@@ -204,10 +576,16 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         content_length = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
-        
+        raw_bytes = self.rfile.read(content_length) if content_length > 0 else b"{}"
+
+        if self.path == "/interactions":
+            # 디스코드 서명은 본문 원문 바이트로 확인해야 하므로 글자로 바꾸기 전에 넘긴다
+            status, body = handle_discord_interaction(raw_bytes, self.headers)
+            self._send_json(status, body)
+            return
+
         try:
-            req_data = json.loads(raw_body)
+            req_data = json.loads(raw_bytes.decode("utf-8"))
         except Exception:
             req_data = {}
 
@@ -229,15 +607,6 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_json(500, {"success": False, "error": "MQTT publish failed"})
 
-        elif self.path == "/interactions":
-            # 디스코드 연동은 보류 중이다. 지금 워커는 디스코드 서명(Ed25519)을 검사하지 않고 넘기기 때문에,
-            # 예전처럼 여기서 명령을 만들면 누구나 /interactions 로 금고를 열 수 있었다
-            # (모르는 요청이면 기본값이 UNLOCK 이었다). 서명 검증을 붙이기 전까지는 어떤 명령도 내보내지 않는다.
-            log(f"[인터랙션 거부] 디스코드 연동 보류 중 — 명령 발행 안 함 (type={req_data.get('type')})")
-            self._send_json(503, {
-                "error": "Discord interactions disabled",
-                "message": "디스코드 연동 보류 중 — 서명 검증을 붙인 뒤 연다"
-            })
         else:
             self._send_json(404, {"error": "Not Found"})
 
@@ -248,4 +617,9 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
 if __name__ == '__main__':
     server = http.server.ThreadingHTTPServer(('0.0.0.0', PORT), SafeRequestHandler)
     log(f"SSPI Cloud Secondary Server running on 0.0.0.0:{PORT} (이중 발행 대상 {REMOTE_WSS_HOST})")
+    closed = discord_closed_reason()
+    log("디스코드 인터랙션 " + (f"닫힘 — {closed}" if closed else
+        f"열림 (허용 사용자 {len(DISCORD_ALLOWED_USER_IDS)}명, 허용 채널 {len(DISCORD_ALLOWED_CHANNEL_IDS)}개, 응답 확인 기록 {LISTENER_EVENT_LOG})"))
+    if not closed:
+        start_prefs_watch()
     server.serve_forever()

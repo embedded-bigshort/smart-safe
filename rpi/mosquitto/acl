@@ -2,6 +2,7 @@
 # 계정마다 쓸 수 있는 토픽과 읽을 수 있는 토픽을 나눈다. 여기에 없는 계정·토픽은 모두 거부된다.
 # - 금고: 자기 이벤트·상태만 쓰고, 명령만 읽는다 (다른 금고 이벤트·명령 위조 불가)
 # - 백엔드 서버: 명령만 쓰고, 금고 이벤트·상태만 읽는다 (가짜 «잠김»·«경보» 이벤트 쓰기 불가)
+#   + 백엔드끼리만 쓰는 safe/01/panel/# (디스코드 «누가 눌렀는지»·사람별 알림 설정) — 금고 계정은 못 본다
 
 # 금고 (기기 계정 = eFuse MAC 기반 DSN)
 user SSPI-SAFE-E2DC70
@@ -13,8 +14,10 @@ topic read safe/cmd
 user sspi_backend_server
 topic write safe/cmd
 topic read safe/01/#
+topic write safe/01/panel/#
 
 # 2순위 클라우드 백엔드 (제어 서버·리스너·이중 발행)
 user sscloud_backend_server
 topic write safe/cmd
 topic read safe/01/#
+topic write safe/01/panel/#

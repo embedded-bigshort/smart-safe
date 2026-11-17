@@ -18,7 +18,16 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
 - 그 브로커에서 OFFLINE 이 오면 OFFLINE_GRACE_SEC(기본 60초) 동안 어느 브로커에서도 ONLINE 이
   안 올 때만 WARN 으로 올린다 (같은 브로커 재접속은 1~20초 안에 다시 ONLINE 이 온다).
 - 등급: FORCED_ENTRY_ALARM = ALERT · AJAR_WARNING·60초 넘은 끊김 = WARN · 나머지 = INFO.
-- 경보 훅(trigger_emergency_alert)은 자리만 두었다. 디스코드 연동이 보류 중이라 지금은 기록만 한다.
+- 경보(강제 개방·덜 닫힘·60초 넘은 끊김)와 끊김 해소는 디스코드로 보낸다.
+  두 노드의 리스너가 둘 다 같은 사건을 받으므로, «금고가 붙어 있는 브로커가 자기 노드 브로커일 때만» 보낸다
+  — 금고는 한 번에 한 브로커에만 붙으니 경보는 한 건만 간다. 같은 금고 경보는 ALERT_COOLDOWN_SEC 안에 한 번.
+
+디스코드 금고 채널 (DISCORD_BOT_TOKEN·DISCORD_PANEL_CHANNEL_ID 가 있을 때 — discord_panel.py):
+- 금고 사건마다 채널 카드를 고친다 — 맨 아래 조작 카드 하나, 누른 카드는 기록으로 굳고, 열려 있는 동안은
+  진행 중 카드, 잠기면 다시 조작 카드. 경보·경고·끊김도 이 채널 카드로 낸다(웹훅은 쓰지 않는다).
+- 쓰는 쪽은 위 경보와 같은 규칙으로 한 노드뿐이다.
+- 누가 눌렀는지·사람별 알림 설정은 서버가 백엔드 전용 토픽(safe/01/panel/…)으로 두 브로커에 같이 싣는다.
+- 채널 설정이 없으면 예전처럼 웹훅(DISCORD_WEBHOOK_URL)으로 경보만 보낸다.
 
 기록:
 - 사람용 한 줄은 표준 출력(라즈베리파이 = journald, sscloud = docker logs).
@@ -28,15 +37,20 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
 import paho.mqtt.client as paho_mqtt
+
+import discord_panel as dp
 
 KST = timezone(timedelta(hours=9))
 
@@ -70,9 +84,51 @@ MQTT_PASS = require_env("MQTT_PASS")
 EVENT_LOG = os.environ.get("EVENT_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sspi-events.jsonl"))
 OFFLINE_GRACE_SEC = int(os.environ.get("OFFLINE_GRACE_SEC", "60"))
 ALERT_COOLDOWN_SEC = int(os.environ.get("ALERT_COOLDOWN_SEC", "30"))
+# 경보를 보낼 디스코드 웹훅 (비밀값 — .env 에만). 없으면 지금처럼 기록만 한다
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+DISCORD_UA = "DiscordBot (https://safe.hwaserbit.kr, 1.0)"
+COLOR_DONE, COLOR_FAIL = 0x57F287, 0xED4245
+SUPPRESS_NOTIFICATIONS = 4096   # 사람이 할 일이 없는 알림(해소)은 폰 알림을 띄우지 않는다
+
+# 디스코드 금고 채널 카드 (봇 토큰은 비밀값 — .env 에만). 둘 중 하나라도 없으면 채널 카드는 끈다
+DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+DISCORD_PANEL_CHANNEL_ID = os.environ.get("DISCORD_PANEL_CHANNEL_ID", "").strip()
+# 경보 때 부를 사람 = 서버의 허용 사용자와 같은 목록
+DISCORD_ALLOWED_USER_IDS = [x.strip() for x in os.environ.get("DISCORD_ALLOWED_USER_IDS", "").split(",") if x.strip()]
+# 1(기본) = 무음 시험 — 모든 카드에 «무음» 을 붙이고 아무도 부르지 않는다. 실제로 쓸 때만 0
+DISCORD_SILENT = os.environ.get("DISCORD_SILENT", "1").strip() != "0"
+DISCORD_API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
+DEFAULT_TARGET_DSN = os.environ.get("DEFAULT_TARGET_DSN", "SSPI-SAFE-E2DC70")
 
 TOPIC_EVENT = "safe/01/event"
 TOPIC_STATUS = "safe/01/status"
+# 백엔드끼리만 쓰는 토픽 (금고는 읽지도 쓰지도 못한다 — ACL)
+TOPIC_PANEL_NOTE = "safe/01/panel/note"          # 서버 → 리스너: 누가 무엇을 눌렀는지, 조작 카드 다시 띄우기
+TOPIC_PANEL_PREFS = "safe/01/panel/prefs/+"      # 사람별 알림 설정 (retained)
+PREF_DEFAULT = {"warn": True, "activity": False}
+ACTOR_WAIT_SEC = 2.0     # 금고 사건이 «누가 눌렀는지» 보다 먼저 오면 이만큼 기다렸다 적는다
+ACTOR_KEEP_SEC = 30
+WINDOW_SEC = 15          # 펌웨어 WINDOW_TIMEOUT_MS 와 같은 값
+PROGRESS_STATES = {"OPENING_WINDOW", "SOLENOID_ACTIVE", "OPEN", "CLOSING"}
+STATE_TITLE = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림", "SOLENOID_ACTIVE": "🚪 문 열림", "OPEN": "🚪 문 열림",
+               "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
+# 기록 카드 형식 (사용자 2026-11-17 «누가 열었고 뭘로 열었는지 명확하게 … 포맷맞춰서»):
+#   «🔓 열림 · {방법}» / «{누가} · {시각}»  ·  «🔒 잠김 · {방법}» / «{누가} · {시각}»
+# 펌웨어 changeState 사유 → 방법. 지문은 구조안 «지문 잠금 해제» 설계의 FINGERPRINT_VERIFIED, 비밀번호·임시
+# 비밀번호는 아직 펌웨어에 이름이 없어 흔한 이름을 함께 받는다(붙일 때 이 표에 한 줄).
+OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VERIFIED": "지문인식",
+               "FINGERPRINT_AUTH": "지문인식", "KEYPAD_VERIFIED": "비밀번호", "KEYPAD_AUTH": "비밀번호",
+               "PIN_VERIFIED": "비밀번호", "TEMP_PIN_VERIFIED": "임시 비밀번호", "TEMP_PIN_AUTH": "임시 비밀번호",
+               "MANUAL_SERIAL_AUTH": "시리얼(시험)"}
+LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
+               "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
+# 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다
+NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_ENROLL_FAIL", "FP_CLEARED"}
+# 지문 번호 → 이름 (선택, «1=화섭,2=민수»). 없으면 «1번 지문» 으로 적는다
+FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
+FP_MATCH_KEEP_SEC = 5    # 지문 일치(FP_MATCH) 뒤 이 안에 열리면 그 지문으로 연 것으로 본다
+ALARM_WHAT = {"ILLEGAL_OPEN_ATTEMPT": "잠긴 채로 열림", "TAMPER_DETECTED": "강제 개방",
+              "ALARM_RESTORED_AFTER_REBOOT": "재부팅 뒤 경보 유지"}
 
 # ---------------------------------------------------------------------------
 # 기록 설정
@@ -111,7 +167,12 @@ class DeviceState:
         self.offline_since = None     # 그 브로커에서 OFFLINE 을 받은 시각 (유예 중, time.monotonic 기준)
         self.offline_broker = None    # 그 OFFLINE 을 보낸 브로커
         self.offline_warned = False   # 유예를 넘겨 WARN 을 올렸는지
+        self.offline_alert_sent = False  # 그 WARN 을 이 노드가 디스코드로 보냈는지 (보냈으면 해소도 보낸다)
         self.last_alert_at = 0.0
+        self.last_seen = None         # 금고에서 마지막으로 실시간 신호를 받은 시각 (epoch — 카드 «N초 전 확인»)
+        self.offline_epoch = None     # OFFLINE 을 받은 시각 (epoch — 카드 «연결 끊김 · N분 전»)
+        self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
+        self.last_fp = None           # 마지막 지문 일치 (지문 번호, 받은 시각 epoch) — 지문으로 연 사람 적기
 
 
 _lock = threading.Lock()
@@ -125,29 +186,355 @@ def _dev(device):
     return _devices[device]
 
 
-def trigger_emergency_alert(device, state, detail, level="ALERT"):
-    """경보 훅 자리. 디스코드 연동이 보류 중이라 지금은 기록만 한다 (쿨다운 ALERT_COOLDOWN_SEC).
-    level 은 경보를 부른 사건의 등급을 그대로 따른다 (끊김 = WARN, 강제 개방 = ALERT)."""
+# ---------------------------------------------------------------------------
+# 디스코드 경보 (웹훅)
+# ---------------------------------------------------------------------------
+FORCED_FIRST_LINE = {
+    "ILLEGAL_OPEN_ATTEMPT": "잠긴 채로 뚜껑이 열렸어요",
+    "TAMPER_DETECTED": "억지로 연 흔적이 잡혔어요",
+    "ALARM_RESTORED_AFTER_REBOOT": "재부팅 뒤에도 경보가 이어지고 있어요",
+}
+
+
+def _kst_hms(ts):
+    if isinstance(ts, (int, float)):
+        return datetime.fromtimestamp(ts, KST).strftime("%H:%M:%S")
+    return "모름"
+
+
+def build_card(kind, device, broker, detail="", device_ts=None, late_sec=None, queued=False, gap_sec=None):
+    """카드 규칙: 보낸 이 이름(24자 안) = 제목, 본문 첫 줄(25자 안) = 부제, 임베드 = 근거·다음 행동."""
+    footer = {"text": f"{device} · {NODE_NAME} 리스너"}
+    route = {"name": "경로", "value": f"{broker} 브로커", "inline": True}
+    stamp = datetime.fromtimestamp(device_ts, KST) if isinstance(device_ts, (int, float)) else now_kst()
+    if kind == "FORCED":
+        desc = []
+        if late_sec:
+            desc.append(f"금고가 끊겨 있던 동안 일어나 {late_sec}초 늦게 도착했어요.")
+        elif queued:
+            desc.append("금고가 끊겨 있던 동안 일어나 다시 붙은 뒤에 도착했어요.")
+        embed = {"color": COLOR_FAIL, "title": "금고를 직접 확인해 주세요",
+                 "fields": [{"name": "사유", "value": f"`{detail or '?'}`", "inline": True}, route,
+                            {"name": "일어난 시각", "value": _kst_hms(device_ts), "inline": True}]}
+        if desc:
+            embed["description"] = " ".join(desc)
+        return {"username": "금고 강제 개방 감지",
+                "content": FORCED_FIRST_LINE.get(detail, "경보가 울리고 있어요"),
+                "embeds": [dict(embed, footer=footer, timestamp=stamp.isoformat())]}
+    if kind == "AJAR":
+        return {"username": "금고 덜 닫힘", "content": "하이박스 잠금고리를 걸어 주세요",
+                "embeds": [{"color": COLOR_FAIL, "title": "뚜껑이 들떠 있어요", "fields": [route],
+                            "footer": footer, "timestamp": stamp.isoformat()}]}
+    if kind == "OFFLINE":
+        return {"username": f"금고 연결 끊김 {OFFLINE_GRACE_SEC}초", "content": "어느 서버에도 다시 붙지 않고 있어요",
+                "embeds": [{"color": COLOR_FAIL, "title": "전원이나 와이파이를 봐 주세요",
+                            "description": "다시 붙으면 알려 드릴게요.",
+                            "fields": [dict(route, name="마지막 경로")],
+                            "footer": footer, "timestamp": stamp.isoformat()}]}
+    # RECOVERED — 사람이 할 일이 없으니 폰 알림을 띄우지 않는다
+    return {"username": "금고 다시 연결됨", "content": f"끊긴 지 {gap_sec}초 만에 돌아왔어요",
+            "flags": SUPPRESS_NOTIFICATIONS,
+            "embeds": [{"color": COLOR_DONE, "fields": [route], "footer": footer, "timestamp": stamp.isoformat()}]}
+
+
+def _post_webhook(card, device, kind):
+    """웹훅 한 번 보내고 결과를 사건 한 줄로 남긴다 (429 면 한 번만 기다렸다 다시). 주소는 기록하지 않는다."""
+    body = json.dumps(dict(card, allowed_mentions={"parse": []}), ensure_ascii=False).encode("utf-8")
+    for attempt in (1, 2):
+        req = urllib.request.Request(DISCORD_WEBHOOK_URL + "?wait=true", data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "User-Agent": DISCORD_UA})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                msg_id = json.loads(res.read() or b"{}").get("id")
+                record("INFO", device, f"디스코드 경보 보냄 {kind}", http=res.status, message_id=msg_id,
+                       title=card.get("username"), attempt=attempt)
+                return
+        except urllib.error.HTTPError as e:
+            err = e.read()[:200].decode("utf-8", "replace")
+            if e.code == 429 and attempt == 1:
+                try:
+                    wait = min(float(json.loads(err).get("retry_after", 1)), 5.0)
+                except Exception:
+                    wait = 1.0
+                time.sleep(wait)
+                continue
+            record("WARN", device, f"디스코드 경보 실패 {kind}", http=e.code, reason=err, attempt=attempt)
+            return
+        except Exception as e:
+            record("WARN", device, f"디스코드 경보 실패 {kind}", reason=f"{type(e).__name__}: {e}", attempt=attempt)
+            return
+
+
+def trigger_emergency_alert(device, state, detail, level="ALERT", broker=None, card=None, retained=False,
+                            panel_kind=None):
+    """경보 훅. 이 노드가 보낼 차례일 때만 디스코드로 보낸다 (쿨다운 ALERT_COOLDOWN_SEC).
+    채널 카드가 켜져 있으면 채널 카드(panel_kind)로, 아니면 웹훅(card)으로 보낸다.
+    돌려주는 값 = 이 노드가 보내기로 했는지. 판정에 쓴 값(broker·local)은 매번 기록에 남긴다."""
+    if retained:
+        record("INFO", device, "retained 메시지라 경보 발송 안 함 (시작 값)", state=state, broker=broker)
+        return False
+    if broker != LOCAL_BROKER_NAME:
+        record("INFO", device, "경보 발송은 다른 노드 담당 — 금고가 그쪽 브로커에 붙어 있음",
+               state=state, broker=broker, local=LOCAL_BROKER_NAME)
+        return False
     d = _dev(device)
     if d.last_alert_at and time.monotonic() - d.last_alert_at < ALERT_COOLDOWN_SEC:
-        record("INFO", device, "경보 훅 쿨다운 중 — 이번 건은 발송 생략", state=state)
-        return
+        record("INFO", device, "경보 쿨다운 중 — 이번 건은 발송 생략", state=state,
+               since_last_sec=int(time.monotonic() - d.last_alert_at))
+        return False
     d.last_alert_at = time.monotonic()
-    record(level, device, "경보 훅 호출 (디스코드 연동 보류 중 — 발송 없이 기록만)", state=state, detail=detail)
+    if PANEL is not None and panel_kind:
+        record(level, device, "경보 — 디스코드 채널 카드로 보냄", state=state, detail=detail, broker=broker,
+               silent=DISCORD_SILENT)
+        _panel_alert(d, panel_kind, detail)
+        return True
+    if not DISCORD_WEBHOOK_URL:
+        record(level, device, "경보 훅 호출 (DISCORD_WEBHOOK_URL 미설정 — 발송 없이 기록만)", state=state, detail=detail)
+        return False
+    record(level, device, "경보 훅 호출 — 디스코드로 보냄", state=state, detail=detail, broker=broker)
+    # 브로커 콜백(잠금 안)을 막지 않으려고 따로 보낸다
+    threading.Thread(target=_post_webhook, args=(card, device, state), daemon=True).start()
+    return True
 
 
 def _mark_live(d, device, broker):
     """이 브로커에서 실시간 신호가 왔다 = 금고가 지금 여기 붙어 있다."""
+    recovered_gap, announce, switched_from = None, False, None
     if d.offline_warned:
-        gap = int(time.monotonic() - d.offline_since) if d.offline_since else None
-        record("INFO", device, f"연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=gap)
+        recovered_gap = int(time.monotonic() - d.offline_since) if d.offline_since else None
+        record("INFO", device, f"연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=recovered_gap)
+        # 끊김 경보를 이 노드가 보냈으면 해소도 이 노드가 알린다 (해소를 안 알리면 닫힌 것을 모른다)
+        announce = d.offline_alert_sent
     elif d.active_broker and d.active_broker != broker:
         record("INFO", device, f"브로커 전환 {d.active_broker} → {broker}", broker=broker)
+        switched_from = d.active_broker
     d.active_broker = broker
     d.online = True
+    d.last_seen = time.time()
     d.offline_since = None
     d.offline_broker = None
+    d.offline_epoch = None
     d.offline_warned = False
+    d.offline_alert_sent = False
+    if switched_from and PANEL is not None and broker == LOCAL_BROKER_NAME:
+        # 시연용 — 금고가 다른 브로커로 옮겨 붙었다 (새 브로커 쪽 노드 리스너가 카드를 낸다)
+        PANEL.submit("브로커 전환", _flow_failover, "브로커", switched_from, broker, _control_args(d))
+    if announce:
+        if PANEL is not None:
+            PANEL.submit("연결 회복", _flow_recovered, recovered_gap, dp.BROKER_KO.get(broker, broker), _control_args(d))
+        elif DISCORD_WEBHOOK_URL:
+            threading.Thread(target=_post_webhook, daemon=True,
+                             args=(build_card("RECOVERED", device, broker, gap_sec=recovered_gap), device,
+                                   "RECOVERED")).start()
+
+
+# ---------------------------------------------------------------------------
+# 디스코드 금고 채널 카드 (discord_panel.py 가 그리고, 여기서는 «언제 무엇을» 만 정한다)
+# ---------------------------------------------------------------------------
+PANEL = (dp.Panel(DISCORD_BOT_TOKEN, DISCORD_PANEL_CHANNEL_ID,
+                  log=lambda level, msg, **f: record(level, DEFAULT_TARGET_DSN, msg, **f),
+                  silent=DISCORD_SILENT, api=DISCORD_API_BASE)
+         if DISCORD_BOT_TOKEN and DISCORD_PANEL_CHANNEL_ID else None)
+_prefs = {}                     # 디스코드 사용자 ID → 알림 설정 (서버가 retained 로 싣는다)
+_actors = {}                    # 명령(UNLOCK·SEAL) → (누른 사람 이름, 사용자 ID, 받은 시각)
+_seen_notes = deque(maxlen=64)  # 같은 알림이 두 브로커로 두 번 오므로 한 번만 처리
+
+
+def _pref(uid):
+    return dict(PREF_DEFAULT, **_prefs.get(uid, {}))
+
+
+def _ping(kind):
+    """부를 사람 — 경보는 등록된 모두, 경고·열림은 그 알림을 켠 사람만."""
+    if kind == "alarm":
+        return list(DISCORD_ALLOWED_USER_IDS)
+    return [u for u in DISCORD_ALLOWED_USER_IDS if _pref(u).get(kind)]
+
+
+def _panel_mine(d):
+    """채널에 쓸 차례인가 — 금고가 붙은 브로커가 이 노드 것일 때 (아직 모르면 1순위 sspi 가 맡는다)."""
+    if PANEL is None:
+        return False
+    if d.active_broker:
+        return d.active_broker == LOCAL_BROKER_NAME
+    return LOCAL_BROKER_NAME == "sspi"
+
+
+def _conn_line(d):
+    if d.online is False:
+        return f"🔴 연결 끊김 · {dp.ts_rel(d.offline_epoch or time.time())}"
+    where = dp.BROKER_KO.get(d.active_broker, d.active_broker or "?")
+    if d.last_seen is None:
+        # 리스너가 켜진 뒤 금고에서 실시간 신호를 아직 못 받았다 — retained ONLINE 은 옛 값일 수 있다(2026-11-17 실측:
+        # 라즈베리파이가 꺼져 있던 동안의 ONLINE 이 남아 «연결됨» 으로 잘못 보였다)
+        return f"⚪ 연결 확인 전 · 마지막 경로 {where}"
+    return f"🟢 연결됨 · {where} · {dp.ts_rel(d.last_seen)} 확인"
+
+
+def _control_args(d):
+    """조작 카드에 쓸 (상태 제목, 상태 줄, 경보 중인지)."""
+    state = d.state or "?"
+    if state == "FORCED_ENTRY_ALARM":
+        return (STATE_TITLE[state],
+                f"{dp.ts_short(d.alarm_at or time.time())} 침입 감지 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
+    return STATE_TITLE.get(state, "❔ 상태 모름"), _conn_line(d), False
+
+
+def _actor_who(action, wait):
+    """누른 사람 이름 — 금고 사건이 먼저 왔으면 wait 초까지 기다린다 (패널 워커 안에서 부른다)."""
+    deadline = time.monotonic() + wait
+    while True:
+        with _lock:
+            a = _actors.get(action)
+            if a and time.time() - a[2] <= ACTOR_KEEP_SEC:
+                del _actors[action]
+                return a[0]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
+
+
+def _who_line(now, action=None, fixed=None):
+    """«{누가} · {시각}» — 디스코드로 한 일은 누른 사람(늦게 오면 2초까지 기다림), 금고에서 한 일은 fixed."""
+    who = fixed
+    if action:
+        who = _actor_who(action, ACTOR_WAIT_SEC) or "알 수 없음"
+    return f"{who} · {dp.ts_short(now)}" if who else dp.ts_short(now)
+
+
+def _flow_open(title, now, ping, action=None, fixed=None):
+    PANEL.freeze_control(title, _who_line(now, action, fixed), dp.GREEN)
+    PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, ping)
+
+
+def _flow_locked(title, now, control, action=None, fixed=None):
+    line = _who_line(now, action, fixed)
+    if not PANEL.freeze_progress(title, line, dp.GRAY):
+        PANEL.freeze_control(title, line, dp.GRAY)
+    PANEL.show_control(*control)
+
+
+def _flow_alert(first, title, detail, color, ping, control):
+    if PANEL.find(dp.CARD_PROGRESS):
+        PANEL.freeze_progress("⏹ 진행 중단", "경보로 멈춤", dp.GRAY)
+    for old in PANEL.find_all(dp.CARD_CONTROL):
+        PANEL.delete(old)
+    PANEL.cache[dp.CARD_CONTROL] = None
+    PANEL.post_alert(first, title, detail, color, ping)
+    PANEL.show_control(*control)
+
+
+def _flow_failover(layer, src, dst, control):
+    """페일오버 알림 카드 (시연용 — 사용자 2026-11-17 «시연으로 보여주기 위함 … 형식을 카드로 동일하게»).
+    «🔁 페일오버 · 서버» / «라즈베리파이 → 클라우드 · 시각», 1순위로 돌아오면 «🔁 복귀 · …»."""
+    head = "🔁 복귀" if dst == "sspi" else "🔁 페일오버"
+    route = f"{dp.BROKER_KO.get(src, src)} → {dp.BROKER_KO.get(dst, dst)}"
+    PANEL.post_record(f"{head} · {layer}", f"{route} · {dp.ts_short(time.time())}", dp.BLUE)
+    PANEL.show_control(*control)
+
+
+def _flow_recovered(gap, where, control):
+    PANEL.post_record("📡 다시 연결됨", f"{gap}초 만에 · {where}" if gap is not None else where, dp.GREEN)
+    PANEL.show_control(*control)
+
+
+def _panel_event(d, prev, state, detail):
+    """금고 사건 → 채널 카드 (_lock 안에서 부른다 — 디스코드 호출은 패널 워커가 차례대로 한다)."""
+    now = time.time()
+    if detail == "STATUS_QUERY" or str(detail).startswith("RECONNECT_SYNC"):
+        if state not in PROGRESS_STATES:
+            PANEL.submit("상태 확인 → 조작 카드 고침", PANEL.refresh_control, *_control_args(d))
+        return
+    if state == prev and state != "LOCKED":
+        return
+    if state == "OPENING_WINDOW":
+        method = OPEN_METHOD.get(detail, "확인 안 된 방법")
+        action = fixed = None
+        if detail == "REMOTE_VERIFIED_UNLOCK":
+            action = "UNLOCK"
+        elif method == "지문인식":
+            fp = d.last_fp
+            fixed = (FINGER_NAMES.get(str(fp[0]), f"{fp[0]}번 지문")
+                     if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름")
+        else:
+            fixed = "금고 앞"      # 비밀번호·시리얼은 누가 쳤는지 금고가 모른다
+        PANEL.submit("열림", _flow_open, f"🔓 열림 · {method}", now, _ping("activity"), action, fixed)
+    elif state in ("SOLENOID_ACTIVE", "OPEN"):
+        if prev not in ("SOLENOID_ACTIVE", "OPEN"):
+            PANEL.submit("문 열림", PANEL.show_progress, "🚪 문 열림", "닫으면 잠겨요", dp.YELLOW)
+    elif state == "CLOSING":
+        PANEL.submit("닫는 중", PANEL.show_progress, "🚪 닫는 중", "잠시 후 잠김", dp.YELLOW)
+    elif state == "LOCKED":
+        title = f"🔒 잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" else "")
+        action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
+        fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
+        PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed)
+
+
+def _panel_alert(d, kind, detail):
+    """경보·경고·끊김 → 새 카드(사람 부름) + 맨 아래 조작 카드."""
+    now = time.time()
+    if kind == "FORCED":
+        args = ("🚨 금고가 강제로 열렸어요. 바로 확인해 주세요.", "🚨 침입 감지",
+                f"{dp.ts_short(d.alarm_at or now)} · {ALARM_WHAT.get(detail, '경보')}", dp.RED, _ping("alarm"))
+    elif kind == "AJAR":
+        args = ("⚠️ 금고 문이 덜 닫혔어요. 잠금고리를 걸어 주세요.", "⚠️ 덜 닫힘",
+                f"{dp.ts_short(now)} · 잠금고리 확인", dp.YELLOW, _ping("warn"))
+    else:  # OFFLINE
+        where = dp.BROKER_KO.get(d.active_broker, d.active_broker or "?")
+        args = ("📡 금고 연결이 끊겼어요. 전원이나 와이파이를 봐 주세요.", "📡 연결 끊김",
+                f"{dp.ts_short(d.offline_epoch or now)}부터 · 마지막 경로 {where}", dp.YELLOW, _ping("warn"))
+    PANEL.submit(f"경보 {kind}", _flow_alert, *args, _control_args(d))
+
+
+_last_server = {"node": None}   # 마지막으로 디스코드 버튼을 받은 서버 (sspi = 1순위, sscloud = 페일오버)
+
+
+def _server_switch(node):
+    """버튼을 받은 서버가 바뀌었으면 페일오버·복귀 카드 (_lock 안에서 부른다).
+    워커는 1순위가 1.2초 안에 답하지 않을 때만 2순위로 보내므로 sscloud 가 받았다 = 서버 페일오버다."""
+    if node not in ("sspi", "sscloud"):
+        return
+    prev = _last_server["node"]
+    _last_server["node"] = node
+    changed = (node == "sscloud" and prev != "sscloud") or (node == "sspi" and prev == "sscloud")
+    if not changed:
+        return
+    d = _dev(DEFAULT_TARGET_DSN)
+    mine = _panel_mine(d)
+    record("INFO", DEFAULT_TARGET_DSN, f"서버 전환 {prev or '?'} → {node}", mine=str(mine))
+    if mine:
+        PANEL.submit("서버 전환", _flow_failover, "서버", prev or "sspi", node, _control_args(d))
+
+
+def on_panel_note(broker, payload):
+    """서버가 보낸 «누가 무엇을 눌렀는지»·«조작 카드 다시 띄우기»."""
+    key = (payload.get("type"), payload.get("at"), payload.get("user_id"), payload.get("action"))
+    with _lock:
+        if key in _seen_notes:
+            return
+        _seen_notes.append(key)
+        kind, who, uid = payload.get("type"), payload.get("who") or "?", payload.get("user_id")
+        _server_switch(payload.get("node"))
+        if kind == "ACTOR":
+            _actors[payload.get("action")] = (who, uid, time.time())
+            record("INFO", DEFAULT_TARGET_DSN, f"디스코드 조작 {payload.get('action')}", who=who, user_id=uid,
+                   via=broker, server=payload.get("node"))
+        elif kind == "PANEL":
+            d = _dev(DEFAULT_TARGET_DSN)
+            mine = _panel_mine(d)
+            record("INFO", DEFAULT_TARGET_DSN, "조작 카드 다시 띄우기 요청", who=who, user_id=uid, via=broker,
+                   mine=str(mine), state=d.state)
+            if mine and d.state not in PROGRESS_STATES:
+                PANEL.submit("조작 카드 다시 띄움", PANEL.show_control, *_control_args(d))
+
+
+def on_pref(topic, payload):
+    uid = topic.rsplit("/", 1)[-1]
+    with _lock:
+        _prefs[uid] = {k: bool(payload.get(k, v)) for k, v in PREF_DEFAULT.items()}
+        got = dict(_prefs[uid])
+    record("INFO", "-", "알림 설정 받음", user_id=uid, **{k: str(v) for k, v in got.items()})
 
 
 def on_status(broker, payload, retained):
@@ -179,6 +566,7 @@ def on_status(broker, payload, retained):
                 return
             d.online = False
             d.offline_since = time.monotonic()
+            d.offline_epoch = time.time()
             d.offline_broker = broker
             d.offline_warned = False
             record("INFO", device, f"OFFLINE 수신 — {OFFLINE_GRACE_SEC}초 동안 다시 붙는지 지켜봄", broker=broker)
@@ -197,6 +585,13 @@ def on_event(broker, payload, raw, retained):
         d = _dev(device)
         if not retained:
             _mark_live(d, device, broker)
+        if state in NON_STATE_EVENTS:
+            # 지문 일치·불일치 같은 «일어난 일» — 금고 상태는 그대로 두고, 일치면 번호만 기억한다
+            m = re.search(r"id=(\d+)", str(detail))
+            if state == "FP_MATCH" and m:
+                d.last_fp = (m.group(1), time.time())
+            record("INFO", device, f"지문 이벤트 {state}", detail=detail, broker=broker, retained=retained)
+            return
         prev = d.state
         d.state = state
         common = dict(broker=broker, detail=detail, uptime=payload.get("uptime"),
@@ -209,13 +604,21 @@ def on_event(broker, payload, raw, retained):
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
             else:
+                d.alarm_at = ts if isinstance(ts, (int, float)) and not common.get("late_sec") else time.time()
                 record("ALERT", device, "침입 감지: FORCED_ENTRY_ALARM", state=state, **common)
-                trigger_emergency_alert(device, state, detail)
+                trigger_emergency_alert(device, state, detail, broker=broker, retained=retained, panel_kind="FORCED",
+                                        card=build_card("FORCED", device, broker, detail, payload.get("ts"),
+                                                        common.get("late_sec"), payload.get("queued", False)))
         elif state == "AJAR_WARNING":
             record("WARN", device, "덜 닫힘 경고: AJAR_WARNING", state=state, **common)
-            trigger_emergency_alert(device, state, detail, level="WARN")
+            trigger_emergency_alert(device, state, detail, level="WARN", broker=broker, retained=retained,
+                                    panel_kind="AJAR",
+                                    card=build_card("AJAR", device, broker, detail, payload.get("ts")))
         else:
             record("INFO", device, f"상태 {state}", state=state, prev=prev, **common)
+            # 경보·경고 말고 나머지 사건(열림·문 열림·잠김·상태 확인)은 채널 카드 흐름으로
+            if not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                _panel_event(d, prev, state, detail)
 
 
 def offline_watch():
@@ -229,7 +632,9 @@ def offline_watch():
                     d.offline_warned = True
                     record("WARN", device, f"금고 연결 끊김 — {OFFLINE_GRACE_SEC}초 동안 어느 브로커에서도 ONLINE 없음",
                            broker=d.active_broker, offline_sec=int(time.monotonic() - d.offline_since))
-                    trigger_emergency_alert(device, "OFFLINE", "no ONLINE within grace", level="WARN")
+                    d.offline_alert_sent = trigger_emergency_alert(
+                        device, "OFFLINE", "no ONLINE within grace", level="WARN", broker=d.active_broker,
+                        panel_kind="OFFLINE", card=build_card("OFFLINE", device, d.active_broker))
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +653,7 @@ def make_client(broker_name, host, port, transport):
 
     def on_connect(c, userdata, flags, rc, props=None):
         if rc == 0:
-            c.subscribe([(TOPIC_EVENT, 1), (TOPIC_STATUS, 1)])
+            c.subscribe([(TOPIC_EVENT, 1), (TOPIC_STATUS, 1), (TOPIC_PANEL_NOTE, 1), (TOPIC_PANEL_PREFS, 1)])
             record("INFO", "-", f"브로커 연결됨 {broker_name}", host=host,
                    session_present=getattr(flags, "session_present", None))
         else:
@@ -266,7 +671,11 @@ def make_client(broker_name, host, port, transport):
             return
         if msg.topic == TOPIC_STATUS:
             on_status(broker_name, payload, msg.retain)
-        else:
+        elif msg.topic == TOPIC_PANEL_NOTE:
+            on_panel_note(broker_name, payload)
+        elif msg.topic.startswith("safe/01/panel/prefs/"):
+            on_pref(msg.topic, payload)
+        elif msg.topic == TOPIC_EVENT:
             on_event(broker_name, payload, raw, msg.retain)
 
     client.on_connect = on_connect
@@ -279,7 +688,9 @@ def make_client(broker_name, host, port, transport):
 
 def main():
     record("INFO", "-", "리스너 시작", node=NODE_NAME, local=f"{LOCAL_BROKER_NAME}@{LOCAL_MQTT_HOST}:{LOCAL_MQTT_PORT}",
-           remote=f"{REMOTE_BROKER_NAME}@wss://{REMOTE_WSS_HOST}/mqtt", grace_sec=OFFLINE_GRACE_SEC, log=EVENT_LOG)
+           remote=f"{REMOTE_BROKER_NAME}@wss://{REMOTE_WSS_HOST}/mqtt", grace_sec=OFFLINE_GRACE_SEC, log=EVENT_LOG,
+           discord=(f"채널 카드 켜짐 ({'무음 시험' if DISCORD_SILENT else '알림 켬'}, 부를 사람 {len(DISCORD_ALLOWED_USER_IDS)}명)"
+                    if PANEL is not None else ("웹훅 설정됨" if DISCORD_WEBHOOK_URL else "웹훅 미설정 — 기록만")))
     clients = [
         make_client(LOCAL_BROKER_NAME, LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, "tcp"),
         make_client(REMOTE_BROKER_NAME, REMOTE_WSS_HOST, 443, "websockets"),
