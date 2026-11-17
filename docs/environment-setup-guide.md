@@ -22,12 +22,61 @@
 
 ## 2. 컴포넌트별 환경변수 매핑 테이블
 
-| 컴포넌트 | 실행 위치 | 템플릿 파일 | 실제 환경변수 파일 | 보유 시크릿 목록 |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. 게이트웨이** | Cloudflare Worker (`ss-gateway`) | [`worker/.env.example`](../worker/.env.example) | [`worker/.env`](../worker/.env)<br>(대시보드 Secret — [4장](#4-게이트웨이-비밀값을-대시보드에-넣는-법)) | `CMD_AUTH_TOKEN`<br>`GATEWAY_SECRET` |
-| **2. 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | [`rpi/.env.example`](../rpi/.env.example) | `/home/bigshort/app/.env`<br>([`rpi/.env`](../rpi/.env)) | `GATEWAY_SECRET`<br>`HMAC_SECRET`<br>`MQTT_USER`, `MQTT_PASS` |
-| **3. 클라우드 핫스페어** | RackNerd VPS (`sscloud`) | [`cloud/.env.example`](../cloud/.env.example) | `/mnt/work/.../.env`<br>([`cloud/.env`](../cloud/.env)) | `TUNNEL_TOKEN`<br>`GATEWAY_SECRET`<br>`HMAC_SECRET`<br>`MQTT_USER`, `MQTT_PASS` |
-| **4. 금고 단말** | ESP32 Board | [`src/.env.example`](../src/.env.example) | [`src/.env`](../src/.env) | `MQTT_PASS`·`HMAC_MASTER_KEY`·`OTA_PASSWORD` (빌드 때 펌웨어에 들어감 — `scripts/load_firmware_secrets.py`)<br>`DEVICE_MAC`·`DEVICE_DSN`·`DERIVED_HMAC_KEY` (참고용) |
+| 컴포넌트 | 실행 위치 | 템플릿 파일 | 실제 환경변수 파일 |
+| :--- | :--- | :--- | :--- |
+| **1. 게이트웨이** | Cloudflare Worker (`ss-gateway`) | [`worker/.env.example`](../worker/.env.example) | [`worker/.env`](../worker/.env)<br>(대시보드 Secret — [4장](#4-게이트웨이-비밀값을-대시보드에-넣는-법)) |
+| **2. 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | [`rpi/.env.example`](../rpi/.env.example) | `/home/bigshort/app/.env`<br>([`rpi/.env`](../rpi/.env)) |
+| **3. 클라우드 핫스페어** | RackNerd VPS (`sscloud`) | [`cloud/.env.example`](../cloud/.env.example) | `/mnt/work/.../.env`<br>([`cloud/.env`](../cloud/.env)) |
+| **4. 금고 단말** | ESP32 Board | [`src/.env.example`](../src/.env.example) | [`src/.env`](../src/.env) |
+
+### 2-1. 템플릿 키 목록 (자동 생성)
+
+각 `.env.example` 의 키와 바로 위 주석을 `python3 scripts/doc_check.py --write` 가 그대로 옮긴 표다. 설명을 고치려면 `.env.example` 의 주석을 고친다. 깃허브 액션이 이 표가 예시 파일과 다르면 실패로 막는다.
+
+<!-- doc-check:env-keys 시작 — scripts/doc_check.py --write 가 각 .env.example 에서 다시 그린다. 손으로 고치지 말 것 -->
+| 템플릿 | 키 | 설명 (템플릿 주석) |
+|---|---|---|
+| `worker/.env.example` | `CMD_AUTH_TOKEN` | [상대경로: worker/src/index.js] 외부 관리자 직접 제어 API (/cmd) Bearer 인증 토큰 |
+| `worker/.env.example` | `GATEWAY_SECRET` | [상대경로: worker/src/index.js <-> rpi/.env] 백엔드 전달용 게이트웨이 시크릿 (x-gateway-secret) |
+| `worker/.env.example` | `DISCORD_PUBLIC_KEY` | 디스코드 앱 (2026-11-17) — DISCORD_PUBLIC_KEY 는 Cloudflare 대시보드 Secret 에도 같은 값으로 등록한다 |
+| `worker/.env.example` | `DISCORD_APP_ID` | 아래 둘은 슬래시 명령 등록(scripts/register_discord_commands.py)에만 쓴다 — 대시보드에는 넣지 않는다 |
+| `worker/.env.example` | `DISCORD_BOT_TOKEN` | 아래 둘은 슬래시 명령 등록(scripts/register_discord_commands.py)에만 쓴다 — 대시보드에는 넣지 않는다 |
+| `rpi/.env.example` | `GATEWAY_SECRET` | [상대경로: rpi/sspi_server.py <-> worker/.env] 게이트웨이 내부 통신 인증 시크릿 |
+| `rpi/.env.example` | `HMAC_MASTER_KEY` | [상대경로: rpi/sspi_server.py <-> src/main.cpp] 금고 제어 명령 서명키 파생용 시스템 마스터 키 |
+| `rpi/.env.example` | `MQTT_USER` | [상대경로: rpi/sspi_server.py] 온프레미스 Mosquitto MQTT 브로커 백엔드 접속 계정 및 비밀번호 |
+| `rpi/.env.example` | `MQTT_PASS` | [상대경로: rpi/sspi_server.py] 온프레미스 Mosquitto MQTT 브로커 백엔드 접속 계정 및 비밀번호 |
+| `rpi/.env.example` | `DEFAULT_TARGET_MAC` | [상대경로: rpi/sspi_server.py] 명령을 보낼 기본 금고 — 없으면 서버 코드의 기본값을 쓴다 |
+| `rpi/.env.example` | `DEFAULT_TARGET_DSN` | [상대경로: rpi/sspi_server.py] 명령을 보낼 기본 금고 — 없으면 서버 코드의 기본값을 쓴다 |
+| `rpi/.env.example` | `HMAC_SECRET` | [옛 이름] HMAC_MASTER_KEY 의 예전 이름 — 서버는 HMAC_MASTER_KEY 를 먼저 읽고 그게 없을 때만 이 값을 쓴다 (같은 값을 넣거나 비워 둠) |
+| `rpi/.env.example` | `DISCORD_PUBLIC_KEY` | 디스코드 연동 (2026-11-17) Developer Portal → 앱 → General Information 의 Public Key (서명 재확인용, 비밀은 아님) |
+| `rpi/.env.example` | `DISCORD_ALLOWED_USER_IDS` | 금고를 다룰 수 있는 디스코드 사용자 ID, 쉼표로 구분 (비어 있으면 모두 거부하고 누른 사람 ID 만 서버 기록에 남김) |
+| `rpi/.env.example` | `DISCORD_ALLOWED_CHANNEL_IDS` | 금고를 다룰 수 있는 디스코드 채널 ID, 쉼표로 구분 (비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 서버 기록에 남김) |
+| `rpi/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
+| `rpi/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token) |
+| `rpi/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
+| `rpi/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
+| `cloud/.env.example` | `TUNNEL_TOKEN` | [상대경로: cloud/docker-compose.yml] Cloudflare Zero Trust Tunnel 커넥터 토큰 |
+| `cloud/.env.example` | `GATEWAY_SECRET` | [상대경로: cloud/server/server.py <-> worker/.env] 게이트웨이 내부 통신 인증 시크릿 |
+| `cloud/.env.example` | `HMAC_MASTER_KEY` | [상대경로: cloud/server/server.py <-> src/main.cpp] 금고 제어 명령 서명키 파생용 시스템 마스터 키 |
+| `cloud/.env.example` | `MQTT_USER` | [상대경로: cloud/server/server.py] 클라우드 Mosquitto MQTT 브로커 접속 계정 및 비밀번호 |
+| `cloud/.env.example` | `MQTT_PASS` | [상대경로: cloud/server/server.py] 클라우드 Mosquitto MQTT 브로커 접속 계정 및 비밀번호 |
+| `cloud/.env.example` | `DEFAULT_TARGET_MAC` | [상대경로: cloud/server/server.py·listener] 명령을 보낼 기본 금고 — compose 가 그대로 넘기므로 비우면 빈 값이 되어 대상 금고가 정해지지 않는다 (반드시 채움) |
+| `cloud/.env.example` | `DEFAULT_TARGET_DSN` | [상대경로: cloud/server/server.py·listener] 명령을 보낼 기본 금고 — compose 가 그대로 넘기므로 비우면 빈 값이 되어 대상 금고가 정해지지 않는다 (반드시 채움) |
+| `cloud/.env.example` | `HMAC_SECRET` | [옛 이름] HMAC_MASTER_KEY 의 예전 이름 — 서버는 HMAC_MASTER_KEY 를 먼저 읽고 그게 없을 때만 이 값을 쓴다 (같은 값을 넣거나 비워 둠) |
+| `cloud/.env.example` | `DISCORD_PUBLIC_KEY` | 디스코드 연동 (2026-11-17) Developer Portal → 앱 → General Information 의 Public Key (서명 재확인용, 비밀은 아님) |
+| `cloud/.env.example` | `DISCORD_ALLOWED_USER_IDS` | 금고를 다룰 수 있는 디스코드 사용자 ID, 쉼표로 구분 (비어 있으면 모두 거부하고 누른 사람 ID 만 서버 기록에 남김) |
+| `cloud/.env.example` | `DISCORD_ALLOWED_CHANNEL_IDS` | 금고를 다룰 수 있는 디스코드 채널 ID, 쉼표로 구분 (비어 있으면 모든 채널을 거부하고 누른 채널 ID 만 서버 기록에 남김) |
+| `cloud/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
+| `cloud/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token) |
+| `cloud/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
+| `cloud/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
+| `src/.env.example` | `DEVICE_MAC` | [참고용 — 빌드가 읽지 않음] eFuse 공장 출하 고유 MAC 주소 (펌웨어가 실행 중에 읽는다, esptool read_mac 으로 확인) |
+| `src/.env.example` | `DEVICE_DSN` | [참고용 — 빌드가 읽지 않음] MAC 뒤 3바이트로 펌웨어가 실행 중에 만드는 단말 식별자(DSN) |
+| `src/.env.example` | `HMAC_MASTER_KEY` | [상대경로: rpi/.env <-> cloud/.env] 금고 서명키 파생용 시스템 마스터 키 |
+| `src/.env.example` | `DERIVED_HMAC_KEY` | [참고용 — 빌드가 읽지 않음] 펌웨어가 실행 중에 SHA256(HMAC_MASTER_KEY + MAC) 으로 계산하는 64자리 기기별 서명키 |
+| `src/.env.example` | `MQTT_PASS` | [금고 브로커 계정 비밀번호] 두 브로커 passwd 의 SSPI-SAFE-XXXXXX 계정 비밀번호와 같은 값 (빌드 때 펌웨어에 들어감) |
+| `src/.env.example` | `OTA_PASSWORD` | [무선 업로드 OTA 비밀번호] 펌웨어 ArduinoOTA 와 esp32_ota 업로드가 같이 쓰는 값 (없으면 펌웨어가 OTA 를 켜지 않음) |
+<!-- doc-check:env-keys 끝 -->
 
 ---
 
