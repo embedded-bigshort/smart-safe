@@ -190,6 +190,7 @@ pio run -e esp32_ota -t upload
 ## 🤝 팀원 기여 방법
 - 팀원은 저장소를 **포크해서 PR 로만** 기여합니다(원 저장소는 읽기 권한). 처음이면 [포크 → PR 기여 안내](docs/fork-pr-guide.md)를 따라 하세요.
 - 개발 환경이 아직 없으면 [VS Code + PlatformIO 개발 환경 만들기](docs/platformio-setup-guide.md)로 빌드까지 되는 것을 먼저 확인하세요.
+- PR 전에 `python3 scripts/doc_check.py` 로 문서·코드 일치 검사를 돌려 ✘ 가 없는지 봅니다(환경변수 키 표는 `--write` 로 다시 그림). 깃허브 액션도 푸시·PR 마다 같은 검사를 돌립니다.
 
 ## 📚 점검 보고서
 아래 보고서는 2026-11-11~14 시점에 작성한 것이라, 이후 바뀐 부분(ACL·리스너·이중 발행 수정)은 이 README 가 더 최신입니다.

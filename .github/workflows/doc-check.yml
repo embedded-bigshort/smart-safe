@@ -1,0 +1,24 @@
+# 문서·코드 일치 검사 — 푸시·PR 마다 scripts/doc_check.py 를 돌린다 (로컬에서도 같은 명령).
+#
+# 무엇을 보나: 환경변수 키 표(자동 생성)·예시 env 키 쓰임·필수 키·문서 엔드포인트·시리얼 명령 표·문서 숫자·
+#   두 서버 같은 정의·두 브로커 ACL·디스코드 명령/버튼·Dockerfile 모듈 복사. 전부 «같다/다르다» 로만 판정한다.
+# 실패하면: 로그의 ✘ 줄이 «파일:줄 — 무엇이 다른지 → 고치는 법» 을 알려 준다.
+#   환경변수 표는 로컬에서 python3 scripts/doc_check.py --write 로 다시 그려 커밋한다.
+# 보안: pull_request 는 포크 PR 에 읽기 전용 토큰만 준다 — 비밀값·쓰기 권한 없이 검사만 돈다. 외부 패키지 설치 없음.
+name: 문서·코드 일치 검사
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  doc-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+      - name: 문서·코드 일치 검사
+        run: python3 scripts/doc_check.py
