@@ -13,7 +13,7 @@
 1. **메인 제어 백엔드 서버 (`sspi_server.py`)**:
    - 포트: `127.0.0.1:8000` (Python Threading HTTP Server — 2026-11-15 부터 같은 기기 안에서만 열고 터널로만 들어온다)
    - 서비스: `systemd` 상시 가동 (`sspi-server.service`, 재부팅 시 자동 기동)
-   - 엔드포인트: `GET /health`, `POST /cmd`(UNLOCK·SEAL·STATUS 만), `POST /interactions`(디스코드 서명 검증 전까지 503)
+   - 엔드포인트: `GET /health`, `POST /cmd`(UNLOCK·SEAL·STATUS 만), `POST /interactions`(디스코드 Ed25519 서명 재확인 → 허용 사용자·채널 → UNLOCK·SEAL·STATUS 발행, 2026-11-17)
    - 이중 발행: 받은 명령을 sscloud 브로커에도 넣는다(인증서 검증·PUBACK 확인·결과 로그)
    - 역할: 요청 수신 후 로컬 Mosquitto (`127.0.0.1:1883`)의 `safe/cmd` 토픽으로 즉시 발행.
 2. **온프레미스 MQTT 브로커 (Eclipse Mosquitto)**:

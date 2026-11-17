@@ -115,7 +115,7 @@
 - **주요 엔드포인트**:
   - `GET /health`: 헬스체크 (`{"status": "ok", "role": "primary-onpremise"}`)
   - `POST /cmd`: 금고 제어 명령 수신 $\rightarrow$ 로컬 Mosquitto 1883 `safe/cmd` 토픽으로 즉시 발행
-  - `POST /interactions`: 디스코드 연동 보류 중 — 서명 검증을 붙일 때까지 503 으로 거부 (2026-11-15)
+  - `POST /interactions`: 디스코드 버튼·슬래시 명령 — Ed25519 서명 재확인, 허용 사용자·채널, 정해 둔 명령(UNLOCK·SEAL·STATUS)만 발행 (2026-11-17)
 - **이벤트 수신 리스너**: `/home/bigshort/app/uplink_listener.py` (`listener/uplink_listener.py`), `sspi-listener.service` — 라즈베리파이·sscloud 두 브로커를 함께 구독 (2026-11-15)
 - **실측 검증**:
   - 외부망에서 `curl -s https://sspi.hwaserbit.kr/health` 호출 시 200 OK 정상 수신.
