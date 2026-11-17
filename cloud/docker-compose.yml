@@ -26,7 +26,7 @@ services:
   # ----------------------------------------------------------------------------
   # [컨테이너 2] 2순위 클라우드 제어 API 서버 (Python HTTP Server)
   # - 포트 8000: Cloudflare Tunnel을 통해 https://sscloud.hwaserbit.kr 로 노출
-  # - 엔드포인트: GET /health, POST /cmd, POST /interactions
+  # - 엔드포인트: GET /health, POST /cmd, POST /interactions(디스코드 버튼·슬래시)
   # - Mosquitto 연동: sscloud-mosquitto:1883 으로 safe/cmd 토픽 발행
   # ----------------------------------------------------------------------------
   sscloud-server:
@@ -48,6 +48,14 @@ services:
       - DEFAULT_TARGET_DSN=${DEFAULT_TARGET_DSN}
       - MQTT_USER=${MQTT_USER}
       - MQTT_PASS=${MQTT_PASS}
+      # 디스코드 인터랙션 — 공개키(서명 재확인)·허용 사용자 ID(쉼표 구분)
+      - DISCORD_PUBLIC_KEY=${DISCORD_PUBLIC_KEY}
+      - DISCORD_ALLOWED_USER_IDS=${DISCORD_ALLOWED_USER_IDS}
+      - DISCORD_ALLOWED_CHANNEL_IDS=${DISCORD_ALLOWED_CHANNEL_IDS}
+      # 버튼 결과를 고칠 때 금고 응답을 리스너 기록에서 찾는다 (읽기 전용으로 붙임)
+      - LISTENER_EVENT_LOG=/app/listener-logs/sspi-events.jsonl
+    volumes:
+      - listener-logs:/app/listener-logs:ro
     depends_on:
       - sscloud-mosquitto
     networks:
@@ -75,6 +83,14 @@ services:
       - MQTT_USER=${MQTT_USER}
       - MQTT_PASS=${MQTT_PASS}
       - EVENT_LOG=/app/logs/sspi-events.jsonl
+      # 경보를 보낼 디스코드 웹훅 주소 (비밀값 — .env 에만) — 채널 카드를 켜면 쓰지 않는다
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+      # 디스코드 금고 채널 카드 (봇 토큰은 비밀값 — .env 에만)
+      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
+      - DISCORD_PANEL_CHANNEL_ID=${DISCORD_PANEL_CHANNEL_ID}
+      - DISCORD_ALLOWED_USER_IDS=${DISCORD_ALLOWED_USER_IDS}
+      - DISCORD_SILENT=${DISCORD_SILENT:-1}
+      - DEFAULT_TARGET_DSN=${DEFAULT_TARGET_DSN}
     volumes:
       - listener-logs:/app/logs
     depends_on:
