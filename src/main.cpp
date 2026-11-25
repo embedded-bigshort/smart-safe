@@ -10,6 +10,7 @@
 #include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
 #include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
 #include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
+#include <Adafruit_Fingerprint.h> // AS608 지문 센서 (UART2)
 
 // ==========================================
 // 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
@@ -269,6 +270,340 @@ void processIncomingCommand(const char* jsonStr);
 void flushPendingAndSync();
 void startNetworkServices(bool atBoot);
 const char* stateCode(SafeState s);
+
+// ==========================================
+// 6. 지문 인식 (AS608) — 등록·인식·잠금 해제
+// ==========================================
+// 배선: 센서 TX → IO16(RX2) · 센서 RX → IO17(TX2) · 전원 3V3 (5V 금지) · GND.
+// 센서가 없거나 응답하지 않으면 지문 기능만 끈다 — 금고는 센서 없이도 돈다.
+// 지문은 LOCKED 상태에서만 읽는다. 일치하면 원격 UNLOCK 과 같은 전이(LOCKED → OPENING_WINDOW)만 하고,
+// 솔레노이드는 건드리지 않는다. 등록·삭제는 USB 시리얼 명령(e·n·X)으로만 한다.
+// 밖으로 내보내는 것은 지문 번호(id)와 신뢰도(confidence)뿐 — 템플릿은 센서 안 플래시에만 있다.
+const uint32_t      FP_BAUD            = 57600;  // AS608 기본 속도
+const unsigned long FP_POLL_MS         = 200;    // 센서를 부르는 간격
+const uint8_t       FP_MAX_FAIL        = 5;      // 연속 불일치 한도
+const unsigned long FP_LOCKOUT_MS      = 30000;  // 한도를 넘으면 지문 읽기를 멈추는 시간
+const unsigned long FP_STEP_TIMEOUT_MS = 15000;  // 등록 단계마다 기다리는 한도
+// 인식 마진 — «찍히는데 안 맞는» 일을 줄이는 손잡이 둘. 보드 앞에서 키로 바꿔 가며 재고 고른다 (구조안 «D3 인식 마진»)
+const uint8_t       FP_SECURITY_LEVEL  = 3;          // 센서 보안 단계 1~5 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3)
+const uint8_t       FP_RETRY_FRAMES    = 3;          // 한 번 대는 동안 사진을 다시 찍어 검색하는 최대 횟수 (1 = 다시 안 찍음 = 마진 없음). 불일치는 터치당 한 번만 센다
+
+Adafruit_Fingerprint finger(&Serial2);  // 코어가 이미 만든 Serial2 를 쓴다 (기본 핀 RX2=16 · TX2=17)
+Preferences fpStore;                    // NVS 이름공간 "fp" — 키 "next_id" = 다음에 매길 지문 번호 (없으면 1)
+
+bool fpAvailable = false;               // 센서가 응답했는가
+bool fpWaitLift = false;                // 한 번 판정한 손가락이 떨어질 때까지 다시 판정하지 않는다
+uint8_t fpFailCount = 0;                // 연속 불일치 횟수
+bool fpLockedOut = false;               // 연속 불일치로 읽기를 멈춘 중
+unsigned long fpLockoutUntil = 0;
+unsigned long fpLastPoll = 0;
+uint16_t fpNextId = 1;
+uint8_t fpRetryFrames = FP_RETRY_FRAMES;  // 지금 쓰는 값 — 시리얼 t 로 바꾼다 (다음 부팅 때는 위 상수로 돌아간다)
+uint8_t fpTries = 0;                    // 이번 터치에서 처리한 사진 수
+bool fpSawNoMatch = false;              // 이번 터치에서 «못 찾음» 이 있었다
+bool fpSawSearchErr = false;            // 이번 터치에서 검색 통신 오류가 있었다
+
+// 측정용 통계 — 보드 앞에서 «몇 번 대서 몇 번 맞았나» 를 바로 보려는 것 (시리얼 p 로 보고 P 로 지운다)
+struct FpStats {
+    unsigned long touches;       // 판정이 끝난 터치 수
+    unsigned long matched;       // 일치
+    unsigned long matchedRetry;  // 그중 첫 사진이 아니라 다시 찍은 사진에서 일치
+    unsigned long mismatched;    // 불일치 (터치당 한 번)
+    unsigned long featFail;      // 손가락은 댔는데 특징을 못 뽑은 터치
+    unsigned long searchErr;     // 검색 통신 오류만 있던 터치
+    unsigned long confSum;       // 일치 신뢰도 합 (평균용)
+    uint16_t confMin;
+    uint16_t confMax;
+};
+FpStats fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+
+enum FpEnrollStage { FP_ENROLL_IDLE, FP_ENROLL_WAIT1, FP_ENROLL_LIFT, FP_ENROLL_WAIT2 };
+FpEnrollStage fpEnrollStage = FP_ENROLL_IDLE;
+unsigned long fpStageStart = 0;         // 지금 등록 단계를 시작한 시각 (단계마다 FP_STEP_TIMEOUT_MS)
+unsigned long fpEnrollLastPoll = 0;
+uint16_t fpEnrollId = 0;                // 이번에 등록하는 번호
+
+// 부팅 때 센서를 확인한다 — 응답이 없으면 로그만 남기고 지문 기능을 끈다 (finger.begin() 안에서 1초 쉰다)
+void fpInit() {
+    fpStore.begin("fp", false);
+    fpNextId = fpStore.getUShort("next_id", 1);
+
+    finger.begin(FP_BAUD);
+    if (finger.verifyPassword()) {
+        uint8_t gp = finger.getParameters();
+        finger.getTemplateCount();
+        fpAvailable = true;
+        Serial.printf("[FP] 센서 연결 확인 (용량 %u, 등록 %u개)\n", finger.capacity, finger.templateCount);
+
+        // 센서 보안 단계를 상수에 맞춘다 — 다르면 쓰고 다시 읽어, 센서가 받았는지 로그로 남긴다
+        if (gp == FINGERPRINT_OK && finger.security_level != FP_SECURITY_LEVEL) {
+            uint16_t before = finger.security_level;
+            uint8_t sr = finger.setSecurityLevel(FP_SECURITY_LEVEL);
+            finger.getParameters();
+            Serial.printf("[FP] 보안 단계 %u → %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u)\n",
+                          before, FP_SECURITY_LEVEL, sr, finger.security_level);
+        }
+        Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+    } else {
+        fpAvailable = false;
+        Serial.println("[FP] 센서 응답 없음 — 지문 기능 끔");
+    }
+}
+
+// 등록을 끝낸다 — failReason 이 NULL 이면 성공. 끝난 직후 손가락이 센서에 남아 있을 수 있으니 뗄 때까지 판정하지 않는다
+void fpEnrollFinish(const char* failReason) {
+    if (failReason == NULL) {
+        fpNextId = fpEnrollId + 1;
+        fpStore.putUShort("next_id", fpNextId);
+        char detail[24];
+        snprintf(detail, sizeof(detail), "id=%u", fpEnrollId);
+        Serial.printf("[FP 등록] 완료 id=%u\n", fpEnrollId);
+        publishEvent("FP_ENROLLED", detail);
+    } else {
+        Serial.printf("[FP 등록] 실패: %s\n", failReason);
+        publishEvent("FP_ENROLL_FAIL", failReason);
+    }
+    fpEnrollStage = FP_ENROLL_IDLE;
+    fpWaitLift = true;
+}
+
+// 시리얼 'e' — 등록 시작 (잠김 상태에서만)
+void fpEnrollStart() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (currentState != STATE_LOCKED) {
+        Serial.println("[FP 등록] 잠김 상태에서만 등록할 수 있습니다");
+        return;
+    }
+    if (fpNextId > finger.capacity) {
+        fpEnrollFinish("FULL");
+        return;
+    }
+    fpEnrollId = fpNextId;
+    fpEnrollStage = FP_ENROLL_WAIT1;
+    fpStageStart = millis();
+    fpEnrollLastPoll = 0;
+    Serial.printf("[FP 등록] 손가락을 올려 주세요 (id=%u)\n", fpEnrollId);
+}
+
+// loop() 에서 부른다 — 등록 중일 때만 단계를 한 걸음씩 진행한다 (FP_POLL_MS 간격으로 센서를 한 번만 불러 loop 를 막지 않는다)
+void fpEnrollStep() {
+    if (fpEnrollStage == FP_ENROLL_IDLE) return;
+
+    unsigned long now = millis();
+    if (now - fpStageStart >= FP_STEP_TIMEOUT_MS) {
+        fpEnrollFinish("TIMEOUT");
+        return;
+    }
+    if (now - fpEnrollLastPoll < FP_POLL_MS) return;
+    fpEnrollLastPoll = now;
+
+    uint8_t p = finger.getImage();
+    switch (fpEnrollStage) {
+        case FP_ENROLL_WAIT1:   // 첫 번째 촬영 → 특징 1번 칸
+            if (p == FINGERPRINT_OK && finger.image2Tz(1) == FINGERPRINT_OK) {
+                Serial.println("[FP 등록] 손가락을 떼 주세요");
+                fpEnrollStage = FP_ENROLL_LIFT;
+                fpStageStart = now;
+            }
+            break;
+
+        case FP_ENROLL_LIFT:    // 손가락이 떨어졌는지
+            if (p == FINGERPRINT_NOFINGER) {
+                Serial.println("[FP 등록] 같은 손가락을 다시 올려 주세요");
+                fpEnrollStage = FP_ENROLL_WAIT2;
+                fpStageStart = now;
+            }
+            break;
+
+        case FP_ENROLL_WAIT2:   // 두 번째 촬영 → 특징 2번 칸 → 합치기 → 저장
+            if (p == FINGERPRINT_OK) {
+                if (finger.image2Tz(2) != FINGERPRINT_OK)              fpEnrollFinish("IMAGE");
+                else if (finger.createModel() != FINGERPRINT_OK)       fpEnrollFinish("MISMATCH");
+                else if (finger.storeModel(fpEnrollId) != FINGERPRINT_OK) fpEnrollFinish("STORE");
+                else                                                   fpEnrollFinish(NULL);
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+void fpResetStats() {
+    fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+}
+
+// 한 번 대는 동안의 판정을 마무리한다 — 시도를 다 썼거나(손가락은 아직 센서 위), 시도 도중 손가락이 떨어졌을 때(fingerStillOn=false).
+// «못 찾음» 이 한 번이라도 있었으면 불일치 1회로 센다 (R4). 특징을 못 뽑았거나 통신 오류만 있었으면 횟수에 안 넣는다
+void fpTouchFinish(bool fingerStillOn) {
+    fpStats.touches++;
+    if (fpSawNoMatch) {
+        fpStats.mismatched++;
+        char detail[24];
+        fpFailCount++;
+        snprintf(detail, sizeof(detail), "fail=%u/%u", fpFailCount, FP_MAX_FAIL);
+        Serial.printf("[FP] 불일치 (%u/%u)\n", fpFailCount, FP_MAX_FAIL);
+        publishEvent("FP_NOMATCH", detail);
+        if (fpFailCount >= FP_MAX_FAIL) {
+            fpFailCount = 0;
+            fpLockedOut = true;
+            fpLockoutUntil = millis() + FP_LOCKOUT_MS;
+            snprintf(detail, sizeof(detail), "%lus", FP_LOCKOUT_MS / 1000);
+            Serial.printf("[FP] 연속 %u회 불일치 — %lu초 동안 지문 읽기 중지\n", FP_MAX_FAIL, FP_LOCKOUT_MS / 1000);
+            publishEvent("FP_LOCKOUT", detail);
+        }
+    } else if (fpSawSearchErr) {
+        fpStats.searchErr++;
+    } else {
+        fpStats.featFail++;
+    }
+    fpTries = 0;
+    fpSawNoMatch = false;
+    fpSawSearchErr = false;
+    fpWaitLift = fingerStillOn;            // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
+}
+
+// loop() 에서 부른다 — 조건이 하나라도 안 맞으면 바로 돌아간다. 센서는 FP_POLL_MS 간격으로만 부른다.
+// 한 번 대는 동안 최대 fpRetryFrames 장까지 다시 찍어 검색한다 (1 이면 첫 사진에서 끝 = 마진 없음)
+void fpPoll() {
+    if (!fpAvailable) return;
+    if (fpEnrollStage != FP_ENROLL_IDLE || currentState != STATE_LOCKED) {   // 읽을 때가 아니면 터치 도중 상태도 비운다
+        fpTries = 0;
+        fpSawNoMatch = false;
+        fpSawSearchErr = false;
+        return;
+    }
+
+    unsigned long now = millis();
+    if (fpLockedOut) {
+        if ((long)(now - fpLockoutUntil) < 0) return;   // 아직 잠금 시간 안
+        fpLockedOut = false;
+        Serial.println("[FP] 읽기 재개");
+    }
+    if (now - fpLastPoll < FP_POLL_MS) return;
+    fpLastPoll = now;
+
+    uint8_t p = finger.getImage();
+    if (fpWaitLift) {                      // 판정한 손가락이 떨어질 때까지는 다시 판정하지 않는다
+        if (p == FINGERPRINT_NOFINGER) fpWaitLift = false;
+        return;
+    }
+    if (p == FINGERPRINT_NOFINGER) {       // 손가락이 없다 — 시도 도중이었다면 그 터치를 여기서 마무리한다
+        if (fpTries > 0) fpTouchFinish(false);
+        return;
+    }
+    if (p != FINGERPRINT_OK) return;       // 읽기 실패 — 로그 없이 돌아간다
+
+    fpTries++;
+    if (finger.image2Tz(1) != FINGERPRINT_OK) {   // 덜 댄 경우 — 불일치로 세지 않는다. 시도가 남았으면 다음 사진을 본다
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+        return;
+    }
+
+    p = finger.fingerFastSearch();
+    if (p == FINGERPRINT_OK) {
+        char detail[24];
+        fpStats.touches++;
+        fpStats.matched++;
+        if (fpTries > 1) fpStats.matchedRetry++;
+        fpStats.confSum += finger.confidence;
+        if (finger.confidence < fpStats.confMin) fpStats.confMin = finger.confidence;
+        if (finger.confidence > fpStats.confMax) fpStats.confMax = finger.confidence;
+        fpTries = 0;
+        fpSawNoMatch = false;
+        fpSawSearchErr = false;
+        fpFailCount = 0;
+        fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
+        snprintf(detail, sizeof(detail), "id=%u,conf=%u", finger.fingerID, finger.confidence);
+        Serial.printf("[FP] 일치 id=%u 신뢰도=%u\n", finger.fingerID, finger.confidence);
+        publishEvent("FP_MATCH", detail);
+        changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
+    } else if (p == FINGERPRINT_NOTFOUND) {
+        fpSawNoMatch = true;
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+    } else {
+        Serial.printf("[FP] 검색 실패 (코드 %u)\n", p);   // 센서 통신 오류 등 — 횟수에 넣지 않고 로그만
+        fpSawSearchErr = true;
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+    }
+}
+
+// 시리얼 'n' — 센서에 등록된 지문 수
+void fpCountCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (finger.getTemplateCount() == FINGERPRINT_OK) {
+        Serial.printf("[FP] 등록된 지문 %u개\n", finger.templateCount);
+    } else {
+        Serial.println("[FP] 등록된 지문 수를 읽지 못했습니다");
+    }
+}
+
+// 시리얼 'X'(대문자 — 실수 방지) — 센서 안 지문을 전부 지우고 번호를 1부터 다시 매긴다
+void fpClearCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (finger.emptyDatabase() == FINGERPRINT_OK) {
+        fpNextId = 1;
+        fpStore.putUShort("next_id", fpNextId);
+        Serial.println("[FP] 전부 삭제 완료");
+        publishEvent("FP_CLEARED", "all");
+    } else {
+        Serial.println("[FP] 전부 삭제 실패");
+    }
+}
+
+// 시리얼 'p' — 지금까지 판정한 터치의 통계 (설정을 바꾸면 자동으로 지워진다)
+void fpPrintStats() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (fpStats.touches == 0) {
+        Serial.printf("[FP 통계] 아직 판정한 터치 없음 · 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+        return;
+    }
+    unsigned long firstOnly = fpStats.matched - fpStats.matchedRetry;
+    Serial.printf("[FP 통계] 터치 %lu · 일치 %lu (그중 다시 찍어서 %lu) · 불일치 %lu · 특징 추출 실패 %lu · 검색 오류 %lu · 일치율 %lu%% (첫 사진만이면 %lu%%)",
+                  fpStats.touches, fpStats.matched, fpStats.matchedRetry, fpStats.mismatched,
+                  fpStats.featFail, fpStats.searchErr,
+                  fpStats.matched * 100UL / fpStats.touches, firstOnly * 100UL / fpStats.touches);
+    if (fpStats.matched > 0) {
+        Serial.printf(" · 신뢰도 최소 %u 평균 %lu 최대 %u", fpStats.confMin, fpStats.confSum / fpStats.matched, fpStats.confMax);
+    }
+    Serial.printf(" · 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+}
+
+// 시리얼 '1'~'5' — 센서 보안 단계를 바꾼다. 쓴 뒤 다시 읽어 센서가 받았는지 보인다 (다음 부팅 때는 상수 FP_SECURITY_LEVEL 로 되돌린다)
+void fpSetSecurityLevelCommand(uint8_t level) {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    uint8_t sr = finger.setSecurityLevel(level);
+    finger.getParameters();
+    Serial.printf("[FP] 보안 단계 %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u) — 통계를 지웁니다\n", level, sr, finger.security_level);
+    fpResetStats();
+}
+
+// 시리얼 't' — 터치당 시도 횟수를 1 → 3 → 5 → 1 로 돌린다 (다음 부팅 때는 상수 FP_RETRY_FRAMES 로 되돌아간다)
+void fpCycleRetryCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    fpRetryFrames = (fpRetryFrames == 1) ? 3 : (fpRetryFrames == 3 ? 5 : 1);
+    Serial.printf("[FP] 터치당 시도 %u회로 바꿈 — 통계를 지웁니다\n", fpRetryFrames);
+    fpResetStats();
+}
+
 // ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
@@ -367,6 +702,12 @@ void setup() {
     Serial.println(" 'f': 무단 개방 (강제 개방 경보)");
     Serial.println(" 'r': 리셋 (초기 잠김 상태)");
     Serial.println(" 'w': Wi-Fi 설정 초기화 (웹 설정 포털 모드)");
+    Serial.println(" 'e': 지문 등록 시작 (잠김 상태에서만)");
+    Serial.println(" 'n': 등록된 지문 개수");
+    Serial.println(" 'X': 지문 전부 삭제 (대문자)");
+    Serial.println(" '1'~'5': 지문 센서 보안 단계 (낮을수록 너그러움)");
+    Serial.println(" 't': 터치당 시도 횟수 바꾸기 (1→3→5)");
+    Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
     Serial.println("==================================================\n");
 
     pinMode(PIN_LED_INDICATOR, OUTPUT);
@@ -381,6 +722,9 @@ void setup() {
         Serial.println("[경보 유지] 재부팅 전 강제 개방 경보가 풀리지 않았습니다 — 경보 상태로 시작합니다");
         publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
     }
+
+    // [지문] 센서 확인 — 응답이 없어도 부팅은 그대로 가고 지문 기능만 꺼진다
+    fpInit();
 
     // 1. WiFiManager 로 Wi-Fi 연결 — 실패해도 재부팅하지 않는다 (금고는 통신과 무관하게 동작해야 한다)
     //    붙지 않으면 설정 포털을 뒤에서 열어 두고, loop() 가 저장된 Wi-Fi 를 주기적으로 다시 시도한다
@@ -432,6 +776,10 @@ void loop() {
 
     // 2. 시리얼 가상 테스트 명령어 입력 처리
     handleSerialMockInput();
+
+    // 3. 지문 — 등록 단계 진행, 잠김 상태에서 인식 (센서가 없으면 둘 다 바로 돌아간다)
+    fpEnrollStep();
+    fpPoll();
 
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
@@ -737,6 +1085,35 @@ void handleSerialMockInput() {
                 }
                 delay(1000);
                 ESP.restart();
+                break;
+
+            case 'e': // 지문 등록 시작 (잠김 상태에서만)
+                fpEnrollStart();
+                break;
+
+            case 'n': // 센서에 등록된 지문 개수
+                fpCountCommand();
+                break;
+
+            case 'X': // 지문 전부 삭제 (대문자만 — 실수 방지)
+                fpClearCommand();
+                break;
+
+            case '1': case '2': case '3': case '4': case '5': // 지문 센서 보안 단계
+                fpSetSecurityLevelCommand(ch - '0');
+                break;
+
+            case 't': // 터치당 시도 횟수 바꾸기 (1 → 3 → 5)
+                fpCycleRetryCommand();
+                break;
+
+            case 'p': // 지문 통계 보기
+                fpPrintStats();
+                break;
+
+            case 'P': // 지문 통계 지우기 (대문자만)
+                fpResetStats();
+                Serial.println("[FP] 통계를 지웠습니다");
                 break;
 
             default:
