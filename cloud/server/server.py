@@ -17,8 +17,9 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import paho.mqtt.client as paho_mqtt
 import paho.mqtt.publish as publish
 
@@ -224,10 +225,17 @@ PREF_DEFAULT = {"warn": True, "activity": False}
 
 # 받는 명령은 이 두 표에 있는 것뿐이다 (그 밖은 아무것도 발행하지 않는다)
 # «봉인» 은 «잠금» 으로 바뀌었다(2026-11-17) — 명령을 다시 등록하기 전 옛 이름도 받는다
-DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉인": "SEAL", "상태": "STATUS"}
+DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉인": "SEAL", "상태": "STATUS",
+                 "권한": "USER_ROLE_CMD"}
 DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLOCK", "safe:seal": "SEAL",
                    "safe:status": "STATUS", "safe:settings": "SETTINGS", "safe:pref:warn": "PREF",
-                   "safe:pref:activity": "PREF", "safe:pin": "PIN"}
+                   "safe:pref:activity": "PREF", "safe:pin": "PIN",
+                   # 👥 사용자 관리 (관리자만) — 아래 «…:» 로 끝나는 이름은 뒤에 디스코드 숫자 ID 가 붙는다
+                   "safe:users": "USER_LIST", "safe:users:back": "USER_LIST", "safe:users:pick": "USER_PICK",
+                   "safe:fp:enroll:": "USER_ENROLL", "safe:fp:bind:": "USER_BIND",
+                   "safe:role:add:": "USER_ROLE_ADD", "safe:role:rm:": "USER_ROLE_ASK",
+                   "safe:role:rmok:": "USER_ROLE_RM",
+                   "safe:gone:del:": "USER_GONE_DEL", "safe:gone:keep:": "USER_GONE_KEEP"}
 # 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
 EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY"}
 STATE_KO = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림 · 곧 자동 잠금", "SOLENOID_ACTIVE": "🚪 문 열림",
@@ -243,6 +251,8 @@ _discord_lock = threading.Lock()
 _seen_interactions = {}      # 인터랙션 id → 받은 시각 (같은 요청이 두 번 오면 한 번만 처리)
 _used_confirm_messages = {}  # «열기» 확인 버튼이 달린 메시지 id → 누른 시각 (한 번만 쓰게)
 _role_ids = {}               # 디스코드 서버 ID → «금고 사용자» 역할 ID 들 (역할 감시가 채운다 — 인터랙션 중엔 디스코드에 묻지 않는다)
+_admin_role_ids = {}         # 디스코드 서버 ID → 관리자 권한이 있는 역할 ID 들 (사용자 관리의 자격 판정 — 같은 감시가 채운다)
+_guild_owner = {}            # 디스코드 서버 ID → 서버 주인 ID
 _role_state = {}             # 기록용 — 바뀔 때만 한 줄 남긴다
 _prefs_cache = {}            # 사람별 알림 설정 — 로컬 브로커 retained 를 계속 받아 둔다(설정 카드를 바로 그리려고)
 
@@ -303,8 +313,9 @@ def _confirm_message():
         {"type": 2, "style": 1, "label": "열기", "emoji": {"name": "🔓"}, "custom_id": "safe:unlock_confirm"}]}])
 
 
-def _settings_message(prefs, ephemeral=True):
-    """알림 설정 카드 — 줄마다 설명 + 오른쪽 켜짐/꺼짐 버튼. 경보는 늘 켜짐(끌 수 없음)."""
+def _settings_message(prefs, ephemeral=True, admin=False):
+    """알림 설정 카드 — 줄마다 설명 + 오른쪽 켜짐/꺼짐 버튼. 경보는 늘 켜짐(끌 수 없음).
+    관리자에게만 맨 아래 «👥 사용자 관리» 줄 (구조안 «설정 패널의 관리자 전용 사용자 관리»)."""
     def row(title, sub, on, custom_id, locked=False):
         return {"type": 9, "components": [{"type": 10, "content": f"**{title}**\n-# {sub}"}],
                 "accessory": {"type": 2, "style": 3 if on else 2, "label": "켜짐" if on else "꺼짐",
@@ -315,7 +326,10 @@ def _settings_message(prefs, ephemeral=True):
             {"type": 14, "divider": True, "spacing": 1},
             row("🚨 경보", "강제 개방 · 항상 받음", True, "safe:pref:alarm", locked=True),
             row("⚠️ 경고", "덜 닫힘·연결 끊김·비밀번호 5회 오류", prefs["warn"], "safe:pref:warn"),
-            row("🔓 열림", "원격·키패드로 열 때 나를 부름", prefs["activity"], "safe:pref:activity")]}]}
+            row("🔓 열림", "원격·키패드로 열 때 나를 부름", prefs["activity"], "safe:pref:activity")]
+            + ([{"type": 14, "divider": True, "spacing": 1},
+                {"type": 9, "components": [{"type": 10, "content": "**👥 사용자 관리**\n-# 관리자만 · 역할·지문 등록"}],
+                 "accessory": {"type": 2, "style": 1, "label": "관리", "custom_id": "safe:users"}}] if admin else [])}]}
 
 
 # --- 사람별 알림 설정 (retained) -------------------------------------------------
@@ -350,13 +364,18 @@ def _refresh_roles():
         try:
             gid = str(_role_state.get(f"guild:{ch}") or _discord_get(f"/channels/{ch}").get("guild_id") or "")
             _role_state[f"guild:{ch}"] = gid
-            ids = {r["id"] for r in _discord_get(f"/guilds/{gid}/roles") if r.get("name") == DISCORD_USER_ROLE_NAME}
+            roles = _discord_get(f"/guilds/{gid}/roles")
+            ids = {r["id"] for r in roles if r.get("name") == DISCORD_USER_ROLE_NAME}
+            admin_ids = {r["id"] for r in roles if int(r.get("permissions") or 0) & DISCORD_ADMINISTRATOR}
+            owner = str(_discord_get(f"/guilds/{gid}").get("owner_id") or "")
         except Exception as e:
             _note_role_state(f"err:{ch}", f"채널 {ch} 의 역할 목록을 못 읽음 — 이전 값 유지 ({type(e).__name__}: {e})")
             continue
         _role_state.pop(f"err:{ch}", None)
         with _discord_lock:
             _role_ids[gid] = ids
+            _admin_role_ids[gid] = admin_ids
+            _guild_owner[gid] = owner
         _note_role_state(f"ids:{gid}", f"«{DISCORD_USER_ROLE_NAME}» 역할 {len(ids)}개 (서버 {gid})"
                          + ("" if ids else " — 그 역할이 없어 관리자만 금고를 다룬다"))
 
@@ -389,31 +408,6 @@ def _grade(member, guild_id):
     return None
 
 
-def start_prefs_watch():
-    """사람별 알림 설정(retained)을 로컬 브로커에서 계속 받아 둔다 — 설정 카드를 1.2초 안에 그리려고."""
-    client = _new_mqtt_client("tcp")
-    client.username_pw_set(MQTT_USER, MQTT_PASS)
-
-    def on_connect(c, userdata, flags, rc, *args):
-        c.subscribe(TOPIC_PANEL_PREFS.format("+"), 1)
-        log(f"[알림 설정] 로컬 브로커 구독 시작 rc={getattr(rc, 'value', rc)}")
-
-    def on_message(c, userdata, msg):
-        uid = msg.topic.rsplit("/", 1)[-1]
-        try:
-            data = json.loads(msg.payload.decode("utf-8"))
-        except Exception:
-            return
-        with _discord_lock:
-            _prefs_cache[uid] = {k: bool(data.get(k, v)) for k, v in PREF_DEFAULT.items()}
-
-    client.on_connect, client.on_message = on_connect, on_message
-    client.reconnect_delay_set(min_delay=1, max_delay=30)
-    client.connect_async(MQTT_HOST, int(MQTT_PORT), keepalive=30)
-    client.loop_start()
-    return client
-
-
 # --- 리스너에 알리기 ---------------------------------------------------------------
 def _note(kind, user_id, who, **fields):
     """누가 무엇을 눌렀는지 — 채널 카드를 맡은 리스너가 기록 카드에 이름을 적는다."""
@@ -431,11 +425,11 @@ def _log_size():
         return 0
 
 
-def _wait_for_safe_reply(action, start_offset, sent_at):
-    """리스너 기록에서 이 명령에 대한 금고 응답 이벤트를 찾는다. 찾으면 그 줄(dict), 없으면 None."""
-    want = EXPECTED_DETAIL[action]
+def _follow_log(start_offset, wait_sec, on_row):
+    """리스너 기록(한 줄 JSON)을 start_offset 부터 따라가며 이 금고 줄마다 on_row(줄) 을 부른다.
+    on_row 가 True 를 돌려주면 True, wait_sec 이 지나면 False."""
     offset = start_offset
-    deadline = time.monotonic() + DISCORD_REPLY_WAIT_SEC
+    deadline = time.monotonic() + wait_sec
     while time.monotonic() < deadline:
         try:
             size = os.path.getsize(LISTENER_EVENT_LOG)
@@ -452,12 +446,25 @@ def _wait_for_safe_reply(action, start_offset, sent_at):
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    if row.get("device") == DEFAULT_TARGET_DSN and row.get("detail") == want:
-                        return row
+                    if row.get("device") == DEFAULT_TARGET_DSN and on_row(row):
+                        return True
         except OSError:
             pass
         time.sleep(0.2)
-    return None
+    return False
+
+
+def _wait_for_safe_reply(action, start_offset, sent_at):
+    """리스너 기록에서 이 명령에 대한 금고 응답 이벤트를 찾는다. 찾으면 그 줄(dict), 없으면 None."""
+    want, found = EXPECTED_DETAIL[action], []
+
+    def on_row(row):
+        if row.get("detail") == want:
+            found.append(row)
+            return True
+        return False
+    _follow_log(start_offset, DISCORD_REPLY_WAIT_SEC, on_row)
+    return found[0] if found else None
 
 
 def _webhook(method, app_id, token, suffix="/messages/@original", data=None):
@@ -507,6 +514,17 @@ def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
         f"디스코드={st}" + (f" 이유={err}" if err else ""))
 
 
+def _component_action(custom_id):
+    """버튼·선택 메뉴 이름 → (동작, 인자). 똑같은 이름이 먼저, 없으면 «…:» 로 끝나는 이름 + 숫자 ID."""
+    if custom_id in DISCORD_BUTTONS:
+        return DISCORD_BUTTONS[custom_id], ""
+    for name, action in DISCORD_BUTTONS.items():
+        rest = custom_id[len(name):]
+        if name.endswith(":") and custom_id.startswith(name) and rest.isdigit():
+            return action, rest
+    return None, ""
+
+
 def handle_discord_interaction(raw_bytes, headers):
     """돌려주는 값: (HTTP 상태 코드, 응답 JSON). 명령 발행은 허용 사용자·허용 채널·정해 둔 명령일 때만 한다."""
     closed = discord_closed_reason()
@@ -539,12 +557,13 @@ def handle_discord_interaction(raw_bytes, headers):
     who = member.get("nick") or user.get("global_name") or user.get("username") or user_id
     channel_id = str(inter.get("channel_id") or (inter.get("channel") or {}).get("id") or "")
     app_id, token = inter.get("application_id"), inter.get("token")
+    arg = ""
     if itype == 2:
         key = f"/{data.get('name')}"
         action = DISCORD_SLASH.get(data.get("name"))
     elif itype == 3:
-        key = data.get("custom_id")
-        action = DISCORD_BUTTONS.get(data.get("custom_id"))
+        key = data.get("custom_id") or ""
+        action, arg = _component_action(key)
     else:
         key, action = f"type={itype}", None
 
@@ -568,6 +587,8 @@ def handle_discord_interaction(raw_bytes, headers):
         threading.Thread(target=_set_prefs, args=(user_id, dict(PREF_DEFAULT)), daemon=True).start()
         log(f"[등록] 처음 다룬 사람 — 기본 알림 설정 저장 user_id={user_id} 이름={who} 등급={grade}")
 
+    if action in USER_ADMIN_ACTIONS:
+        return handle_user_admin(action, arg, inter, grade, user_id, who)
     if action == "PANEL":
         _note("PANEL", user_id, who)
         threading.Thread(target=_delete_later, args=(app_id, token, 6), daemon=True).start()
@@ -580,7 +601,7 @@ def handle_discord_interaction(raw_bytes, headers):
         return 200, {"type": R_MESSAGE, "data": _eph("🔑 임시 비밀번호는 금고 키패드가 연결되면 쓸 수 있어요.")}
     if action == "SETTINGS":
         log(f"[인터랙션] 알림 설정 열기 user_id={user_id} 이름={who} 등급={grade}")
-        return 200, {"type": R_MESSAGE, "data": _settings_message(_pref_of(user_id))}
+        return 200, {"type": R_MESSAGE, "data": _settings_message(_pref_of(user_id), admin=(grade == "관리자"))}
     if action == "PREF":
         name = key.rsplit(":", 1)[-1]
         prefs = _pref_of(user_id)
@@ -588,7 +609,7 @@ def handle_discord_interaction(raw_bytes, headers):
         ok = _set_prefs(user_id, prefs)
         log(f"[알림 설정] {name}={prefs[name]} user_id={user_id} 이름={who} 발행={ok}")
         # 버튼 달린 메시지를 그 자리에서 고친다 (고칠 때는 «나에게만» 플래그를 다시 주지 않는다)
-        return 200, {"type": R_UPDATE, "data": _settings_message(prefs, ephemeral=False)}
+        return 200, {"type": R_UPDATE, "data": _settings_message(prefs, ephemeral=False, admin=(grade == "관리자"))}
 
     mode = "confirm" if key == "safe:unlock_confirm" else ("slash" if itype == 2 else "card")
     if mode == "confirm":
@@ -616,6 +637,870 @@ def handle_discord_interaction(raw_bytes, headers):
     if mode == "card":
         return 200, {"type": R_DEFER_UPDATE}          # 카드는 리스너가 고친다 — 여기서는 받았다는 표시만
     return 200, {"type": R_DEFER_MESSAGE, "data": {"flags": EPHEMERAL}}
+
+
+# ---------------------------------------------------------------------------
+# 사용자 원장 · 지문 연동 — 구조안 «사용자 관리» 의 «서버↔금고 지문 메시지 규격»
+# ---------------------------------------------------------------------------
+# 사람의 기준은 디스코드 숫자 ID 하나다. 원장 = ID → 이름·핸들·LCD 이름·등급·지문 슬롯, 두 브로커에 retained.
+# 권한의 원본은 디스코드 역할이고 원장의 grade 는 그 사본이다(리스너가 60초마다 맞춘다).
+# 금고는 슬롯 번호만 알린다 — 이름은 서버·리스너가 붙인다. 금고에 내려보내는 표 = 슬롯 → 등급·켜짐·ID·LCD 이름.
+#
+# 누가 무엇을 하나:
+#   - 디스코드 «👥 사용자 관리»·/권한 을 받은 서버: 사람 고르기·지문 등록 시작·주인 없는 지문 묶기·역할 주기/빼기
+#     → 원장을 두 브로커에 쓰고, 명령은 두 브로커로(금고가 어디 붙어 있든 받게 — 지금 UNLOCK 과 같다)
+#   - 금고가 붙어 있는 브로커의 노드 서버(자기 브로커로 금고 신호가 오는 쪽): FP_SLOTS·FP_ENROLLED 등으로 원장·슬롯
+#     목록을 맞추고, 원장이 금고 표와 다르면 표를 자기 브로커에만 보낸다 — 금고는 한 브로커에만 붙으므로 한 벌만 간다
+#   - 리스너(채널 카드를 맡은 노드): 60초마다 원장 사람의 역할을 보고, 자격이 빠지면 원장을 «꺼짐» 으로 바꾸고 카드를 올린다
+TOPIC_EVENT = "safe/01/event"
+TOPIC_STATUS = "safe/01/status"
+TOPIC_USERS = "safe/01/panel/users/{}"     # 사람별 원장 (retained, 두 브로커) — 빈 값 = 그 사람 지움
+TOPIC_FPINV = "safe/01/panel/fpinv"        # 금고가 알린 지문 슬롯 목록 (retained, 두 브로커)
+FP_CMD_GAP_SEC = 0.3          # 명령 사이 간격 — 금고 수신 큐가 4칸이다
+FP_CMD_MAX_LEN = 72           # 서명 대상이 금고 버퍼 msgToSign[128] 에 들어가게
+FP_CMD_MAX_BYTES = 511        # 금고가 받는 명령 JSON 한도
+FP_ENROLL_PENDING_SEC = 120   # 원격 등록 대기 상한 = 관리자 인증 30초 + 등록 3단계 × 15초 + 여유
+FP_PUSH_DEBOUNCE_SEC = 2      # 원장이 잇따라 바뀌면 마지막 것 뒤 2초에 표를 한 번만 보낸다
+FP_PUSH_MAX_TRY = 3           # 같은 표를 보내도 금고 ver 가 안 맞을 때 다시 보내는 상한
+FP_SYNC_MIN_GAP_SEC = 60      # 금고 표 ver 를 모를 때 FP_SYNC 를 이보다 자주 보내지 않는다
+KST = timezone(timedelta(hours=9))
+GRADE_KO = {"A": "관리자", "U": "금고 사용자"}
+FP_FAIL_KO = {"NO_SENSOR": "지문 센서가 응답하지 않아요", "NOT_LOCKED": "금고가 잠긴 상태가 아니에요",
+              "BUSY": "금고가 다른 등록을 하고 있어요", "BAD_SLOT": "슬롯 번호가 센서 용량 밖이에요",
+              "SLOT_USED": "그 칸에 이미 지문이 있어요", "ADMIN_TIMEOUT": "30초 안에 관리자 인증이 없었어요",
+              "IMAGE": "지문을 제대로 못 읽었어요", "MISMATCH": "두 번 댄 손가락이 달라요",
+              "STORE": "센서에 저장하지 못했어요", "TIMEOUT": "손가락을 15초 안에 대지 않았어요",
+              "FULL": "센서가 가득 찼어요"}
+CARD_HEAD = "-# 🔐 Smart Safe · 금고 1호" + "⠀" * 18   # 리스너 카드 머리글과 같게 (listener/discord_panel.py HEAD)
+
+_users_lock = threading.Lock()
+_users = {}           # 디스코드 ID → 원장 한 줄 (로컬 브로커 retained 를 계속 받아 둔다)
+_fpinv = {}           # 금고 지문 슬롯 목록 (retained)
+_fp_sync = {"attached": False, "ver": None, "parts": {}, "sync_at": 0.0, "timer": None, "tries": {}}
+_fp_push_lock = threading.Lock()
+_backend = {"client": None}
+
+
+def now_iso():
+    return datetime.now(KST).isoformat(timespec="seconds")
+
+
+def lcd_name(name, handle):
+    """LCD 1602 에 띄울 이름 — 띄울 수 있는 글자(0x20~0x7E, ':' 뺌)만 남겨 16자, 비면 핸들 (구조안 «결정 2»)."""
+    def keep(s):
+        s = "".join(ch for ch in str(s or "") if 0x20 <= ord(ch) <= 0x7E and ch != ":")
+        return " ".join(s.split())[:16]
+    return keep(name) or keep(handle) or "user"
+
+
+def _kv(detail):
+    """«id=3,conf=50» → {"id": "3", "conf": "50"}"""
+    out = {}
+    for part in str(detail or "").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _md(s):
+    """디스코드 글자 꾸밈 기호를 글자 그대로 보이게."""
+    return "".join("\\" + ch if ch in "\\*_`~|" else ch for ch in str(s or ""))
+
+
+def _slot_list(slots):
+    return "·".join(str(n) for n in sorted(slots))
+
+
+def _live_pending(rec):
+    """아직 유효한 원격 등록 대기 (120초 안) — 없으면 None."""
+    p = (rec or {}).get("pending") or None
+    if p and time.time() - float(p.get("at") or 0) < FP_ENROLL_PENDING_SEC:
+        return p
+    return None
+
+
+def fp_rows():
+    """금고에 내려보낼 표 — (슬롯, 등급, 켜짐, 디스코드 ID, LCD 이름), 슬롯 오름차순. 같은 슬롯이 둘이면 앞의 것만."""
+    with _users_lock:
+        recs = [dict(r) for r in _users.values()]
+    rows, seen = [], set()
+    for r in sorted(recs, key=lambda r: str(r.get("id"))):
+        on = "1" if r.get("state") == "active" else "0"
+        for k in r.get("fp") or []:
+            n = int(k.get("slot") or 0)
+            if n < 1:
+                continue
+            if n in seen:
+                log(f"[지문 동기화] 경고 — {n}번 슬롯이 원장 두 사람에게 묶여 있음, 앞의 것만 보냄 user_id={r.get('id')}")
+                continue
+            seen.add(n)
+            rows.append((n, r.get("grade") if r.get("grade") in GRADE_KO else "U", on, str(r.get("id")),
+                         lcd_name(r.get("lcd"), r.get("handle"))))
+    return sorted(rows)
+
+
+def fp_table_ver(rows):
+    """표 ver = 행(«슬롯:등급:켜짐:ID:LCD», 줄바꿈으로 이음)의 SHA-256 앞 8자 — 두 노드가 같은 원장이면 같은 값."""
+    text = "\n".join(f"{n}:{g}:{on}:{uid}:{lcd}" for n, g, on, uid, lcd in rows)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def publish_local(topic, payload_str, retain=False):
+    """이 노드 브로커에만 (백엔드 구독 연결로) — 금고가 이 브로커에 붙어 있을 때 표·끄기 명령에 쓴다."""
+    c = _backend["client"]
+    if c is None or not c.is_connected():
+        log(f"[로컬 발행] 실패 → 백엔드 구독 연결이 없음 topic={topic}")
+        return False
+    return c.publish(topic, payload_str, qos=1, retain=retain).rc == 0
+
+
+def send_fp_cmd(cmd, local_only=False, source="sync"):
+    """지문 명령 한 건. 서명은 지금 원격 명령과 같다 — 인자는 cmd 안에 있어야 서명이 덮는다.
+    local_only = 금고가 붙은 이 노드 브로커에만 (표·끄기), 아니면 두 브로커 (디스코드에서 시작한 명령)."""
+    if len(cmd) > FP_CMD_MAX_LEN:
+        log(f"[지문 명령] 안 보냄 — cmd 가 {FP_CMD_MAX_LEN}자를 넘음 ({len(cmd)}자) 앞부분={cmd[:24]}")
+        return False
+    payload = create_signed_payload(cmd, source, dict(PAYLOAD_EXTRA_BASE))
+    body = json.dumps(payload, separators=(",", ":"))
+    if len(body.encode("utf-8")) > FP_CMD_MAX_BYTES:
+        log(f"[지문 명령] 안 보냄 — 명령이 {FP_CMD_MAX_BYTES}바이트를 넘음 ({len(body)}B) 앞부분={cmd[:24]}")
+        return False
+    ok = publish_local(TOPIC_CMD, body) if local_only else publish_mqtt(TOPIC_CMD, body)
+    log(f"[지문 명령] {cmd} nonce={payload['nonce']} 경로={'이 노드 브로커' if local_only else '두 브로커'} "
+        f"크기={len(body)}B 발행={ok}")
+    return ok
+
+
+def write_user(uid, rec, why):
+    """원장 한 줄을 두 브로커에 retained 로 쓴다. rec=None 이면 그 사람을 지운다(빈 retained). 이 노드 기억도 바로 바꾼다."""
+    uid = str(uid)
+    if rec is not None:
+        rec = dict(rec, id=uid, updated=int(time.time()))
+    with _users_lock:
+        old = _users.get(uid)
+        if rec is None:
+            _users.pop(uid, None)
+        else:
+            _users[uid] = rec
+    body = json.dumps(rec, ensure_ascii=False, sort_keys=True) if rec is not None else ""
+    ok = publish_mqtt(TOPIC_USERS.format(uid), body, retain=True)
+    slots = _slot_list(int(k.get("slot") or 0) for k in (rec or old or {}).get("fp") or [])
+    log(f"[원장] {why} user_id={uid} 상태={(rec or {}).get('state', '지움')} 지문={slots or '-'} 발행={ok}")
+    _user_changed(uid, old, rec)
+    return ok
+
+
+def _user_changed(uid, old, new):
+    """원장 한 줄이 바뀌었다 — 금고가 이 노드에 붙어 있으면, 켜짐→꺼짐 슬롯에 FP_OFF 를 먼저 보내고 표를 다시 맞춘다."""
+    if not _fp_sync["attached"]:
+        return
+    if old and new and old.get("state") == "active" and new.get("state") == "off":
+        why = "ROLE" if new.get("off_why") == "ROLE_LOST" else "ADMIN"
+        slots = [int(k.get("slot") or 0) for k in new.get("fp") or []]
+        if slots:
+            threading.Thread(target=_send_fp_off, args=(uid, slots, why), daemon=True).start()
+    schedule_fp_push("원장 바뀜")
+
+
+def _send_fp_off(uid, slots, why):
+    with _fp_push_lock:
+        for i, n in enumerate(slots):
+            if i:
+                time.sleep(FP_CMD_GAP_SEC)
+            send_fp_cmd(f"FP_OFF:{n}:{why}", local_only=True)
+    log(f"[지문 동기화] 열쇠 끄기 보냄 user_id={uid} 슬롯={_slot_list(slots)} 이유={why}")
+
+
+def _later(delay, fn, *args):
+    t = threading.Timer(delay, fn, args=args)
+    t.daemon = True
+    t.start()
+    return t
+
+
+def schedule_fp_push(reason, delay=FP_PUSH_DEBOUNCE_SEC):
+    old = _fp_sync.get("timer")
+    if old:
+        old.cancel()
+    _fp_sync["timer"] = _later(delay, fp_push_if_needed, reason)
+
+
+def request_fp_sync(reason):
+    """금고에 FP_SLOTS 를 다시 달라고 한다 (이 노드 브로커에만, 60초에 한 번까지)."""
+    if not _fp_sync["attached"] or time.time() - _fp_sync["sync_at"] < FP_SYNC_MIN_GAP_SEC:
+        return
+    _fp_sync["sync_at"] = time.time()
+    log(f"[지문 동기화] 금고 표 ver 를 몰라 FP_SYNC 요청 — 이유={reason}")
+    send_fp_cmd("FP_SYNC", local_only=True)
+
+
+def fp_push_if_needed(reason):
+    """금고 표가 원장과 다르면 표 한 벌(FP_ROW × n → FP_ROWS_END)을 이 노드 브로커에만 보낸다."""
+    with _fp_push_lock:
+        if not _fp_sync["attached"]:
+            return
+        safe_ver = _fp_sync["ver"]
+        if safe_ver is None:
+            request_fp_sync(reason)
+            return
+        rows = fp_rows()
+        ver = fp_table_ver(rows)
+        if ver == safe_ver:
+            return
+        if safe_ver == "0" and not rows:
+            log("[지문 동기화] 금고는 표를 받은 적 없고(ver 0) 원장도 비어 있음 — 보내지 않음 (USB 등록 시험 단계 유지)")
+            return
+        tries = _fp_sync["tries"].get(ver, 0)
+        if tries >= FP_PUSH_MAX_TRY:
+            log(f"[지문 동기화] 경고 — 표 ver={ver} 를 {tries}번 보냈는데 금고가 ver={safe_ver} 로 답함, 더 보내지 않음 (금고 로그 확인)")
+            return
+        _fp_sync["tries"] = {ver: tries + 1}
+        log(f"[지문 동기화] 표 보냄 ({tries + 1}번째) — 이유={reason} 금고 ver={safe_ver} → 원장 ver={ver} 행 {len(rows)}개")
+        for n, g, on, uid, lcd in rows:
+            send_fp_cmd(f"FP_ROW:{ver}:{n}:{g}:{on}:{uid}:{lcd}", local_only=True)
+            time.sleep(FP_CMD_GAP_SEC)
+        send_fp_cmd(f"FP_ROWS_END:{ver}:{len(rows)}", local_only=True)
+
+
+# --- 로컬 브로커 구독 (알림 설정·원장·슬롯 목록 + 금고 상태·지문 이벤트) ---------------------
+def start_backend_watch():
+    """로컬 브로커 구독 하나로 알림 설정·원장·슬롯 목록(retained)과 금고 상태·이벤트를 받는다.
+    금고 신호는 금고가 이 노드 브로커에 붙어 있을 때만 여기로 온다 → 그때만 이 서버가 금고 표를 맞춘다."""
+    client = _new_mqtt_client("tcp")
+    client.username_pw_set(MQTT_USER, MQTT_PASS)
+
+    def on_connect(c, userdata, flags, rc, *args):
+        c.subscribe([(TOPIC_PANEL_PREFS.format("+"), 1), (TOPIC_USERS.format("+"), 1), (TOPIC_FPINV, 1),
+                     (TOPIC_STATUS, 1), (TOPIC_EVENT, 1)])
+        log(f"[백엔드 구독] 로컬 브로커 구독 시작 rc={getattr(rc, 'value', rc)} (알림 설정·원장·지문 슬롯·금고 상태·이벤트)")
+
+    def on_message(c, userdata, msg):
+        try:
+            on_backend_message(msg.topic, msg.payload.decode("utf-8", "replace"), msg.retain)
+        except Exception as e:
+            log(f"[백엔드 구독] 처리 실패 topic={msg.topic} 이유={type(e).__name__}: {e}")
+
+    client.on_connect, client.on_message = on_connect, on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.connect_async(MQTT_HOST, int(MQTT_PORT), keepalive=30)
+    client.loop_start()
+    _backend["client"] = client
+    return client
+
+
+def on_backend_message(topic, text, retained):
+    if topic.startswith("safe/01/panel/prefs/"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return
+        with _discord_lock:
+            _prefs_cache[topic.rsplit("/", 1)[-1]] = {k: bool(data.get(k, v)) for k, v in PREF_DEFAULT.items()}
+    elif topic.startswith("safe/01/panel/users/"):
+        on_user_record(topic.rsplit("/", 1)[-1], json.loads(text) if text.strip() else None, retained)
+    elif topic == TOPIC_FPINV:
+        with _users_lock:
+            _fpinv.clear()
+            _fpinv.update(json.loads(text) if text.strip() else {})
+    elif topic == TOPIC_STATUS:
+        on_safe_status(json.loads(text), retained)
+    elif topic == TOPIC_EVENT and not retained:
+        on_safe_event(json.loads(text))
+
+
+def on_user_record(uid, rec, retained):
+    with _users_lock:
+        old = _users.get(uid)
+        if old == rec:
+            return              # 이 노드가 쓴 것이 되돌아왔다
+        if rec is None:
+            _users.pop(uid, None)
+        else:
+            _users[uid] = rec
+    if not retained:            # retained = 구독 시작 값 — 바뀐 것이 아니다
+        _user_changed(uid, old, rec)
+
+
+def on_safe_status(p, retained):
+    if p.get("device") != DEFAULT_TARGET_DSN:
+        return
+    state = p.get("state")
+    if state == "ONLINE":
+        was = _fp_sync["attached"]
+        _fp_sync["attached"] = True
+        if not retained:
+            _fp_sync["ver"] = None      # 다시 붙었다 — 금고가 곧 FP_SLOTS 로 표 ver 를 알린다
+        if not was:
+            log(f"[지문 동기화] 금고가 이 노드 브로커에 붙어 있음 ({'시작 값' if retained else '실시간'}) — 이 서버가 금고 표를 맞춘다")
+        if retained:
+            _later(3, request_fp_sync, "서버 시작 — 금고 표 ver 모름")
+    elif state == "OFFLINE":
+        if _fp_sync["attached"]:
+            log("[지문 동기화] 금고가 이 노드 브로커에서 떨어짐 — 표 맞추기를 멈춘다")
+        _fp_sync["attached"] = False
+        _fp_sync["ver"] = None
+
+
+def on_safe_event(p):
+    if p.get("device") != DEFAULT_TARGET_DSN:
+        return
+    if not _fp_sync["attached"]:
+        _fp_sync["attached"] = True
+        log("[지문 동기화] 금고 이벤트가 이 노드 브로커로 옴 — 이 서버가 금고 표를 맞춘다")
+    kind, detail = str(p.get("state") or ""), str(p.get("detail") or "")
+    if not kind.startswith("FP_"):
+        return
+    kv = _kv(detail)
+    slot = int(kv["id"]) if kv.get("id", "").isdigit() else None
+    if kind == "FP_SLOTS":
+        on_fp_slots(kv)
+    elif kind == "FP_ENROLLED" and slot:
+        threading.Thread(target=on_fp_enrolled, args=(slot,), daemon=True).start()
+    elif kind == "FP_ENROLL_FAIL":
+        threading.Thread(target=on_fp_enroll_fail, args=(detail,), daemon=True).start()
+    elif kind == "FP_DELETED" and slot:
+        threading.Thread(target=on_fp_deleted, args=(slot,), daemon=True).start()
+    elif kind == "FP_CLEARED":
+        threading.Thread(target=on_fp_cleared, daemon=True).start()
+
+
+def on_fp_slots(kv):
+    """FP_SLOTS 조각을 모아 다 오면 슬롯 목록을 두 브로커에 싣고 표를 맞춘다."""
+    try:
+        k, m = (int(x) for x in kv.get("part", "1/1").split("/", 1))
+        cap, n = int(kv.get("cap", "0")), int(kv.get("n", "0"))
+    except ValueError:
+        log(f"[지문 동기화] FP_SLOTS 형식 틀림 — 버림 {kv}")
+        return
+    ver = kv.get("ver", "")
+    ids = [int(x) for x in kv.get("ids", "").split(".") if x.isdigit()]
+    parts = _fp_sync["parts"]
+    if k == 1:
+        parts.clear()
+    parts.setdefault((ver, m), {})[k] = ids
+    got = parts.get((ver, m), {})
+    if len(got) < m:
+        return
+    parts.clear()
+    all_ids = sorted({i for p in got.values() for i in p})
+    _fp_sync["ver"] = ver
+    log(f"[지문 동기화] 금고 FP_SLOTS ver={ver} 용량={cap} 등록={n} 슬롯={_slot_list(all_ids) or '-'}"
+        + ("" if n == len(all_ids) else f" (n 과 슬롯 수가 다름 {len(all_ids)})"))
+    inv = {"ver": ver, "cap": cap, "n": n, "ids": all_ids, "at": int(time.time()), "node": NODE_LABEL}
+    threading.Thread(target=write_inventory, args=(inv,), daemon=True).start()
+    schedule_fp_push("금고 FP_SLOTS", delay=0.5)
+
+
+def write_inventory(inv):
+    with _users_lock:
+        _fpinv.clear()
+        _fpinv.update(inv)
+    return publish_mqtt(TOPIC_FPINV, json.dumps(inv), retain=True)
+
+
+def _inv_change(add=(), remove=(), clear=False):
+    """금고 사건으로 슬롯 목록을 고친다 — 금고가 목록을 알린 적이 없으면 고칠 바탕이 없어 그대로 둔다."""
+    with _users_lock:
+        inv = dict(_fpinv)
+    if not inv:
+        return
+    ids = set() if clear else set(inv.get("ids") or [])
+    ids = (ids | set(add)) - set(remove)
+    inv.update(ids=sorted(ids), n=len(ids), at=int(time.time()), node=NODE_LABEL)
+    write_inventory(inv)
+
+
+def _find_slot(n):
+    """슬롯 n 의 주인 — (ID, 원장 줄 사본, "fp"|"pending") 또는 (None, None, None)."""
+    with _users_lock:
+        for uid, r in _users.items():
+            if any(int(k.get("slot") or 0) == n for k in r.get("fp") or []):
+                return uid, dict(r), "fp"
+        for uid, r in _users.items():
+            if int((r.get("pending") or {}).get("slot") or 0) == n:
+                return uid, dict(r), "pending"
+    return None, None, None
+
+
+def on_fp_enrolled(n):
+    _inv_change(add=[n])
+    uid, rec, how = _find_slot(n)
+    if how != "pending":
+        log(f"[지문 동기화] 등록 완료 {n}번 — " + (f"이미 묶여 있음 user_id={uid}" if uid else
+                                              "대기 중인 원격 등록이 없어 주인 없는 지문으로 둔다 (USB 등록이면 정상)"))
+        return
+    p = rec.get("pending") or {}
+    rec["fp"] = list(rec.get("fp") or []) + [{"slot": n, "at": now_iso(), "by": p.get("by"),
+                                               "by_name": p.get("by_name"), "how": "enroll"}]
+    rec.update(pending=None, state="active", off_why=None)
+    write_user(uid, rec, f"원격 등록 완료 {n}번")
+
+
+def on_fp_enroll_fail(reason):
+    with _users_lock:
+        waiting = [(uid, dict(r)) for uid, r in _users.items() if r.get("pending")]
+    if not waiting:
+        log(f"[지문 동기화] 등록 실패 이유={reason} — 대기 중인 원격 등록 없음 (USB 등록이면 정상)")
+        return
+    uid, rec = max(waiting, key=lambda x: float((x[1].get("pending") or {}).get("at") or 0))
+    slot = (rec.get("pending") or {}).get("slot")
+    rec["pending"] = None
+    write_user(uid, rec if rec.get("fp") else None, f"원격 등록 실패 {slot}번 이유={reason}")
+
+
+def on_fp_deleted(n):
+    _inv_change(remove=[n])
+    uid, rec, how = _find_slot(n)
+    if how != "fp":
+        return
+    rec["fp"] = [k for k in rec.get("fp") or [] if int(k.get("slot") or 0) != n]
+    write_user(uid, rec if (rec["fp"] or _live_pending(rec)) else None, f"금고에서 {n}번 지움")
+
+
+def on_fp_cleared():
+    _inv_change(clear=True)
+    with _users_lock:
+        owners = [(uid, dict(r)) for uid, r in _users.items() if r.get("fp")]
+    for uid, rec in owners:
+        rec["fp"] = []
+        write_user(uid, rec if _live_pending(rec) else None, "금고에서 지문 전부 삭제")
+
+
+def choose_slot():
+    """금고 슬롯 목록·원장 슬롯·대기 중 슬롯 어디에도 없는 가장 작은 번호 (용량을 알면 그 이하). 없으면 None."""
+    with _users_lock:
+        used = set(_fpinv.get("ids") or [])
+        cap = int(_fpinv.get("cap") or 0)
+        for r in _users.values():
+            used |= {int(k.get("slot") or 0) for k in r.get("fp") or []}
+            p = _live_pending(r)
+            if p:
+                used.add(int(p.get("slot") or 0))
+    n = 1
+    while n in used:
+        n += 1
+    return None if (cap and n > cap) else n
+
+
+# --- 디스코드 «👥 사용자 관리» · /권한 · «열쇠 꺼짐» 카드 ------------------------------------
+USER_ADMIN_ACTIONS = {"USER_LIST", "USER_PICK", "USER_ROLE_CMD", "USER_ENROLL", "USER_BIND", "USER_ROLE_ADD",
+                      "USER_ROLE_ASK", "USER_ROLE_RM", "USER_GONE_DEL", "USER_GONE_KEEP"}
+
+
+def _discord_req(method, path, body=None, reason=""):
+    """봇 토큰으로 디스코드 REST 한 번 — (상태 코드, JSON·오류 글자). 실패도 상태 코드로 돌려준다."""
+    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "User-Agent": DISCORD_UA}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif method in ("PUT", "POST", "PATCH"):
+        data = b""                      # 본문 없는 PUT 에도 Content-Length: 0 을 붙인다
+    if reason:
+        headers["X-Audit-Log-Reason"] = urllib.parse.quote(reason)
+    req = urllib.request.Request(f"{DISCORD_API}{path}", data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            raw = res.read()
+            return res.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()[:200].decode("utf-8", "replace")
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _member_info(gid, uid, member=None, user=None):
+    """디스코드 멤버 → {name·handle·grade(A/U/None)·admin·has_role}. member 가 없으면 디스코드에 묻는다(못 읽으면 None)."""
+    if member is None:
+        st, m = _discord_req("GET", f"/guilds/{gid}/members/{uid}")
+        if st != 200 or not isinstance(m, dict):
+            log(f"[사용자 관리] 멤버를 못 읽음 user_id={uid} 디스코드={st}")
+            return None
+        member = m
+    user = user or member.get("user") or {}
+    roles = {str(r) for r in member.get("roles") or []}
+    try:
+        perms = int(member.get("permissions") or 0)
+    except (TypeError, ValueError):
+        perms = 0
+    with _discord_lock:
+        owner = _guild_owner.get(str(gid))
+        admin_ids = set(_admin_role_ids.get(str(gid), set()))
+        user_ids = set(_role_ids.get(str(gid), set()))
+    admin = bool(perms & DISCORD_ADMINISTRATOR) or uid == owner or bool(roles & admin_ids)
+    has_role = bool(roles & user_ids)
+    name = member.get("nick") or user.get("global_name") or user.get("username") or uid
+    return {"name": name, "handle": user.get("username") or uid, "admin": admin, "has_role": has_role,
+            "grade": "A" if admin else ("U" if has_role else None)}
+
+
+def _ui_text(s):
+    return {"type": 10, "content": s}
+
+
+_UI_SEP = {"type": 14, "divider": True, "spacing": 1}
+
+
+def _ui_btn(label, style, custom_id, disabled=False):
+    return {"type": 2, "style": style, "label": label, "custom_id": custom_id, "disabled": disabled}
+
+
+def _ui_box(children, ephemeral=True, color=0x5865F2, card_id=None):
+    box = {"type": 17, "accent_color": color, "components": children}
+    if card_id:
+        box["id"] = card_id
+    return {"flags": (EPHEMERAL if ephemeral else 0) | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS,
+            "components": [box]}
+
+
+def users_view(note="", ephemeral=True):
+    """사용자 관리 첫 화면 — 원장 목록 · 주인 없는 지문 · 사람 고르기."""
+    with _users_lock:
+        recs = [dict(r) for r in _users.values()]
+        inv = dict(_fpinv)
+    bound, lines = set(), []
+    for r in sorted(recs, key=lambda r: (min([int(k.get("slot") or 0) for k in r.get("fp") or []] or [9999]),
+                                         str(r.get("name")))):
+        slots = [int(k.get("slot") or 0) for k in r.get("fp") or []]
+        bound |= set(slots)
+        bits = [f"**{_md(r.get('name'))}** `@{r.get('handle')}`", GRADE_KO.get(r.get("grade"), "?"),
+                f"지문 {_slot_list(slots)}번" if slots else "지문 없음"]
+        if r.get("state") == "off":
+            bits.append("⏸ 꺼짐")
+        p = _live_pending(r)
+        if p:
+            bits.append(f"⏳ {p.get('slot')}번 등록 대기")
+        lines.append("• " + " · ".join(bits))
+    body = "\n".join(lines) or "-# 아직 지문을 묶은 사람이 없어요."
+    if inv:
+        ids = set(inv.get("ids") or [])
+        unbound, missing = sorted(ids - bound), sorted(bound - ids)
+        inv_text = "**주인 없는 지문** " + (f"{_slot_list(unbound)}번" if unbound else "없음")
+        if missing:
+            inv_text += f" · **금고에 없는 슬롯** {_slot_list(missing)}번"
+        inv_text += f"\n-# 금고가 알린 슬롯 목록 · <t:{int(inv.get('at') or 0)}:R> · 용량 {inv.get('cap')}"
+    else:
+        inv_text = "-# 금고 지문 슬롯 목록을 아직 못 받았어요 — 금고 펌웨어가 지문 규격을 알게 되면 채워져요."
+    children = [_ui_text("### 👥 사용자 관리\n-# 관리자만 · 나에게만 보임")]
+    if note:
+        children.append(_ui_text(note))
+    children += [_UI_SEP, _ui_text(body), _UI_SEP, _ui_text(inv_text),
+                 {"type": 1, "components": [{"type": 5, "custom_id": "safe:users:pick", "min_values": 1,
+                                             "max_values": 1, "placeholder": "사람 고르기 — 역할·지문 등록"}]}]
+    return _ui_box(children, ephemeral=ephemeral)
+
+
+def person_view(uid, info, note="", ephemeral=True):
+    """한 사람 화면 — 자격·묶인 지문·지문 등록·역할 주기/빼기·주인 없는 지문 묶기."""
+    with _users_lock:
+        rec = dict(_users.get(uid) or {})
+        inv_ids = set(_fpinv.get("ids") or [])
+        bound = {int(k.get("slot") or 0) for r in _users.values() for k in r.get("fp") or []}
+        busy = any(_live_pending(r) for r in _users.values())
+    grade = info.get("grade")
+    grade_text = GRADE_KO[grade] if grade else f"자격 없음 — «{DISCORD_USER_ROLE_NAME}» 역할이 필요해요"
+    keys = sorted(rec.get("fp") or [], key=lambda k: int(k.get("slot") or 0))
+    lines = [f"• 지문 {k.get('slot')}번 · {str(k.get('at') or '')[5:10]} · "
+             f"{'묶음' if k.get('how') == 'bind' else '등록'} {_md(k.get('by_name') or '?')}" for k in keys] or ["• 지문 없음"]
+    if rec.get("state") == "off":
+        lines.append("⏸ 열쇠 꺼짐" + (" — 역할이 빠져서" if rec.get("off_why") == "ROLE_LOST" else ""))
+    p = _live_pending(rec)
+    if p:
+        lines.append(f"⏳ {p.get('slot')}번 등록 대기 · <t:{int(float(p.get('at')) + FP_ENROLL_PENDING_SEC)}:R> 취소")
+    children = [_ui_text(f"### 👤 {_md(info.get('name'))}\n`@{info.get('handle')}` · {grade_text}"), _UI_SEP,
+                _ui_text("\n".join(lines))]
+    if note:
+        children += [_UI_SEP, _ui_text(note)]
+    role_btn = (_ui_btn("역할 빼기", 4, f"safe:role:rm:{uid}") if info.get("has_role")
+                else _ui_btn("역할 주기", 3, f"safe:role:add:{uid}"))
+    children.append({"type": 1, "components": [
+        _ui_btn("지문 등록", 1, f"safe:fp:enroll:{uid}", disabled=(grade is None or busy)), role_btn,
+        _ui_btn("목록", 2, "safe:users:back")]})
+    unbound = sorted(inv_ids - bound)
+    if unbound and grade:
+        children.append({"type": 1, "components": [{
+            "type": 3, "custom_id": f"safe:fp:bind:{uid}", "placeholder": "주인 없는 지문을 이 사람에게 묶기",
+            "options": [{"label": f"{n}번 지문", "value": str(n)} for n in unbound[:25]]}]})
+    return _ui_box(children, ephemeral=ephemeral)
+
+
+def role_rm_view(uid, info, ephemeral=True):
+    """역할 빼기 전 경고 — «지워진다» 가 먼저 나와야 한다 (사용자 2026-11-20 결정)."""
+    with _users_lock:
+        rec = dict(_users.get(uid) or {})
+    slots = sorted(int(k.get("slot") or 0) for k in rec.get("fp") or [])
+    head = f"### ⚠️ {_md(info.get('name'))} 님의 «{DISCORD_USER_ROLE_NAME}» 역할을 뺄까요?"
+    if info.get("admin"):
+        body, label = "관리자 권한이 있어 역할을 빼도 열쇠는 그대로예요.", "역할 빼기"
+    elif slots:
+        body = (f"빼면 이 사람의 **지문 {_slot_list(slots)}번과 사용자 정보가 지워져요.** 되돌릴 수 없어요 — "
+                f"다시 쓰려면 지문을 새로 등록해야 해요.")
+        label = "역할 빼고 지우기"
+    else:
+        body, label = "묶인 지문이 없어 역할만 빠져요.", "역할 빼기"
+    return _ui_box([_ui_text(f"{head}\n{body}"), {"type": 1, "components": [
+        _ui_btn(label, 4, f"safe:role:rmok:{uid}"), _ui_btn("취소", 2, "safe:users:back")]}],
+        ephemeral=ephemeral, color=0xFEE75C)
+
+
+def _record_card(title, detail):
+    """채널 카드를 조작부 없는 기록으로 굳힌다 (리스너 record_card 와 같은 모양·번호표 1003)."""
+    return _ui_box([_ui_text(f"{CARD_HEAD}\n**{title}**\n{detail}")], ephemeral=False, color=0x99AAB5, card_id=1003)
+
+
+def _patch(app_id, token, view, what):
+    st, err = _webhook("PATCH", app_id, token, data=view)
+    log(f"[사용자 관리] 화면 고침 {what} 디스코드={st}" + (f" 이유={err}" if err else ""))
+
+
+def _role_change(gid, uid, method, admin):
+    """«금고 사용자» 역할 주기(PUT)·빼기(DELETE) — (성공했는지, 실패 안내)."""
+    with _discord_lock:
+        ids = sorted(_role_ids.get(gid, set()))
+    if not ids:
+        return False, f"❌ «{DISCORD_USER_ROLE_NAME}» 역할이 서버에 없어요 — 서버 설정 → 역할에서 만들어 주세요."
+    st, body = _discord_req(method, f"/guilds/{gid}/members/{uid}/roles/{ids[0]}",
+                            reason=f"스마트 금고 사용자 관리 — {admin['name']}")
+    log(f"[사용자 관리] 역할 {'주기' if method == 'PUT' else '빼기'} user_id={uid} 관리자={admin['id']} 디스코드={st}"
+        + ("" if st == 204 else f" 이유={body}"))
+    if st == 204:
+        return True, ""
+    if st == 403:
+        return False, ("❌ 봇에 «역할 관리» 권한이 없어요 — 서버 설정 → 역할 → Smart Safe 에서 «역할 관리» 를 켜 주세요 "
+                       f"(봇 역할이 «{DISCORD_USER_ROLE_NAME}» 보다 위에 있어야 해요).")
+    return False, f"❌ 역할을 바꾸지 못했어요 (디스코드 {st})."
+
+
+def _delete_keys(uid, slots, why):
+    """그 사람 지문을 금고에서 지우고(두 브로커로 FP_DELETE) 원장에서 사람을 지운다."""
+    for i, n in enumerate(slots):
+        if i:
+            time.sleep(FP_CMD_GAP_SEC)
+        send_fp_cmd(f"FP_DELETE:{n}", source="discord")
+    write_user(uid, None, why)
+
+
+def _do_role_add(app_id, token, gid, uid, admin):
+    ok, note = _role_change(gid, uid, "PUT", admin)
+    info = _member_info(gid, uid) or {"name": uid, "handle": uid, "grade": None, "admin": False, "has_role": False}
+    _patch(app_id, token, person_view(uid, info, note=note or "✅ 역할을 줬어요 — 이제 지문을 등록할 수 있어요.",
+                                      ephemeral=False), "역할 주기")
+
+
+def _do_role_rm(app_id, token, gid, uid, admin):
+    with _users_lock:
+        rec = dict(_users.get(uid) or {})
+    if rec.get("state") == "active":
+        # 역할을 빼는 동안 리스너 역할 감시가 «역할 빠짐» 카드를 따로 올리지 않게 먼저 끈다 (실패하면 되돌린다)
+        write_user(uid, dict(rec, state="off", off_why="ADMIN_REMOVING"), f"역할 빼기 시작 (관리자 {admin['id']})")
+    ok, note = _role_change(gid, uid, "DELETE", admin)
+    if not ok:
+        if rec:
+            write_user(uid, rec, "역할 빼기 실패 — 원래대로")
+        info = _member_info(gid, uid) or {"name": uid, "handle": uid, "grade": None, "admin": False, "has_role": True}
+        _patch(app_id, token, person_view(uid, info, note=note, ephemeral=False), "역할 빼기 실패")
+        return
+    info = _member_info(gid, uid)
+    slots = sorted(int(k.get("slot") or 0) for k in rec.get("fp") or [])
+    if info and info.get("admin"):
+        if rec:
+            write_user(uid, dict(rec, grade="A"), "역할 뺌 — 관리자 권한이 있어 열쇠는 그대로")
+        note = "✅ 역할을 뺐어요 — 관리자 권한이 있어 열쇠는 그대로예요."
+    elif rec:
+        _delete_keys(uid, slots, f"역할 뺌 — 지문·사용자 정보 지움 (관리자 {admin['id']})")
+        note = (f"✅ {_md(rec.get('name'))} 님의 역할을 빼고 지문 {_slot_list(slots)}번과 사용자 정보를 지웠어요."
+                if slots else f"✅ {_md(rec.get('name'))} 님의 역할을 뺐어요.")
+    else:
+        note = "✅ 역할을 뺐어요 — 묶인 지문이 없었어요."
+    _patch(app_id, token, users_view(note=note, ephemeral=False), "역할 빼기")
+
+
+def _do_role_ask(app_id, token, gid, uid):
+    info = _member_info(gid, uid)
+    if not info:
+        _patch(app_id, token, users_view(note="❌ 디스코드에서 그 사람을 못 찾았어요.", ephemeral=False), "역할 빼기 경고")
+        return
+    _patch(app_id, token, role_rm_view(uid, info, ephemeral=False), "역할 빼기 경고")
+
+
+def _do_bind(app_id, token, gid, uid, slot, admin):
+    info = _member_info(gid, uid)
+    if not info or not info.get("grade"):
+        _patch(app_id, token, users_view(note=f"❌ 묶을 수 없어요 — «{DISCORD_USER_ROLE_NAME}» 역할이 먼저 필요해요.",
+                                         ephemeral=False), "지문 묶기")
+        return
+    with _users_lock:
+        inv_ids = set(_fpinv.get("ids") or [])
+        bound = {int(k.get("slot") or 0) for r in _users.values() for k in r.get("fp") or []}
+        rec = dict(_users.get(uid) or {})
+    if slot not in inv_ids or slot in bound:
+        _patch(app_id, token, person_view(uid, info, note="❌ 그 지문은 이미 묶였거나 금고에 없어요.", ephemeral=False),
+               "지문 묶기")
+        return
+    rec.update(handle=info["handle"], name=info["name"], lcd=lcd_name(info["name"], info["handle"]),
+               grade=info["grade"], state="active", off_why=None)
+    rec.setdefault("pw", None)
+    rec["fp"] = list(rec.get("fp") or []) + [{"slot": slot, "at": now_iso(), "by": admin["id"],
+                                               "by_name": admin["name"], "how": "bind"}]
+    write_user(uid, rec, f"주인 없는 지문 {slot}번 묶음 (관리자 {admin['id']})")
+    _patch(app_id, token, person_view(uid, info, note=f"🔗 {slot}번 지문을 {_md(info['name'])} 님에게 묶었어요 — 금고 표에 곧 반영돼요.",
+                                      ephemeral=False), "지문 묶기")
+
+
+def _do_enroll(app_id, token, gid, uid, admin):
+    """원격 등록 시작 — 빈 슬롯을 골라 원장에 «대기» 로 적고 FP_ENROLL 을 보낸 뒤 금고 응답을 리스너 기록에서 따라간다."""
+    info = _member_info(gid, uid)
+    if not info:
+        _patch(app_id, token, users_view(note="❌ 디스코드에서 그 사람을 못 찾았어요.", ephemeral=False), "지문 등록")
+        return
+    if not info.get("grade"):
+        _patch(app_id, token, person_view(uid, info, note=f"❌ 먼저 «{DISCORD_USER_ROLE_NAME}» 역할을 주세요.",
+                                          ephemeral=False), "지문 등록")
+        return
+    with _users_lock:
+        busy = [(u, _live_pending(r)) for u, r in _users.items() if _live_pending(r)]
+        inv = dict(_fpinv)
+        rec = dict(_users.get(uid) or {})
+    if busy:
+        _patch(app_id, token, person_view(uid, info, note=f"⏳ 다른 등록이 진행 중이에요 ({busy[0][1].get('slot')}번) — "
+                                                          "끝나거나 2분이 지나면 다시 눌러 주세요.", ephemeral=False), "지문 등록")
+        return
+    if inv and int(inv.get("cap") or 0) == 0:
+        _patch(app_id, token, person_view(uid, info, note="❌ 금고 지문 센서가 응답하지 않아요 (용량 0).", ephemeral=False),
+               "지문 등록")
+        return
+    slot = choose_slot()
+    if slot is None:
+        _patch(app_id, token, person_view(uid, info, note="❌ 센서에 빈 칸이 없어요.", ephemeral=False), "지문 등록")
+        return
+    lcd = lcd_name(info["name"], info["handle"])
+    rec.update(handle=info["handle"], name=info["name"], lcd=lcd, grade=info["grade"])
+    rec.setdefault("state", "active")
+    rec.setdefault("off_why", None)
+    rec.setdefault("fp", [])
+    rec.setdefault("pw", None)
+    rec["pending"] = {"slot": slot, "at": time.time(), "by": admin["id"], "by_name": admin["name"]}
+    write_user(uid, rec, f"원격 등록 시작 {slot}번 (관리자 {admin['id']})")
+    start_offset = _log_size()
+    if not send_fp_cmd(f"FP_ENROLL:{slot}:{lcd}", source="discord"):
+        rec["pending"] = None
+        write_user(uid, rec if rec.get("fp") else None, "원격 등록 명령 발행 실패 — 대기 취소")
+        _patch(app_id, token, person_view(uid, info, note="❌ 금고에 명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요.",
+                                          ephemeral=False), "지문 등록")
+        return
+    hint = "" if inv else "\n-# 금고가 지문 슬롯 목록을 아직 안 알렸어요 — 펌웨어가 원격 등록을 모르면 2분 뒤 취소돼요."
+    name = _md(info["name"])
+    _patch(app_id, token, person_view(uid, info, note=f"🖐 {slot}번 칸에 등록해요. 금고에서 관리자 지문(또는 관리자 비번)으로 "
+                                                      f"인증한 뒤 **{name}** 님이 같은 손가락을 두 번 대 주세요.{hint}",
+                                      ephemeral=False), "지문 등록 시작")
+    steps = {"FP_ENROLL_WAIT": "🔐 금고가 관리자 인증을 기다려요 (30초).",
+             "FP_ENROLL_START": f"🖐 인증됐어요 — **{name}** 님, 손가락을 대고 안내대로 떼었다 다시 대 주세요."}
+    result = {}
+
+    def on_row(row):
+        msg = str(row.get("message") or "")
+        if not msg.startswith("지문 이벤트 FP_"):
+            return False
+        kind, kv = msg.split()[-1], _kv(row.get("detail"))
+        if kind in steps and kv.get("id") == str(slot):
+            _patch(app_id, token, person_view(uid, info, note=steps[kind], ephemeral=False), kind)
+        elif kind == "FP_ENROLLED" and kv.get("id") == str(slot):
+            result["note"] = f"✅ 등록됐어요 — 지문 {slot}번 · {name}"
+            return True
+        elif kind == "FP_ENROLL_FAIL":
+            reason = str(row.get("detail") or "")
+            result["note"] = f"❌ 등록하지 못했어요 — {FP_FAIL_KO.get(reason, reason)}"
+            return True
+        return False
+
+    if _follow_log(start_offset, FP_ENROLL_PENDING_SEC, on_row):
+        time.sleep(1.5)     # 금고가 붙은 노드 서버가 원장을 고쳐 이 노드에 닿을 시간
+        _patch(app_id, token, person_view(uid, info, note=result["note"], ephemeral=False), "지문 등록 결과")
+        return
+    with _users_lock:
+        cur = dict(_users.get(uid) or {})
+    if int((cur.get("pending") or {}).get("slot") or 0) == slot:
+        cur["pending"] = None
+        write_user(uid, cur if cur.get("fp") else None, f"원격 등록 {slot}번 — {FP_ENROLL_PENDING_SEC}초 안에 금고 답 없음, 대기 취소")
+    _patch(app_id, token, person_view(uid, info, note=f"⌛ {FP_ENROLL_PENDING_SEC // 60}분 안에 금고에서 답이 없어 취소했어요.",
+                                      ephemeral=False), "지문 등록 상한")
+
+
+def handle_user_admin(action, arg, inter, grade, user_id, who):
+    """👥 사용자 관리 · /권한 · «열쇠 꺼짐» 카드 — 관리자만. 1.2초 안에 답하고 디스코드·금고에 묻는 일은 뒤(스레드)에서 한다."""
+    data = inter.get("data") or {}
+    gid = str(inter.get("guild_id") or "")
+    app_id, token = inter.get("application_id"), inter.get("token")
+    if grade != "관리자":
+        log(f"[사용자 관리] 거부 — 관리자 아님 action={action} user_id={user_id}")
+        return 200, {"type": R_MESSAGE, "data": _eph("사용자 관리는 디스코드 관리자 권한이 있는 사람만 할 수 있어요.")}
+    admin = {"id": user_id, "name": who}
+
+    if action == "USER_LIST":
+        log(f"[사용자 관리] 목록 user_id={user_id}")
+        return 200, {"type": R_UPDATE, "data": users_view(ephemeral=False)}
+
+    if action in ("USER_PICK", "USER_ROLE_CMD"):
+        if action == "USER_PICK":
+            target, act = str((data.get("values") or [""])[0]), ""
+        else:
+            opts = {o.get("name"): o.get("value") for o in data.get("options") or []}
+            target, act = str(opts.get("대상") or ""), str(opts.get("작업") or "")
+        res = data.get("resolved") or {}
+        user = (res.get("users") or {}).get(target)
+        member = (res.get("members") or {}).get(target)
+        rtype, eph = (R_UPDATE, False) if action == "USER_PICK" else (R_MESSAGE, True)
+        if not target.isdigit() or user is None or member is None:
+            return 200, {"type": R_MESSAGE, "data": _eph("고른 사람을 이 서버 멤버로 읽지 못했어요.")}
+        if user.get("bot"):
+            return 200, {"type": R_MESSAGE, "data": _eph("봇은 금고 사용자로 둘 수 없어요.")}
+        info = _member_info(gid, target, member, user)
+        log(f"[사용자 관리] 사람 고름 대상={target} 등급={info['grade']} 작업={act or '-'} 관리자={user_id}")
+        if act == "remove":
+            return 200, {"type": rtype, "data": role_rm_view(target, info, ephemeral=eph)}
+        if act == "add":
+            threading.Thread(target=_do_role_add, args=(app_id, token, gid, target, admin), daemon=True).start()
+            return 200, {"type": rtype, "data": person_view(target, info, note="⏳ 역할을 주는 중…", ephemeral=eph)}
+        return 200, {"type": rtype, "data": person_view(target, info, ephemeral=eph)}
+
+    if action in ("USER_GONE_DEL", "USER_GONE_KEEP"):
+        with _users_lock:
+            rec = dict(_users.get(arg) or {})
+        who_line = f"{who} · <t:{int(time.time())}:t>"
+        name = f"@{rec.get('name') or rec.get('handle') or arg}"
+        if not rec or rec.get("state") != "off":
+            log(f"[사용자 관리] 열쇠 꺼짐 카드 — 이미 처리됨 대상={arg} 관리자={user_id}")
+            return 200, {"type": R_UPDATE, "data": _record_card(f"ℹ️ 이미 처리됨 · {name}", who_line)}
+        slots = sorted(int(k.get("slot") or 0) for k in rec.get("fp") or [])
+        if action == "USER_GONE_DEL":
+            threading.Thread(target=_delete_keys, daemon=True,
+                             args=(arg, slots, f"역할 빠짐 카드에서 지움 (관리자 {user_id})")).start()
+            return 200, {"type": R_UPDATE, "data": _record_card(f"🗑 열쇠 지움 · {name}",
+                                                                f"지문 {_slot_list(slots) or '-'}번 · {who_line}")}
+        threading.Thread(target=write_user, daemon=True,
+                         args=(arg, dict(rec, off_kept_by=user_id), f"역할 빠짐 카드 — 끈 채로 둠 (관리자 {user_id})")).start()
+        return 200, {"type": R_UPDATE, "data": _record_card(f"⏸ 끈 채로 둠 · {name}",
+                                                            f"{who_line}\n-# 역할이 돌아오면 다시 켜져요")}
+
+    if not arg.isdigit():
+        return 200, {"type": R_MESSAGE, "data": _eph("잘못된 버튼이에요.")}
+    if action == "USER_ENROLL":
+        job = (_do_enroll, (app_id, token, gid, arg, admin))
+    elif action == "USER_BIND":
+        values = data.get("values") or [""]
+        if not str(values[0]).isdigit():
+            return 200, {"type": R_MESSAGE, "data": _eph("잘못된 슬롯이에요.")}
+        job = (_do_bind, (app_id, token, gid, arg, int(values[0]), admin))
+    elif action == "USER_ROLE_ADD":
+        job = (_do_role_add, (app_id, token, gid, arg, admin))
+    elif action == "USER_ROLE_ASK":
+        job = (_do_role_ask, (app_id, token, gid, arg))
+    else:  # USER_ROLE_RM
+        job = (_do_role_rm, (app_id, token, gid, arg, admin))
+    log(f"[사용자 관리] {action} 대상={arg} 관리자={user_id}")
+    threading.Thread(target=job[0], args=job[1], daemon=True).start()
+    return 200, {"type": R_DEFER_UPDATE}
 
 
 class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -694,7 +1579,7 @@ if __name__ == '__main__':
     closed = discord_closed_reason()
     log("디스코드 인터랙션 " + (f"닫힘 — {closed}" if closed else
         f"열림 (관리자 = 디스코드 관리자 권한, 금고 사용자 = «{DISCORD_USER_ROLE_NAME}» 역할, 허용 채널 {len(DISCORD_ALLOWED_CHANNEL_IDS)}개, 응답 확인 기록 {LISTENER_EVENT_LOG})"))
+    start_backend_watch()      # 알림 설정·사용자 원장·금고 지문 표 맞추기 — 디스코드가 닫혀 있어도 금고 표는 맞춘다
     if not closed:
-        start_prefs_watch()
         start_role_watch()
     server.serve_forever()
