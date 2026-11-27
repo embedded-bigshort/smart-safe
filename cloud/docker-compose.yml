@@ -88,7 +88,8 @@ services:
       # 디스코드 금고 채널 카드 (봇 토큰은 비밀값 — .env 에만)
       - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
       - DISCORD_PANEL_CHANNEL_ID=${DISCORD_PANEL_CHANNEL_ID}
-      - DISCORD_SILENT=${DISCORD_SILENT:-1}
+      - DISCORD_SILENT=${DISCORD_SILENT:-0}
+      - BATT_AVG_MA=${BATT_AVG_MA:-}
       - DEFAULT_TARGET_DSN=${DEFAULT_TARGET_DSN}
     volumes:
       - listener-logs:/app/logs

@@ -53,7 +53,8 @@
 | `rpi/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
 | `rpi/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드·역할 목록 읽기 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token). 금고를 다룰 수 있는 사람은 ID 를 넣지 않고 디스코드 «관리자» 권한과 «금고 사용자» 역할로 정한다 |
 | `rpi/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
-| `rpi/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
+| `rpi/.env.example` | `DISCORD_SILENT` | 비우거나 0 = 알림 켬(기본) · 1 = 무음 시험(모든 카드에 무음, 아무도 안 부름) |
+| `rpi/.env.example` | `BATT_AVG_MA` | 9V 비상 배터리 추정 (선택 — 비우면 리스너 기본값: 알카라인 600mAh · 쓸 수 있는 몫 0.8 · 평균 15mA · 기준 24시간) 12단계에서 잰 잠든 동안의 평균 전류(mA)를 BATT_AVG_MA 에 넣는다 |
 | `cloud/.env.example` | `TUNNEL_TOKEN` | [상대경로: cloud/docker-compose.yml] Cloudflare Zero Trust Tunnel 커넥터 토큰 |
 | `cloud/.env.example` | `GATEWAY_SECRET` | [상대경로: cloud/server/server.py <-> worker/.env] 게이트웨이 내부 통신 인증 시크릿 |
 | `cloud/.env.example` | `HMAC_MASTER_KEY` | [상대경로: cloud/server/server.py <-> src/main.cpp] 금고 제어 명령 서명키 파생용 시스템 마스터 키 |
@@ -67,7 +68,8 @@
 | `cloud/.env.example` | `DISCORD_WEBHOOK_URL` | 경보를 보낼 채널의 웹훅 주소 (비밀값) |
 | `cloud/.env.example` | `DISCORD_BOT_TOKEN` | 디스코드 금고 채널 카드·역할 목록 읽기 — 봇 토큰(비밀값, Developer Portal → Bot → Reset Token). 금고를 다룰 수 있는 사람은 ID 를 넣지 않고 디스코드 «관리자» 권한과 «금고 사용자» 역할로 정한다 |
 | `cloud/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
-| `cloud/.env.example` | `DISCORD_SILENT` | 1 이면 무음 시험(모든 카드에 무음, 아무도 안 부름), 실제로 쓸 때만 0 |
+| `cloud/.env.example` | `DISCORD_SILENT` | 비우거나 0 = 알림 켬(기본) · 1 = 무음 시험(모든 카드에 무음, 아무도 안 부름) |
+| `cloud/.env.example` | `BATT_AVG_MA` | 9V 비상 배터리 추정 (선택 — 비우면 리스너 기본값: 알카라인 600mAh · 쓸 수 있는 몫 0.8 · 평균 15mA · 기준 24시간) 12단계에서 잰 잠든 동안의 평균 전류(mA)를 BATT_AVG_MA 에 넣는다 |
 | `src/.env.example` | `DEVICE_MAC` | [참고용 — 빌드가 읽지 않음] eFuse 공장 출하 고유 MAC 주소 (펌웨어가 실행 중에 읽는다, esptool read_mac 으로 확인) |
 | `src/.env.example` | `DEVICE_DSN` | [참고용 — 빌드가 읽지 않음] MAC 뒤 3바이트로 펌웨어가 실행 중에 만드는 단말 식별자(DSN) |
 | `src/.env.example` | `HMAC_MASTER_KEY` | [상대경로: rpi/.env <-> cloud/.env] 금고 서명키 파생용 시스템 마스터 키 |

@@ -18,6 +18,11 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
 - 그 브로커에서 OFFLINE 이 오면 OFFLINE_GRACE_SEC(기본 60초) 동안 어느 브로커에서도 ONLINE 이
   안 올 때만 WARN 으로 올린다 (같은 브로커 재접속은 1~20초 안에 다시 ONLINE 이 온다).
 - 등급: FORCED_ENTRY_ALARM = ALERT · AJAR_WARNING·POWER_LOST·60초 넘은 끊김 = WARN · 나머지(POWER_RESTORED 포함) = INFO.
+- 9V 비상 배터리: 펌웨어가 «batt_s=<새 배터리 뒤 비상 모드 누적 초>» 를 붙여 보내면 알카라인 9V 기준으로 쓴 양·남은 양·버틸 시간을
+  추정해 전원 카드에 싣는다(BATT_* 상수). 남은 양으로 BATT_RESERVE_H 를 못 버티면 «돌아옴» 대신 «바꿔 주세요» 카드를 띄운다.
+  새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → BATT_REPLACED.
+- 지문 틀린 횟수: FP_LOCKOUT(5·10회째)·FP_SEALED(15회째)는 경고 카드, FP_UNSEALED(키패드·디스코드로 열어 풀림)는 기록 카드.
+  FP_NOMATCH 는 매번 오지만 기록만 한다 (구조안 «지문 실패» — 지문은 보조 인증이라 5회마다 알린다).
 - POWER_LOST(12V 끊김)·POWER_RESTORED(12V 돌아옴)는 금고 상태가 아니라 «일어난 일» 이다 — 금고 상태를 덮어쓰지 않는다.
 - 경보(강제 개방·덜 닫힘·60초 넘은 끊김)와 끊김 해소는 디스코드로 보낸다.
   두 노드의 리스너가 둘 다 같은 사건을 받으므로, «금고가 붙어 있는 브로커가 자기 노드 브로커일 때만» 보낸다
@@ -104,8 +109,9 @@ DISCORD_PANEL_CHANNEL_ID = os.environ.get("DISCORD_PANEL_CHANNEL_ID", "").strip(
 DISCORD_USER_ROLE_NAME = os.environ.get("DISCORD_USER_ROLE_NAME", "금고 사용자").strip()
 DISCORD_ADMINISTRATOR = 1 << 3
 ROLE_CACHE_SEC = 60
-# 1(기본) = 무음 시험 — 모든 카드에 «무음» 을 붙이고 아무도 부르지 않는다. 실제로 쓸 때만 0
-DISCORD_SILENT = os.environ.get("DISCORD_SILENT", "1").strip() != "0"
+# 0(기본) = 알림 켬 · 1 = 무음 시험 — 모든 카드에 «무음» 을 붙이고 아무도 부르지 않는다
+# (기본값 1 → 0: 사용자 2026-11-28 «풀어 알림가게 바꿔놔 굳이 알림 안가야 하거나 그러진 않을것 같아서»)
+DISCORD_SILENT = os.environ.get("DISCORD_SILENT", "0").strip() == "1"
 DISCORD_API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
 DEFAULT_TARGET_DSN = os.environ.get("DEFAULT_TARGET_DSN", "SSPI-SAFE-E2DC70")
 
@@ -133,10 +139,24 @@ LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED":
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
 # 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
 # 이름이 FP_ 로 시작하는 것은 다 여기에 든다(구조안 «서버↔금고 지문 메시지 규격» 의 FP_SLOTS·FP_DENIED 등 포함).
-NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_ENROLL_FAIL", "FP_CLEARED",
-                    "POWER_LOST", "POWER_RESTORED"}
-# 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV>» · «12V_BACK mv=<IO36 mV> slept_s=<비상 모드 초>»)
+NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED", "FP_ENROLLED",
+                    "FP_ENROLL_FAIL", "FP_CLEARED", "POWER_LOST", "POWER_RESTORED", "BATT_REPLACED"}
+# 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV> batt_s=<누적 초>»
+#   · «12V_BACK mv=<IO36 mV> slept_s=<이번 비상 모드 초> batt_s=<누적 초>» — batt_s 는 2026-11-28 펌웨어부터)
 POWER_EVENTS = {"POWER_LOST", "POWER_RESTORED"}
+# 9V 비상 배터리 추정 — 사용자 2026-11-28 «근거있는 일반적인 배터리 사용량을 역산해서 알카라인 기준으로 해서 얼마나 썻고
+# 얼마정도 남았고 배터리는 일정시간 사용해서 버텼으면 교체를 필수 적으로 해달라는 요청의 문구로». 값은 .env 로 바꿀 수 있다.
+BATT_MAH = float(os.environ.get("BATT_MAH", "").strip() or "600")   # 비어 있으면 기본값
+#   알카라인 9V 정격 — Energizer 522 데이터시트 595~625mAh(25mA 연속 방전, 4.8V 까지)의 가운데 (2026-11-28 조회)
+BATT_USABLE = float(os.environ.get("BATT_USABLE", "").strip() or "0.8")   # 비어 있으면 기본값
+#   에이전트 판단 (임시값) — 1N4007 강하(약 0.7V)·LM2596·ESP32 3.3V 레귤레이터 여유로 배터리가 약 6V 밑이면 못 쓴다고 보고 끝 20% 를 뺌
+#   (방전 곡선과 대조 전)
+BATT_AVG_MA = float(os.environ.get("BATT_AVG_MA", "").strip() or "15")   # 비어 있으면 기본값
+#   에이전트 판단 (임시값 · 미측정) — 잠든 동안 9V 쪽 평균 전류: LM2596 대기 5mA(TI SNVS124G) + ESP32 개발 보드 딥슬립 약 4~10mA
+#   (실측 사례 — 전원 LED·3.3V 레귤레이터) + LCD·지문 센서·레벨 변환기 대기(미측정). 30초마다 깨는 빨강·소리는 평균 1mA 안쪽(계산).
+#   12단계(9V 끼운 시험)에서 멀티미터로 잰 값을 넣는다
+BATT_RESERVE_H = float(os.environ.get("BATT_RESERVE_H", "").strip() or "24")   # 비어 있으면 기본값
+#   남은 양으로 이만큼 못 버티면 «바꿔 주세요» — 구조안 «전원» 줄의 사용자 기준 «하루이상만 가면 되잖아»(2026-11-11)
 V12_DIVIDER = (10.0 + 2.2) / 2.2   # 10k/2.2k 분압 — 펌웨어 V12_DIVIDER 와 같은 식 (입력 전압 = IO36 mV × 이 값)
 POWER_BACK_WAIT_SEC = 30           # 에이전트 판단 (임시값) — 전원 끊김 뒤 다시 붙고 이만큼 POWER_RESTORED 가 없으면 끊김 묶기를 푼다
 # 지문 번호 → 이름 (선택, «1=화섭,2=민수») — 사용자 원장에 없는 번호에만 쓴다. 없으면 «주인 없는 지문 1번»
@@ -237,8 +257,33 @@ def _dur_ko(sec):
     return f"{h}시간 {m}분" if m else f"{h}시간"
 
 
+def _batt(batt_s):
+    """새 배터리 뒤 비상 모드 누적 초 → 추정 (모르면 None). 쓸 수 있는 양 = 정격 × BATT_USABLE."""
+    if not isinstance(batt_s, int) or BATT_MAH <= 0 or BATT_AVG_MA <= 0:
+        return None
+    usable = BATT_MAH * BATT_USABLE
+    used = batt_s / 3600.0 * BATT_AVG_MA
+    left = max(0.0, usable - used)
+    left_h = left / BATT_AVG_MA
+    return {"batt_s": batt_s, "used_mah": int(round(used)), "left_pct": int(round(100 * left / usable)),
+            "left_h": left_h, "full_h": usable / BATT_AVG_MA, "replace": left_h < BATT_RESERVE_H}
+
+
+def _hours_ko(h):
+    """추정 시간 → «약 32시간» · «약 40분» (추정이라 분 단위까지만)."""
+    return f"약 {int(h)}시간" if h >= 1 else f"약 {int(h * 60)}분"
+
+
+def _reserve_ko():
+    return "하루" if BATT_RESERVE_H == 24 else f"{BATT_RESERVE_H:g}시간"
+
+
+BATT_REPLACE_TEXT = f"비상 배터리를 바꿔 주세요. 남은 양으로는 다음 정전에 {_reserve_ko()}를 못 버텨요."
+BATT_REPLACE_FIRST = "🔋 " + BATT_REPLACE_TEXT
+
+
 def build_card(kind, device, broker, detail="", device_ts=None, late_sec=None, queued=False, gap_sec=None,
-               volt=None, held_sec=None):
+               volt=None, held_sec=None, batt=None):
     """카드 규칙: 보낸 이 이름(24자 안) = 제목, 본문 첫 줄(25자 안) = 부제, 임베드 = 근거·다음 행동."""
     footer = {"text": f"{device} · {NODE_NAME} 리스너"}
     route = {"name": "경로", "value": f"{broker} 브로커", "inline": True}
@@ -268,17 +313,26 @@ def build_card(kind, device, broker, detail="", device_ts=None, late_sec=None, q
                             "fields": [dict(route, name="마지막 경로")],
                             "footer": footer, "timestamp": stamp.isoformat()}]}
     volt_field = {"name": "12V 입력", "value": f"약 {volt:.1f}V" if volt is not None else "모름", "inline": True}
+    batt_field = ({"name": "9V 배터리 (알카라인 추정)",
+                   "value": f"약 {batt['left_pct']}% 남음 · {_hours_ko(batt['left_h'])} 더 버팀", "inline": True}
+                  if batt else None)
     if kind == "POWER_LOST":
         return {"username": "금고 전원 끊김", "content": "비상 배터리로 버티고 있어요",
                 "embeds": [{"color": COLOR_FAIL, "title": "12V 어댑터를 봐 주세요",
-                            "description": "잠든 동안은 원격 조작이 안 돼요.", "fields": [volt_field, route],
+                            "description": "잠든 동안은 원격 조작이 안 돼요.",
+                            "fields": [x for x in (volt_field, batt_field, route) if x],
+                            "footer": footer, "timestamp": stamp.isoformat()}]}
+    if kind == "POWER_RESTORED" and batt and batt["replace"]:   # 사람이 할 일 — 폰 알림을 띄운다
+        return {"username": "금고 배터리 교체 필요", "content": BATT_REPLACE_TEXT,
+                "embeds": [{"color": COLOR_FAIL, "title": "새것으로 바꾼 뒤 관리자 메뉴 5번",
+                            "fields": [x for x in (batt_field, volt_field, route) if x],
                             "footer": footer, "timestamp": stamp.isoformat()}]}
     if kind == "POWER_RESTORED":   # 해소 — 폰 알림을 띄우지 않는다
         return {"username": "금고 전원 돌아옴",
                 "content": f"비상 배터리로 {_dur_ko(held_sec)} 버텼어요" if held_sec else "다시 정상으로 켜졌어요",
                 "flags": SUPPRESS_NOTIFICATIONS,
-                "embeds": [{"color": COLOR_DONE, "fields": [volt_field, route], "footer": footer,
-                            "timestamp": stamp.isoformat()}]}
+                "embeds": [{"color": COLOR_DONE, "fields": [x for x in (volt_field, batt_field, route) if x],
+                            "footer": footer, "timestamp": stamp.isoformat()}]}
     # RECOVERED — 사람이 할 일이 없으니 폰 알림을 띄우지 않는다
     return {"username": "금고 다시 연결됨", "content": f"끊긴 지 {gap_sec}초 만에 돌아왔어요",
             "flags": SUPPRESS_NOTIFICATIONS,
@@ -623,6 +677,33 @@ def _slot_who(slot):
     return FINGER_NAMES.get(str(slot), f"주인 없는 지문 {slot}번")
 
 
+def _flow_fp_limit(state, detail, now, control):
+    """지문 틀린 횟수 카드 — 5·10회째 제한(FP_LOCKOUT «30s fails=5»), 15회째 봉인(FP_SEALED «fails=15»), 봉인 풀림(FP_UNSEALED <연 방법>).
+    구조안 «지문 실패» — 지문은 보조 인증이라 실패마다가 아니라 5회마다 알린다. 부르는 사람 = 경고를 켜 둔 사람."""
+    fails = (re.search(r"fails=(\d+)", detail) or [None, "?"])[1]
+    if state == "FP_LOCKOUT":
+        secs = int((re.search(r"(\d+)s", detail) or [None, "0"])[1])
+        span = f"{secs // 60}분" if secs >= 60 and secs % 60 == 0 else f"{secs}초"
+        nxt = "10번째면 1분, 15번째면 지문 봉인" if fails == "5" else "15번째면 지문 봉인"
+        _flow_alert(f"🖐 지문이 {fails}번 틀려 {span} 동안 지문 읽기를 멈췄어요.", f"🖐 지문 제한 {span}",
+                    f"{dp.ts_short(now)} · {nxt}", dp.YELLOW, _ping("warn"), control, stop_why="지문 제한")
+    elif state == "FP_SEALED":
+        _flow_alert(f"🔒 지문이 {fails}번 틀려 지문으로는 안 열려요. 비밀번호나 디스코드로 열면 풀려요.", "🔒 지문 봉인",
+                    f"{dp.ts_short(now)} · 열면 틀린 횟수도 0", dp.RED, _ping("warn"), control, stop_why="지문 봉인")
+    else:
+        how = OPEN_METHOD.get(detail, "다른 방법")
+        _flow_record("🖐 지문 봉인 풀림", f"{how}{_ro(how)} 열어서 · {dp.ts_short(now)}", dp.GREEN, control)
+
+
+def _ro(word):
+    """조사 «로/으로» — 받침이 없거나 ㄹ 받침이면 «로»."""
+    ch = word[-1] if word else ""
+    if not ("가" <= ch <= "힣"):
+        return "로"
+    jong = (ord(ch) - 0xAC00) % 28
+    return "로" if jong in (0, 8) else "으로"
+
+
 def _flow_fp_card(kind, slot, why, now, control):
     """지문 등록 완료 · 지문 거부 → 기록 카드 한 장 + 맨 아래 조작 카드 (패널 워커 안에서 돈다)."""
     with _lock:
@@ -838,10 +919,13 @@ def on_status(broker, payload, retained):
 
 
 def _power_kv(detail):
-    """«12V_LOST mv=312» · «12V_BACK mv=2030 slept_s=192» → (mV, 비상 모드 초). 없는 값은 None."""
+    """«12V_LOST mv=312 batt_s=0» · «12V_BACK mv=2030 slept_s=192 batt_s=192» → (mV, 이번 비상 모드 초, 배터리 누적 초).
+    없는 값은 None (batt_s 는 2026-11-28 펌웨어부터)."""
     mv = re.search(r"\bmv=(-?\d+)", str(detail))
     slept = re.search(r"\bslept_s=(\d+)", str(detail))
-    return (int(mv.group(1)) if mv else None), (int(slept.group(1)) if slept else None)
+    batt = re.search(r"\bbatt_s=(\d+)", str(detail))
+    return ((int(mv.group(1)) if mv else None), (int(slept.group(1)) if slept else None),
+            (int(batt.group(1)) if batt else None))
 
 
 def _volt(mv):
@@ -851,7 +935,8 @@ def _volt(mv):
 
 def _on_power(d, device, state, detail, broker, retained, ts):
     """12V 전원 이벤트 — 금고 상태(d.state)는 그대로 두고, 끊김 묶기를 걸거나 풀고, 카드를 낸다 (_lock 안에서 부른다)."""
-    mv, slept = _power_kv(detail)
+    mv, slept, batt_s = _power_kv(detail)
+    batt = _batt(batt_s)
     volt = _volt(mv)
     now = time.time()
     # 일어난 시각 — 금고 시각이 받은 시각과 30초 안이면 그것을, 아니면(시각 없음·늦게 옴) 받은 시각
@@ -863,8 +948,8 @@ def _on_power(d, device, state, detail, broker, retained, ts):
     if state == "POWER_LOST":
         d.power_lost_at, d.power_lost_mv, d.power_back_mono = at, mv, None
         record("WARN", device, "전원 끊김: POWER_LOST — 금고가 비상 배터리로 잠듦 · 이어지는 연결 끊김은 예상된 끊김으로 묶음",
-               detail=detail, mv=mv, volt=vlog, broker=broker, state_kept=d.state)
-        _power_notice(d, device, state, broker, volt, at)
+               detail=detail, mv=mv, volt=vlog, broker=broker, state_kept=d.state, **_batt_log(batt))
+        _power_notice(d, device, state, broker, volt, at, batt=batt)
         return
     lost_at = d.power_lost_at
     if slept:
@@ -874,13 +959,24 @@ def _on_power(d, device, state, detail, broker, retained, ts):
     else:
         held, held_from = None, None
     d.power_lost_at = d.power_lost_mv = d.power_back_mono = None
-    record("INFO", device, "전원 돌아옴: POWER_RESTORED — 12V 끊김 해소 · 끊김 묶기 풂", detail=detail, mv=mv, volt=vlog,
-           slept_s=slept, held_sec=held, held_from=held_from, lost_seen=str(bool(lost_at)), broker=broker,
-           state_kept=d.state)
-    _power_notice(d, device, state, broker, volt, at, held)
+    record("WARN" if batt and batt["replace"] else "INFO", device,
+           "전원 돌아옴: POWER_RESTORED — 12V 끊김 해소 · 끊김 묶기 풂"
+           + (f" · 배터리 교체 요청(남은 {batt['left_h']:.1f}시간 < 기준 {BATT_RESERVE_H:g}시간)" if batt and batt["replace"] else ""),
+           detail=detail, mv=mv, volt=vlog, slept_s=slept, held_sec=held, held_from=held_from,
+           lost_seen=str(bool(lost_at)), broker=broker, state_kept=d.state, **_batt_log(batt))
+    _power_notice(d, device, state, broker, volt, at, held, batt=batt)
 
 
-def _power_notice(d, device, kind, broker, volt, at, held=None):
+def _batt_log(batt):
+    """기록 줄에 남길 배터리 추정과 그 근거 상수 (나중에 «왜 바꾸라 했나» 를 다시 계산할 수 있게)."""
+    if not batt:
+        return {"batt": "모름(batt_s 없음)"}
+    return {"batt_s": batt["batt_s"], "batt_used_mah": batt["used_mah"], "batt_left_pct": batt["left_pct"],
+            "batt_left_h": round(batt["left_h"], 1), "batt_replace": str(batt["replace"]),
+            "batt_model": f"{BATT_MAH:g}mAh×{BATT_USABLE:g}@{BATT_AVG_MA:g}mA·기준{BATT_RESERVE_H:g}h"}
+
+
+def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None):
     """전원 카드 — 이벤트가 온 브로커가 이 노드 것일 때만 (경보와 같은 규칙). 경보 쿨다운(last_alert_at)은 보지도 고치지도
     않는다 — 강제 개방 직후의 단전이 묻히지 않고, 전원 카드 때문에 뒤이은 경보가 묻히지도 않게. _lock 안에서 부른다."""
     if broker != LOCAL_BROKER_NAME:
@@ -890,22 +986,35 @@ def _power_notice(d, device, kind, broker, volt, at, held=None):
     vtxt = f"12V 입력 약 {volt:.1f}V" if volt is not None else None
     if PANEL is not None:
         if kind == "POWER_LOST":
-            detail = " · ".join(x for x in (dp.ts_short(at), vtxt, "어댑터 확인") if x)
+            # 부르는 사람 = «금고 사용자» 역할 전체 (사용자 2026-11-28 «끊김은 전체 사용자로 해야 의도에 맞는듯?»)
+            btxt = f"배터리로 {_hours_ko(batt['left_h'])} 버팀(추정)" if batt else None
+            detail = " · ".join(x for x in (dp.ts_short(at), vtxt, btxt, "어댑터 확인") if x)
             PANEL.submit("전원 끊김", _flow_alert, "⚡ 금고 전원이 끊겼어요. 비상 배터리로 잠든 동안은 원격 조작이 안 돼요.",
-                         "⚡ 전원 끊김", detail, dp.YELLOW, _ping("warn"), _control_args(d), stop_why="전원 끊김으로 멈춤")
+                         "⚡ 전원 끊김", detail, dp.YELLOW, _ping("alarm"), _control_args(d), stop_why="전원 끊김으로 멈춤")
+        elif batt and batt["replace"]:
+            # 비상 배터리라 남은 양으로 다음 정전을 못 버티면 «돌아옴» 대신 «바꿔 주세요» (켜 둔 사람을 부른다)
+            parts = (f"이번에 {_dur_ko(held)} 버팀" if held else None,
+                     f"약 {batt['left_pct']}% 남음(누적 약 {batt['used_mah']}mAh 씀 · 알카라인 추정)",
+                     "새것으로 바꾼 뒤 관리자 메뉴 5번", dp.ts_short(at))
+            PANEL.submit("배터리 교체 요청", _flow_alert, BATT_REPLACE_FIRST, "🔋 배터리 교체 필요",
+                         " · ".join(x for x in parts if x), dp.YELLOW, _ping("warn"), _control_args(d),
+                         stop_why="배터리 교체 요청")
         else:
-            parts = (f"비상 배터리로 {_dur_ko(held)} 버텼어요" if held else None, vtxt, dp.ts_short(at))
+            parts = (f"비상 배터리로 {_dur_ko(held)} 버텼어요" if held else None,
+                     f"배터리 약 {batt['left_pct']}% 남음(알카라인 추정)" if batt else None, vtxt, dp.ts_short(at))
             PANEL.submit("전원 돌아옴", _flow_record, "🔌 전원 돌아옴", " · ".join(x for x in parts if x), dp.GREEN,
                          _control_args(d))
-        record("WARN" if kind == "POWER_LOST" else "INFO", device, f"전원 카드({kind}) — 디스코드 채널 카드로 보냄",
-               broker=broker, silent=DISCORD_SILENT, held_sec=held)
+        record("WARN" if kind == "POWER_LOST" or (batt and batt["replace"]) else "INFO", device,
+               f"전원 카드({kind}) — 디스코드 채널 카드로 보냄", broker=broker, silent=DISCORD_SILENT, held_sec=held,
+               ping="alarm" if kind == "POWER_LOST" else ("warn" if batt and batt["replace"] else None))
         return
     if not DISCORD_WEBHOOK_URL:
         record("INFO", device, f"전원 카드({kind}) — 디스코드 설정 없음, 기록만", broker=broker)
         return
     record("INFO", device, f"전원 카드({kind}) — 웹훅으로 보냄", broker=broker, held_sec=held)
     threading.Thread(target=_post_webhook, daemon=True,
-                     args=(build_card(kind, device, broker, device_ts=at, volt=volt, held_sec=held), device, kind)).start()
+                     args=(build_card(kind, device, broker, device_ts=at, volt=volt, held_sec=held, batt=batt),
+                           device, kind)).start()
 
 
 def _power_back_timeout(device, d):
@@ -913,13 +1022,16 @@ def _power_back_timeout(device, d):
     gap = int(time.time() - d.power_lost_at)
     mine = d.active_broker == LOCAL_BROKER_NAME
     d.power_lost_at = d.power_lost_mv = d.power_back_mono = None
-    record("INFO", device, f"다시 붙은 지 {POWER_BACK_WAIT_SEC}초 동안 POWER_RESTORED 없음 — 끊김 묶기 풂, «다시 연결됨» 으로 알림",
-           broker=d.active_broker, gap_sec=gap, mine=str(mine))
+    record("WARN", device, f"다시 붙은 지 {POWER_BACK_WAIT_SEC}초 동안 POWER_RESTORED 없음 — 끊김 묶기 풂 · 처음부터 다시 켜짐"
+           " (비상 모드 기록이 지워짐 = 9V 도 끊겼을 수 있음) → 배터리 확인 카드", broker=d.active_broker, gap_sec=gap, mine=str(mine))
     if not mine:
         return
     if PANEL is not None:
-        PANEL.submit("연결 회복", _flow_recovered, gap, dp.BROKER_KO.get(d.active_broker, d.active_broker),
-                     _control_args(d))
+        where = dp.BROKER_KO.get(d.active_broker, d.active_broker)
+        PANEL.submit("배터리 확인", _flow_alert,
+                     "🔋 비상 배터리가 다 닳았을 수 있어요. 새것으로 바꾸고 관리자 메뉴 5번을 눌러 주세요.",
+                     "🔋 배터리 확인", f"전원 끊김 뒤 처음부터 다시 켜짐 · {_dur_ko(gap)} 만에 · {where}", dp.YELLOW,
+                     _ping("warn"), _control_args(d), stop_why="배터리 확인")
     elif DISCORD_WEBHOOK_URL:
         threading.Thread(target=_post_webhook, daemon=True,
                          args=(build_card("RECOVERED", device, d.active_broker, gap_sec=gap), device, "RECOVERED")).start()
@@ -944,7 +1056,20 @@ def on_event(broker, payload, raw, retained):
             m = re.search(r"id=(\d+)", str(detail))
             if state == "FP_MATCH" and m:
                 d.last_fp = (m.group(1), time.time())
-            record("INFO", device, f"지문 이벤트 {state}", detail=detail, broker=broker, retained=retained)
+            mine = not retained and broker == LOCAL_BROKER_NAME and PANEL is not None
+            if state == "BATT_REPLACED":
+                record("INFO", device, "새 9V 배터리로 바꿈 (금고 안 관리자 메뉴 5)", detail=detail, broker=broker,
+                       retained=retained, batt_full_h=round(BATT_MAH * BATT_USABLE / BATT_AVG_MA, 1) if BATT_AVG_MA else None)
+                if mine:
+                    PANEL.submit("배터리 교체 기록", _flow_record, "🔋 비상 배터리 교체",
+                                 f"금고 안 관리자 메뉴 · 새것 기준 {_hours_ko(BATT_MAH * BATT_USABLE / BATT_AVG_MA)} 버팀(추정)"
+                                 f" · {dp.ts_short(time.time())}", dp.GREEN, _control_args(d))
+                return
+            record("WARN" if state in ("FP_LOCKOUT", "FP_SEALED") else "INFO", device, f"지문 이벤트 {state}",
+                   detail=detail, broker=broker, retained=retained)
+            if mine and state in ("FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED"):
+                PANEL.submit(f"지문 카드 {state}", _flow_fp_limit, state, str(detail), time.time(), _control_args(d))
+                return
             # 등록 완료·거부는 채널 기록 카드로 (쓰는 쪽은 다른 카드와 같은 규칙 — 금고가 붙은 브로커의 노드 하나)
             if m and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None \
                     and state in ("FP_ENROLLED", "FP_DENIED"):
