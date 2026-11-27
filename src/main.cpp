@@ -1624,10 +1624,39 @@ static void pinSetupSubmit() {
     pinSetupEnd(saved);
 }
 
+// ⚠ 임시 1234# (2026-11-28, 사용자 «그럼 1234# 만 순서대로 눌리면 열리는걸 임시로 넣어줘봐 정상적으로 열린걸로 판정되게 해서»)
+//   잠김 상태에서 1234# → 비번이 맞은 것으로 치고(KEYPAD_VERIFIED) 곧바로 뚜껑을 당긴 것으로 쳐서(시리얼 'o' 와 같다) 솔레노이드 2.5초 → 열림.
+//   뚜껑 스위치를 금고에 달기 전에 솔레노이드를 키패드로 시험하려는 것이다. 등록된 비번이 없어도 받는다.
+//   열린 뒤 다시 잠그려면 뚜껑 스위치를 뗐다가 3초 눌러 둔다(시리얼이면 'c').
+//   ⚠ 누구나 아는 값이라 그대로 두면 아무나 연다 — 시험이 끝나면 TEMP_PIN_1234 를 false 로 바꾸거나 이 블록을 지운다.
+const bool TEMP_PIN_1234 = true;
+
+static bool tempPin1234Typed() {
+    return TEMP_PIN_1234 && keyLen == 4 && memcmp(keyBuf, "1234", 4) == 0;
+}
+
 static void pinSubmit() {
+    if (tempPin1234Typed()) {
+        keyBufClear();
+        Serial.println("[키패드] ⚠ 임시 1234# — 비번이 맞은 것으로 치고, 뚜껑을 당긴 것으로 쳐서 솔레노이드를 켭니다 (TEMP_PIN_1234 — 시험 뒤 끌 것)");
+        lcdNote("TEMP 1234 OPEN");
+        notifyOk();
+        changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
+        lidClosedSince = 0;
+        solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+        changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+        return;
+    }
     unsigned long ms = 0;
     int who = keyLen >= PIN_MIN_LEN ? pinMatch(keyBuf, &ms) : -1;
     keyBufClear();
+    if (who < 0 && !pinCanOpen()) {
+        // 임시 1234 때문에 숫자를 받았지만 열 수 있는 비번이 아직 없다 — 예전처럼 틀린 횟수에 넣지 않는다
+        Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없습니다 (임시 1234# 만 엽니다 · * 를 2초 누르고 관리자 비번 → 메뉴 3 으로 추가)");
+        lcdNote("NO PIN: HOLD *");
+        notifyFail();
+        return;
+    }
     if (who >= 0 && pinAcc[who].factory) {
         // 출고 비번(0000)은 누구나 아는 값이라 열지 않는다 — 틀린 횟수에도 넣지 않는다
         Serial.printf("[키패드] 관리자 출고 비번이라 열지 않습니다 — * 를 2초 누르고 관리자 비번을 대면 바꾸는 화면이 나옵니다 (확인 %lu ms)\n", ms);
@@ -1848,7 +1877,7 @@ static void keypadOnKey(char k) {
         Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
         return;
     }
-    if (!pinCanOpen()) {
+    if (!pinCanOpen() && !TEMP_PIN_1234) {   // 임시 1234# 가 켜져 있으면 숫자를 받는다 (pinSubmit 이 가른다)
         if (keyLen == 0 && k != '*') Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (* 를 2초 누르고 관리자 비번 → 메뉴 3 으로 추가)");
         lcdNote("NO PIN: HOLD *");
         return;
