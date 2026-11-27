@@ -1882,24 +1882,32 @@ bool keypadLcdText(char* out, size_t len) {
 //   · 구조안 «전원»(단전 때 솔레노이드는 포기하고 딥슬립, 통신은 «전원 끊김» 알릴 때만):
 //   12V 가 «있다가» 끊기면(V12_LOSS_CONFIRM_MS 동안 계속 없음) → 솔레노이드·부저 끔 · LCD 백라이트·RGB 끔 → Wi-Fi 가 붙어 있으면
 //   «전원 끊김»(POWER_LOST) 을 한 번 보냄 → Wi-Fi 끔 → 딥슬립. EMERGENCY_WAKE_INTERVAL_S 마다 깨어나 RGB 빨강을 잠깐 켜고 부저를 짧게
-//   한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어간다.
+//   한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어가고 «전원 돌아옴»(POWER_RESTORED) 을 한 번 보낸다
+//   (detail «12V_BACK mv=<IO36 mV> slept_s=<비상 모드로 지낸 초>» — 비상 중이었다는 것·들어간 시각은 RTC 메모리에 둔다. 서버에 붙기 전이면 보관했다 보낸다).
+//   ⚠ 깨는 주기·빨강·소리 길이는 사용자 2026-11-27 «적절히 임시로 설정 하고 테스트 안됨 필요 하다 라는 메시지남겨두면 됨» 에 따른 임시값이다
+//     — 보드 시험 안 됨, 시험 필요 (9V 배터리를 끼운 12단계 · 깨어날 때마다 드는 전기는 «멀티미터만 쓴다» 측정으로 같이 본다).
 //   - 부팅 때부터 12V 가 없으면(USB 만 꽂은 개발 중 · 배터리만으로 켬) 비상 모드에 들어가지 않는다 — USB 로 개발하는 동안 금고가 잠들어 버리지 않게 (에이전트 판단).
 //   - 깨움 = 타이머(보장) + IO36 ext0(12V 가 돌아오면 바로 깨우려는 것). 분압 전압 약 2.0V 가 디지털 HIGH 보장 문턱(0.75×3.3V ≈ 2.5V) 아래라
 //     ext0 는 안 깰 수 있다 — 그때는 타이머가 잡는다. 확실히 하려면 구조안 10단계대로 2.2k 자리를 2.2k+1k 로 (그러면 ADC 문턱도 다시 정해야 함).
 //   - 잠든 동안에도 LCD·지문 센서·레벨 변환기는 5V·3.3V 줄에서 전기를 먹는다 (끊을 부하 스위치가 없다 — 구조안 미해결 그대로).
-//   - 서버·리스너는 POWER_LOST 를 아직 모른다 (상태 이름으로 받아 «상태 모름» 으로 보인다). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
+//   - 받는 쪽(서버·리스너)은 이 펌웨어 밖에서 POWER_LOST·POWER_RESTORED 두 이름·꼴로 만든다 (2026-11-27). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
+//   - 전원이 완전히 끊기면(9V 도 없음) RTC 메모리가 지워져 돌아와도 POWER_RESTORED 는 안 나간다 — 그때는 비상 중이었는지 알 길이 없다.
 const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
 const int      V12_ABSENT_MV  = 800;
 const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
 const unsigned long V12_POLL_MS          = 200;
 const unsigned long V12_LOSS_CONFIRM_MS  = 1000;    // 임시값 — 이만큼 계속 없어야 끊김으로 본다 (순간 처짐 거르기)
-const uint32_t EMERGENCY_WAKE_INTERVAL_S = 60;      // 사용자 결정 대기 (임시값) — 비상 모드에서 깨어나는 주기
-const unsigned long EMERGENCY_RED_MS     = 200;     // 사용자 결정 대기 (임시값) — 깨어날 때 RGB 빨강을 켜 두는 시간
-const unsigned long EMERGENCY_BEEP_MS    = 60;      // 사용자 결정 대기 (임시값) — 깨어날 때 부저 소리 길이
+// 비상 표시 값 — 임시값 · 보드 시험 안 됨 — 시험 필요 (에이전트 판단, 사용자 2026-11-27 «적절히 임시로»)
+const uint32_t EMERGENCY_WAKE_INTERVAL_S = 30;      // 깨어나는 주기 — 연기 감지기의 «배터리 부족» 짧은 삑(흔히 30~60초 간격 — 기억값)의 짧은 쪽. 한 번 깨는 데 드는 전기(부팅 0.3초 남짓)는
+                                                    //   잠든 동안에도 켜져 있는 LCD·지문 센서 대기 전류보다 작다고 봄 (계산 — 미측정)
+const unsigned long EMERGENCY_RED_MS     = 150;     // 빨강을 켜 두는 시간 — 눈에 «깜빡» 으로 확실히 보이는 짧은 길이(0.1초 넘게)
+const unsigned long EMERGENCY_BEEP_MS    = 50;      // 소리 길이 — 공진점 2.7kHz 짧은 «삑». 키 틱(15ms)보다 길고 성공 두 음보다 짧게
 const unsigned long POWER_LOST_LINK_WAIT_MS = 8000; // 임시값 — Wi-Fi 는 붙어 있는데 서버 연결이 끊겨 있으면 다시 붙기를 기다리는 시간
 const unsigned long POWER_LOST_ACK_WAIT_MS  = 3000; // 임시값 — 보낸 뒤 서버가 받았다는 답(PUBACK)을 기다리는 시간
 
 RTC_DATA_ATTR uint32_t emergencyWakes = 0;          // 딥슬립을 지나도 남는다 — 비상 모드에서 몇 번 깨어났나 (돌아올 때 기록)
+RTC_DATA_ATTR bool     emergencyActive = false;     // 비상 모드로 잠들었다 — 12V 가 돌아와 정상 부팅할 때 POWER_RESTORED 를 한 번 보내고 지운다
+RTC_DATA_ATTR int64_t  emergencySinceS = 0;         // 비상 모드에 들어간 시스템 시각(초) — 딥슬립 동안에도 RTC 타이머로 이어진다 (내부 RC 라 몇 % 어긋날 수 있음)
 bool v12Present = false;
 unsigned long v12LastPoll = 0, v12LowSince = 0;
 volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
@@ -1972,10 +1980,13 @@ void powerLostShutdown(int mv) {
             }
         }
     }
-    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 빨강·소리로 알리고 다시 잡니다\n", result, (unsigned long)EMERGENCY_WAKE_INTERVAL_S);
+    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 빨강 %lu ms·소리 %lu ms 로 알리고 다시 잡니다 (임시값 · 보드 시험 안 됨 — 시험 필요)\n",
+                  result, (unsigned long)EMERGENCY_WAKE_INTERVAL_S, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     emergencyWakes = 0;
+    emergencyActive = true;
+    emergencySinceS = (int64_t)time(nullptr);
     emergencyIndicate();
     enterEmergencySleep(mv);
 }
@@ -2104,11 +2115,21 @@ void setup() {
         enterEmergencySleep(bootMv);
     }
 
+    // 비상 모드에서 12V 가 돌아왔다 — 지낸 시간은 RTC 가 이어 센 시스템 시각의 차 (모르면 0)
+    bool powerRestored = wokeFromEmergency && emergencyActive;
+    long sleptS = 0;
+    if (powerRestored) {
+        int64_t d = (int64_t)time(nullptr) - emergencySinceS;
+        if (d > 0 && d < 400LL * 24 * 3600) sleptS = (long)d;
+    }
+    emergencyActive = false;
+
     Serial.begin(115200);
     delay(1000);
     if (wokeFromEmergency) {
-        Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s)\n",
-                      (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머");
+        Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s · 비상 모드 약 %ld초%s)\n",
+                      (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머", sleptS,
+                      powerRestored ? "" : " — 비상 진입 기록 없음, 전원 돌아옴 알림 안 보냄");
         emergencyWakes = 0;
     }
 
@@ -2145,6 +2166,14 @@ void setup() {
     v12Present = bootMv >= V12_PRESENT_MV;
     Serial.printf("[전원] 처음 12V 감지 — IO36 %d mV(입력 약 %.1fV) · %s\n", bootMv, bootMv * V12_DIVIDER / 1000.0f,
                   v12Present ? "12V 있음" : "12V 없음 (솔레노이드는 움직이지 않음 · 12V 가 들어온 뒤 끊겨야 비상 모드)");
+    Serial.printf("[전원] 9V 비상 표시 = %lu초마다 깨어나 빨강 %lu ms·소리 %lu ms (임시값 · 보드 시험 안 됨 — 시험 필요)\n",
+                  (unsigned long)EMERGENCY_WAKE_INTERVAL_S, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
+    if (powerRestored) {
+        char detail[48];
+        snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%ld", bootMv, sleptS);
+        Serial.printf("[전원] «전원 돌아옴»(POWER_RESTORED) — %s (서버에 붙으면 보냅니다)\n", detail);
+        publishEvent("POWER_RESTORED", detail);   // 아직 접속 전이라 보관 칸에 들어가고, 접속하면 순서대로 나간다
+    }
 
     // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
     lcdInit();
