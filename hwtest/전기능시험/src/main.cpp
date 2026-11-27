@@ -1,4 +1,4 @@
-// 스마트 금고 — 전 기능 시험 스케치 v2.4 (2026-11-24 — v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
+// 스마트 금고 — 전 기능 시험 스케치 v2.5 (2026-11-24 — v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
 // 원래 펌웨어가 아니다. 판에 붙인 부품이 하나씩 다 도는지만 본다.
 // 핀 = 구조안 «핀 배정» 표 · 조립 배선도 ④ v7.
 // v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(ss-esp32.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
@@ -8,6 +8,7 @@
 // 명령(직렬 글자 · 웹 단추): s 상태 · i I2C 훑기 · r RGB 돌리기 · b 부저 2.7kHz 1초 · c 부저 계속(10초 뒤 자동 끔, 다시 c = 끔)
 //            h 부저 직류 2초(드레인–소스 전압 잴 때만) · m 음계 5초마다(다시 m = 끔) · f 지문 찾기 · e 지문 등록(시험 칸) · x 시험 칸 지우기
 // 키패드:   A RGB · B 부저 · C 지문 찾기 · D 다음 5초 안에 # = 솔레노이드 1초 통전(사람 손으로만 — 직렬·웹 명령 없음)
+// BOOT 단추(IO0, 보드 위): 누를 때마다 솔레노이드 1초 통전 — 키패드가 없을 때의 사람 손 길(직렬·웹 명령은 여전히 없음, 3초 쉼은 같음)
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -179,6 +180,7 @@ struct Input {
 };
 static Input inLid = {PIN_LID, "뚜껑 스위치(IO34)", 1, 1, 0};
 static Input inOt = {PIN_OT, "OT 신호(IO35)", 1, 1, 0};
+static Input inBoot = {0, "BOOT 단추(IO0)", 1, 1, 0};  // 보드 위 단추 — 누르면 LOW(보드에 풀업 있음)
 static void pollInput(Input &in) {
   int v = digitalRead(in.pin);
   uint32_t now = millis();
@@ -526,7 +528,7 @@ static void printStatus() {
 }
 static void printHelp() {
   logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만)");
-  logf("키패드: A RGB · B 부저 · C 지문 찾기 · D 다음 # = 솔레노이드 1초 (사람 손으로만)");
+  logf("키패드: A RGB · B 부저 · C 지문 찾기 · D 다음 # = 솔레노이드 1초 · BOOT 단추 = 솔레노이드 1초 (둘 다 사람 손으로만)");
 }
 static void runCmd(char ch, const char *from) {
   if (!strchr("sirbchmfexwl?", ch)) return;
@@ -674,7 +676,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  logf("=== 스마트 금고 전 기능 시험 스케치 v2.4 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
+  logf("=== 스마트 금고 전 기능 시험 스케치 v2.5 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
 
   // 와이파이는 먼저 걸어 두고(저장된 설정 — 소스에 이름·비밀번호 없음) 나머지를 준비하는 동안 붙게 한다.
   // 단, 바로 전 재부팅이 브라운아웃이면 켜지 않는다 — 와이파이를 켜는 순간의 전류로 재부팅을 되풀이하던 것(2026-11-21 실측)을 끊고
@@ -690,6 +692,8 @@ void setup() {
   for (int c = 0; c < 4; c++) pinMode(COL_PINS[c], INPUT);
   pinMode(PIN_LID, INPUT);
   pinMode(PIN_OT, INPUT);
+  pinMode(inBoot.pin, INPUT_PULLUP);
+  inBoot.stable = inBoot.raw = digitalRead(inBoot.pin);
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_12V, ADC_11db);
 
@@ -715,7 +719,7 @@ void setup() {
     lcdOk = true;
     lcdInit();
     logf("LCD 0x%02X 로 켬 — 글자가 안 보이면 LCD 뒤 파란 가변저항(명암)", lcdAddr);
-    lcdLine(0, wifiEnabled ? "SAFE HW TEST 2.4" : "2.4 NO WIFI(BO)");
+    lcdLine(0, wifiEnabled ? "SAFE HW TEST 2.5" : "2.5 NO WIFI(BO)");
     lcdNote("booting...", 1500);
   } else {
     logf("LCD 주소(0x20~0x27·0x38~0x3F)를 못 찾음");
@@ -740,6 +744,12 @@ void loop() {
   pollKeys();
   pollInput(inLid);
   pollInput(inOt);
+  int bootPrev = inBoot.stable;
+  pollInput(inBoot);
+  if (bootPrev == 1 && inBoot.stable == 0) {
+    logf("BOOT 단추 눌림 → 솔레노이드 1초 (키패드 없을 때의 사람 손 길)");
+    solPulse();
+  }
 
   uint32_t now = millis();
   if (now - v12Last >= 200) {
