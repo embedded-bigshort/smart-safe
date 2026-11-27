@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="186mm" height="286mm" viewBox="-3 -3 186 286">
-<!-- 금고 앞판 타공 도면 v4 (A4 1대1) — 1:1 실척(mm). 만든 곳 = make_drill_template.py -->
+<!-- 금고 앞판 타공 도면 v5 (A4 1대1) — 1:1 실척(mm). 만든 곳 = make_drill_template.py -->
 <rect x="-3" y="-3" width="186" height="286" fill="#fff"/>
 <rect x="0" y="0" width="180" height="280" fill="none" stroke="#000" stroke-width="0.5"/>
 <line x1="90.0" y1="0" x2="90.0" y2="280" stroke="#bbb" stroke-width="0.2" stroke-dasharray="1 2"/>
-<text x="3.00" y="5.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="3.2" font-weight="800" text-anchor="start" fill="#000">스마트 금고 앞판 1:1 타공 도면 v4 — A4 세로 · 배율 100% · 단위 mm</text>
+<text x="3.00" y="5.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="3.2" font-weight="800" text-anchor="start" fill="#000">스마트 금고 앞판 1:1 타공 도면 v5 — A4 세로 · 배율 100% · 단위 mm</text>
 <text x="3.00" y="9.80" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.5" font-weight="500" text-anchor="start" fill="#444">실선 = 자르거나 뚫을 곳 · 회색 점선 = 부품 자리 · 십자 = 센터펀치 · 파랑 점선 = 안내선 · 경첩은 오른쪽</text>
 <rect x="50.00" y="30.00" width="80" height="36" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
 <rect x="55.00" y="36.50" width="70" height="23" fill="none" stroke="#000" stroke-width="0.5"/>
@@ -46,8 +46,8 @@
 <line x1="40" y1="81.1" x2="40" y2="83.9" stroke="#1c7ed6" stroke-width="0.2"/>
 <line x1="45" y1="81.7" x2="45" y2="83.3" stroke="#1c7ed6" stroke-width="0.2"/>
 <line x1="50" y1="81.1" x2="50" y2="83.9" stroke="#1c7ed6" stroke-width="0.2"/>
-<circle cx="4.5" cy="82.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="1.5" y1="82.5" x2="7.5" y2="82.5" stroke="#000" stroke-width="0.25"/><line x1="4.5" y1="79.5" x2="4.5" y2="85.5" stroke="#000" stroke-width="0.25"/><circle cx="4.5" cy="82.5" r="0.6" fill="#000"/>
-<circle cx="36.5" cy="82.5" r="1.6" fill="none" stroke="#888" stroke-width="0.35" stroke-dasharray="1 0.8"/>
+<circle cx="6.1" cy="82.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="3.0999999999999996" y1="82.5" x2="9.1" y2="82.5" stroke="#000" stroke-width="0.25"/><line x1="6.1" y1="79.5" x2="6.1" y2="85.5" stroke="#000" stroke-width="0.25"/><circle cx="6.1" cy="82.5" r="0.6" fill="#000"/>
+<circle cx="36.5" cy="82.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="33.5" y1="82.5" x2="39.5" y2="82.5" stroke="#000" stroke-width="0.25"/><line x1="36.5" y1="79.5" x2="36.5" y2="85.5" stroke="#000" stroke-width="0.25"/><circle cx="36.5" cy="82.5" r="0.6" fill="#000"/>
 <line x1="0" y1="112.5" x2="50.5" y2="112.5" stroke="#1c7ed6" stroke-width="0.3" stroke-dasharray="1.5 1"/>
 <line x1="0" y1="111.1" x2="0" y2="113.9" stroke="#1c7ed6" stroke-width="0.2"/>
 <line x1="5" y1="111.7" x2="5" y2="113.3" stroke="#1c7ed6" stroke-width="0.2"/>
@@ -60,17 +60,16 @@
 <line x1="40" y1="111.1" x2="40" y2="113.9" stroke="#1c7ed6" stroke-width="0.2"/>
 <line x1="45" y1="111.7" x2="45" y2="113.3" stroke="#1c7ed6" stroke-width="0.2"/>
 <line x1="50" y1="111.1" x2="50" y2="113.9" stroke="#1c7ed6" stroke-width="0.2"/>
-<circle cx="4.5" cy="112.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="1.5" y1="112.5" x2="7.5" y2="112.5" stroke="#000" stroke-width="0.25"/><line x1="4.5" y1="109.5" x2="4.5" y2="115.5" stroke="#000" stroke-width="0.25"/><circle cx="4.5" cy="112.5" r="0.6" fill="#000"/>
-<circle cx="36.5" cy="112.5" r="1.6" fill="none" stroke="#888" stroke-width="0.35" stroke-dasharray="1 0.8"/>
-<text x="6.90" y="80.30" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="700" text-anchor="start" fill="#000">① 먼저</text>
-<text x="36.50" y="79.90" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="700" text-anchor="middle" fill="#555">② 실물</text>
+<circle cx="6.1" cy="112.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="3.0999999999999996" y1="112.5" x2="9.1" y2="112.5" stroke="#000" stroke-width="0.25"/><line x1="6.1" y1="109.5" x2="6.1" y2="115.5" stroke="#000" stroke-width="0.25"/><circle cx="6.1" cy="112.5" r="0.6" fill="#000"/>
+<circle cx="36.5" cy="112.5" r="1.6" fill="none" stroke="#000" stroke-width="0.5"/><line x1="33.5" y1="112.5" x2="39.5" y2="112.5" stroke="#000" stroke-width="0.25"/><line x1="36.5" y1="109.5" x2="36.5" y2="115.5" stroke="#000" stroke-width="0.25"/><circle cx="36.5" cy="112.5" r="0.6" fill="#000"/>
+<text x="21.30" y="80.10" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="700" text-anchor="middle" fill="#000">← 가로 30.4 →</text>
 <text x="56.00" y="80.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="800" text-anchor="start" fill="#000">솔레노이드 구멍 — M3 ⌀3.2 · 바닥 판 긴 구멍(3×6.4) 네 개</text>
-<text x="56.00" y="83.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#000">① 가장자리 쪽 위·아래 둘(실선·십자)을 먼저 뚫는다</text>
-<text x="56.00" y="87.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#000">② 솔레노이드를 안쪽에 대고, 안쪽 둘(점선)은 긴 구멍에 맞춰 점 찍고 뚫는다</text>
+<text x="56.00" y="83.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#000">네 개 모두 실선·십자 자리에 뚫는다 (v5 — 실물로 맞춘 자리)</text>
+<text x="56.00" y="87.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#000">가로 간격 30.4 · 줄 간격 30 · 가장자리 쪽 중심 = 몸통 끝에서 4.1</text>
 <text x="56.00" y="90.80" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#1c7ed6">파랑 가로 안내선 = 위·아래 줄 높이 (눈금 5mm) — 모서리에 너무 붙어</text>
 <text x="60.00" y="94.40" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="start" fill="#1c7ed6">깨질 것 같으면 이 선을 따라 안쪽으로 옮긴다 (같은 높이 유지)</text>
-<text x="56.00" y="98.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#555">줄 간격 30 = 판매처 도면 · 가로 간격 32·가장자리 2.5 = 추정 — 실물로</text>
-<text x="56.00" y="101.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#555">가장자리 쪽 구멍 = 평면 끝에서 4.5mm — 옮기면 혀·브래킷 자리도 같이 본다</text>
+<text x="56.00" y="98.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#555">줄 간격 = 판매처 도면 · 가로 간격·가장자리 = 실제로 뚫어 맞춘 값 (2026-11-27)</text>
+<text x="56.00" y="101.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#555">가장자리 쪽 구멍 = 평면 끝에서 6.1mm — 옮기면 혀·브래킷 자리도 같이 본다</text>
 <rect x="15.50" y="157.00" width="69" height="76" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
 <rect x="18.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
 <rect x="34.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
@@ -103,8 +102,10 @@
 <text x="124.00" y="254.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">부저 (153, 48)</text>
 <text x="8.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">키패드 케이블 틈 (50, 228.5)</text>
 <text x="66.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">지문 자리 중심(타공 미정) (130, 195)</text>
-<text x="124.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 ① 위 (4.5, 82.5)</text>
-<text x="8.00" y="261.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 ① 아래 (4.5, 112.5)</text>
+<text x="124.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 가장자리 위 (6.1, 82.5)</text>
+<text x="8.00" y="261.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 가장자리 아래 (6.1, 112.5)</text>
+<text x="66.00" y="261.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 안쪽 위 (36.5, 82.5)</text>
+<text x="124.00" y="261.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">솔레노이드 안쪽 아래 (36.5, 112.5)</text>
 <line x1="40" y1="270" x2="140" y2="270" stroke="#000" stroke-width="0.5"/>
 <line x1="40" y1="270" x2="40" y2="267.5" stroke="#000" stroke-width="0.3"/>
 <line x1="50" y1="270" x2="50" y2="268.5" stroke="#000" stroke-width="0.3"/>
@@ -118,5 +119,5 @@
 <line x1="130" y1="270" x2="130" y2="268.5" stroke="#000" stroke-width="0.3"/>
 <line x1="140" y1="270" x2="140" y2="267.5" stroke="#000" stroke-width="0.3"/>
 <text x="90.00" y="274.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.5" font-weight="700" text-anchor="middle" fill="#000">100 mm — 자로 재서 정확히 100mm 면 1:1</text>
-<text x="177.00" y="277.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="end" fill="#555">평면 180×280 (대략 — 실측해 맞출 것) · 배치 = 계획발표 9장 예상도 · v4 = RGB·부저 1.5cm 같은 간격 · 솔레노이드 구멍</text>
+<text x="177.00" y="277.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="end" fill="#555">평면 180×280 (대략 — 실측해 맞출 것) · 배치 = 계획발표 9장 예상도 · v5 = 솔레노이드 가로 간격 실측 반영</text>
 </svg>
