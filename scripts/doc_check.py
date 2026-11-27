@@ -64,7 +64,7 @@ CONSTANTS = [
     ("README.md", r"OFFLINE\(LWT\)을 받으면 ([\d.]+)초", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("README.md", r"([\d.]+)초 넘은 끊김", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("docs/esp32-development.md", r"\(([\d.]+)초 카운트다운", "src/main.cpp", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
-    ("docs/esp32-development.md", r"LED ([\d.]+)초 점등", "src/main.cpp", r"SOLENOID_PULSE_MS = (\d+)", 1000),
+    ("docs/esp32-development.md", r"솔레노이드 ([\d.]+)초 통전", "src/main.cpp", r"SOLENOID_PULSE_MS = (\d+)", 1000),
     ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "src/main.cpp", r"CLOSE_HOLD_MS = (\d+)", 1000),
 ]
 
@@ -219,7 +219,7 @@ def serial_table(rel, heading_word, row_re):
 def check_serial():
     fw = set(re.findall(r"case '(.)':", read("src/main.cpp")))
     bad = []
-    for rel, word, row in (("README.md", "시리얼 흉내 명령", r"^\| `(.)` \|"),
+    for rel, word, row in (("README.md", "4. 시리얼 명령", r"^\| `(.)` \|"),
                            ("docs/esp32-development.md", "시리얼 목업 명령어", r"^\| `'(.)'` \|")):
         keys, _ = serial_table(rel, word, row)
         if keys is None:
