@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="186mm" height="286mm" viewBox="-3 -3 186 286">
-<!-- 금고 앞판 타공 도면 v1 (A4 1대1) — 1:1 실척(mm). 만든 곳 = make_drill_template.py -->
+<!-- 금고 앞판 타공 도면 v3 (A4 1대1) — 1:1 실척(mm). 만든 곳 = make_drill_template.py -->
 <rect x="-3" y="-3" width="186" height="286" fill="#fff"/>
 <rect x="0" y="0" width="180" height="280" fill="none" stroke="#000" stroke-width="0.5"/>
 <line x1="90.0" y1="0" x2="90.0" y2="280" stroke="#bbb" stroke-width="0.2" stroke-dasharray="1 2"/>
-<text x="3.00" y="5.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="3.2" font-weight="800" text-anchor="start" fill="#000">스마트 금고 앞판 1:1 타공 도면 v1 — A4 세로 · 배율 100% · 단위 mm</text>
+<text x="3.00" y="5.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="3.2" font-weight="800" text-anchor="start" fill="#000">스마트 금고 앞판 1:1 타공 도면 v3 — A4 세로 · 배율 100% · 단위 mm</text>
 <text x="3.00" y="9.80" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.5" font-weight="500" text-anchor="start" fill="#444">실선 = 자르거나 뚫을 곳 · 회색 점선 = 부품 자리 · 십자 = 센터펀치 · 경첩은 오른쪽</text>
 <rect x="50.00" y="30.00" width="80" height="36" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
-<rect x="57.00" y="39.00" width="66" height="18" fill="none" stroke="#000" stroke-width="0.5"/>
+<rect x="55.00" y="36.50" width="70" height="23" fill="none" stroke="#000" stroke-width="0.5"/>
 <line x1="86" y1="48" x2="94" y2="48" stroke="#000" stroke-width="0.25"/><line x1="90" y1="44" x2="90" y2="52" stroke="#000" stroke-width="0.25"/><circle cx="90" cy="48" r="0.6" fill="#000"/>
 <circle cx="52.5" cy="32.5" r="1.6" fill="none" stroke="#000" stroke-width="0.4"/>
 <line x1="49.5" y1="32.5" x2="55.5" y2="32.5" stroke="#000" stroke-width="0.25"/><line x1="52.5" y1="29.5" x2="52.5" y2="35.5" stroke="#000" stroke-width="0.25"/><circle cx="52.5" cy="32.5" r="0.6" fill="#000"/>
@@ -16,47 +16,46 @@
 <line x1="124.5" y1="32.5" x2="130.5" y2="32.5" stroke="#000" stroke-width="0.25"/><line x1="127.5" y1="29.5" x2="127.5" y2="35.5" stroke="#000" stroke-width="0.25"/><circle cx="127.5" cy="32.5" r="0.6" fill="#000"/>
 <circle cx="127.5" cy="63.5" r="1.6" fill="none" stroke="#000" stroke-width="0.4"/>
 <line x1="124.5" y1="63.5" x2="130.5" y2="63.5" stroke="#000" stroke-width="0.25"/><line x1="127.5" y1="60.5" x2="127.5" y2="66.5" stroke="#000" stroke-width="0.25"/><circle cx="127.5" cy="63.5" r="0.6" fill="#000"/>
-<text x="90.00" y="28.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">LCD 화면 창 66×18 · 나사 ⌀3.2 간격 75×31 · 점선 = 기판 80×36</text>
-<text x="90.00" y="69.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="middle" fill="#a33">※ LCD 실물을 종이 위에 얹어 화면·구멍 4개가 맞는지 먼저 본다</text>
+<text x="90.00" y="28.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">LCD 화면 창 70×23 · 나사 ⌀3.2 간격 75×31 · 점선 = 기판 80×36</text>
+<text x="90.00" y="69.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="middle" fill="#555">실측: 기판 80×36 · 디스플레이 70×23 · 나사 구멍은 기판 모서리에서 약 1mm 안쪽</text>
 <circle cx="40" cy="48" r="2.5" fill="none" stroke="#000" stroke-width="0.5"/><line x1="36" y1="48" x2="44" y2="48" stroke="#000" stroke-width="0.25"/><line x1="40" y1="44" x2="40" y2="52" stroke="#000" stroke-width="0.25"/><circle cx="40" cy="48" r="0.6" fill="#000"/>
 <text x="40.00" y="56.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">RGB LED ⌀5</text>
 <circle cx="140" cy="48" r="4.5" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="1.5 1"/>
 <circle cx="140" cy="48" r="1.5" fill="none" stroke="#000" stroke-width="0.5"/><line x1="136" y1="48" x2="144" y2="48" stroke="#000" stroke-width="0.25"/><line x1="140" y1="44" x2="140" y2="52" stroke="#000" stroke-width="0.25"/><circle cx="140" cy="48" r="0.6" fill="#000"/>
 <text x="140.00" y="56.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">부저 소리 구멍 ⌀3</text>
 <text x="140.00" y="59.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="middle" fill="#555">(점선 ⌀9 = 안쪽에 붙일 몸통)</text>
-<rect x="15.00" y="156.00" width="70" height="78" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
-<rect x="19" y="162" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="35" y="162" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="51" y="162" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="67" y="162" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="19" y="180" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="35" y="180" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="51" y="180" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="67" y="180" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="19" y="198" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="35" y="198" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="51" y="198" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="67" y="198" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="19" y="216" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="35" y="216" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="51" y="216" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="67" y="216" width="14" height="15" fill="none" stroke="#ccc" stroke-width="0.2"/>
-<rect x="38.00" y="228.00" width="24" height="3" fill="none" stroke="#000" stroke-width="0.5"/><line x1="47.0" y1="229.5" x2="53.0" y2="229.5" stroke="#000" stroke-width="0.25"/><line x1="50.0" y1="226.5" x2="50.0" y2="232.5" stroke="#000" stroke-width="0.25"/><circle cx="50.0" cy="229.5" r="0.6" fill="#000"/>
-<text x="50.00" y="154.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">막 키패드 붙일 자리 70×78 (점선)</text>
-<text x="50.00" y="237.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="middle" fill="#000">케이블 틈 24×3 — 키패드 아래에 가려진다</text>
-<text x="50.00" y="240.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="middle" fill="#a33">※ 실물 키패드 꼬리 폭·나오는 자리에 맞춰 틈을 옮긴다</text>
-<rect x="95.00" y="156.00" width="70" height="78" fill="none" stroke="#bbb" stroke-width="0.25" stroke-dasharray="1 1.5"/>
-<rect x="117.00" y="179.00" width="26" height="32" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
-<line x1="124" y1="195" x2="136" y2="195" stroke="#000" stroke-width="0.25"/><line x1="130" y1="189" x2="130" y2="201" stroke="#000" stroke-width="0.25"/><circle cx="130" cy="195" r="0.6" fill="#000"/>
-<text x="130.00" y="154.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">지문 센서(AS608) 자리</text>
-<text x="130.00" y="237.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.2" font-weight="600" text-anchor="middle" fill="#a33">치수 미확인 — 센서 실물을 십자에 맞춰 대고</text>
-<text x="130.00" y="240.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.2" font-weight="600" text-anchor="middle" fill="#a33">창·고정 귀 구멍(M3 2개)을 직접 그린다</text>
+<rect x="15.50" y="157.00" width="69" height="76" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
+<rect x="18.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="34.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="50.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="66.50" y="161.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="18.50" y="177.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="34.50" y="177.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="50.50" y="177.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="66.50" y="177.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="18.50" y="194.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="34.50" y="194.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="50.50" y="194.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="66.50" y="194.00" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="18.50" y="210.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="34.50" y="210.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="50.50" y="210.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="66.50" y="210.50" width="14" height="13" fill="none" stroke="#ccc" stroke-width="0.2"/>
+<rect x="38.00" y="227.00" width="24" height="3" fill="none" stroke="#000" stroke-width="0.5"/><line x1="47.0" y1="228.5" x2="53.0" y2="228.5" stroke="#000" stroke-width="0.25"/><line x1="50.0" y1="225.5" x2="50.0" y2="231.5" stroke="#000" stroke-width="0.25"/><circle cx="50.0" cy="228.5" r="0.6" fill="#000"/>
+<text x="50.00" y="155.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">막 키패드 붙일 자리 69×76 (점선)</text>
+<text x="50.00" y="236.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="600" text-anchor="middle" fill="#000">케이블 틈 24×3 — 키패드 아래에 가려진다</text>
+<rect x="95.00" y="156.00" width="70" height="78" fill="none" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
+<line x1="95" y1="156" x2="165" y2="234" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
+<line x1="165" y1="156" x2="95" y2="234" stroke="#888" stroke-width="0.3" stroke-dasharray="2 1.5"/>
+<text x="130.00" y="154.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="600" text-anchor="middle" fill="#000">지문 센서(AS608) 자리 70×78 — 지금은 뚫지 않는다</text>
+<text x="130.00" y="237.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.2" font-weight="600" text-anchor="middle" fill="#a33">검지 기준 사선 3D 프린팅 케이스를 모델링하며</text>
+<text x="130.00" y="240.50" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.2" font-weight="600" text-anchor="middle" fill="#a33">타공 크기를 정한다</text>
 <text x="8.00" y="250.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.4" font-weight="800" text-anchor="start" fill="#000">중심 좌표 (평면 왼쪽 위 = 0,0 · 가로, 세로)</text>
 <text x="8.00" y="254.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">LCD 창 중심 (90, 48)</text>
 <text x="66.00" y="254.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">RGB LED (40, 48)</text>
 <text x="124.00" y="254.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">부저 (140, 48)</text>
-<text x="8.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">키패드 케이블 틈 (50, 229.5)</text>
-<text x="66.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">지문 센서 중심 (130, 195)</text>
+<text x="8.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">키패드 케이블 틈 (50, 228.5)</text>
+<text x="66.00" y="257.60" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.3" font-weight="500" text-anchor="start" fill="#000">지문 자리 중심(타공 미정) (130, 195)</text>
 <line x1="40" y1="270" x2="140" y2="270" stroke="#000" stroke-width="0.5"/>
 <line x1="40" y1="270" x2="40" y2="267.5" stroke="#000" stroke-width="0.3"/>
 <line x1="50" y1="270" x2="50" y2="268.5" stroke="#000" stroke-width="0.3"/>
@@ -70,5 +69,5 @@
 <line x1="130" y1="270" x2="130" y2="268.5" stroke="#000" stroke-width="0.3"/>
 <line x1="140" y1="270" x2="140" y2="267.5" stroke="#000" stroke-width="0.3"/>
 <text x="90.00" y="274.20" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.5" font-weight="700" text-anchor="middle" fill="#000">100 mm — 자로 재서 정확히 100mm 면 1:1</text>
-<text x="177.00" y="277.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="end" fill="#555">평면 180×280 (대략 — 실측해 맞출 것) · 배치 = 계획발표 9장 예상도</text>
+<text x="177.00" y="277.00" font-family="Apple SD Gothic Neo, Noto Sans KR, Malgun Gothic, sans-serif" font-size="2.1" font-weight="500" text-anchor="end" fill="#555">평면 180×280 (대략 — 실측해 맞출 것) · 배치 = 계획발표 9장 예상도 · v3 = 키패드 69×76·LCD 실측 반영</text>
 </svg>
