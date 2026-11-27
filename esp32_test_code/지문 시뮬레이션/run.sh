@@ -4,7 +4,7 @@
 # ⚠ 하드웨어 시험이 아니다 — 센서 응답은 sim.cpp 의 대본이고, 보는 것은 터치·재시도·잠금·등록 상태 머신 논리뿐이다.
 # 사용: bash run.sh        (맥 clang++ 필요 · 다른 저장소의 main.cpp 를 보려면 FP_REPO=/경로 bash run.sh)
 set -e
-REPO="${FP_REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"   # 기본 = 이 저장소 (hwtest/지문 시뮬레이션 에서 두 단계 위)
+REPO="${FP_REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"   # 기본 = 이 저장소 (esp32_test_code/지문 시뮬레이션 에서 두 단계 위)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
