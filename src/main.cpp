@@ -362,6 +362,8 @@ void processIncomingCommand(const char* jsonStr);
 void flushPendingAndSync();
 void startNetworkServices(bool atBoot);
 const char* stateCode(SafeState s);
+uint32_t battUsedS();     // 6-2 — 지금 배터리로 비상 모드에 있던 누적 초 (NVS)
+void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 
 // ==========================================
 // 5-1. LCD 상태 표시 (I2C 1602 · PCF8574 뒷판 · 라이브러리 없이)
@@ -1222,7 +1224,8 @@ enum KeyMode {
     KM_PIN_SECOND,    // 새 비번 한 번 더
     KM_FP_DEL,        // 지울 지문 번호
     KM_PIN_DEL,       // 지울 사용자 비번 번호
-    KM_FP_ENROLL      // 지문 등록 중 (6 의 fpEnrollStep 이 진행 — 끝나면 메뉴로)
+    KM_FP_ENROLL,     // 지문 등록 중 (6 의 fpEnrollStep 이 진행 — 끝나면 메뉴로)
+    KM_BATT           // 새 배터리로 바꿨나 확인 (# = 예 · * = 돌아가기)
 };
 KeyMode keyMode = KM_NORMAL;
 unsigned long keyModeAt = 0;          // 이 단계에서 마지막으로 키를 누른 시각 (PIN_SETUP_STEP_MS 동안 안 누르면 닫는다)
@@ -1596,9 +1599,10 @@ static void pinSubmit() {
 //   - 관리자 비번이 출고 비번(0000)이면 메뉴 대신 «CHANGE 0000 PIN» 화면으로 — 새 관리자 비번을 두 번 쳐야 메뉴가 열린다 (구조안 ⓔ «첫 로그인 때 반드시 바꾸게»)
 //   - 틀린 관리자 비번은 키패드 틀린 횟수(5·10·15… 제한·봉인)에 그대로 센다. 사용자 비번을 댄 것은 세지 않고 «NOT ADMIN PIN» 만
 //   - 입력 제한·봉인 중에는 안 열린다. 관리자 지문으로 들어가기는 없다 (지문 등급표 FP_ROW 를 아직 안 받는다 — 서버↔금고 지문 규격 단계)
-// 메뉴 (LCD 1줄 «1FP+ 2FP- *EXIT» · 2줄 «3PIN+ 4PIN- 0ADM»):
+// 메뉴 (LCD 1줄 «1FP+ 2FP- 5BAT *» · 2줄 «3PIN+ 4PIN- 0ADM»):
 //   1 = 지문 등록 (6 의 fpEnrollStart — LCD 안내대로 같은 손가락 두 번, 끝나면 메뉴로) · 2 = 지문 지우기 (번호 + #)
 //   3 = 사용자 비번 추가 (빈 칸에 두 번) · 4 = 사용자 비번 지우기 (번호 + #) · 0 = 관리자 비번 바꾸기 · * = 나가기
+//   5 = 새 9V 배터리로 바꿈 (# 로 확인 → 6-2 의 배터리 누적을 0 으로 · BATT_REPLACED)
 //   어느 단계든 * = 친 숫자 지움, 비었을 때 * = 한 단계 뒤로. 키를 PIN_SETUP_STEP_MS(30초) 안 누르면 닫힌다. 금고가 잠김에서 벗어나도 닫힌다.
 // 메뉴 동작은 시리얼에 남긴다 (비번·숫자는 빼고). 서버 이벤트는 지문 등록·지우기(FP_ENROLLED · FP_DELETED)만 — 비번 계정 이벤트 이름은 아직 서버와 안 정했다.
 static void adminLoginStart() {
@@ -1681,6 +1685,9 @@ static void adminMenuKey(char k) {
     } else if (k == '0') {
         Serial.printf("[관리자] 관리자 비번 바꾸기 — 새 비번(%u~%u자리)을 두 번 치세요, 끝은 #\n", PIN_MIN_LEN, PIN_MAX_LEN);
         pinSetupBegin(0, true);
+    } else if (k == '5') {
+        keypadModeSet(KM_BATT);
+        Serial.printf("[관리자] 새 9V 배터리로 바꿨으면 # (누적 비상 시간 %lu초를 0 으로) · * = 돌아가기\n", (unsigned long)battUsedS());
     } else if (k == '*') {
         keypadModeClose("관리자 메뉴를 닫았습니다", "MENU CLOSED");
     }
@@ -1758,6 +1765,16 @@ static void adminOnKey(char k, bool digit) {
         case KM_FP_DEL:
         case KM_PIN_DEL:
             adminNumberKey(k, digit);
+            break;
+        case KM_BATT:
+            if (k == '#') {
+                battReplaced();
+                keypadModeSet(KM_MENU);
+                lcdNote("BATTERY RESET");
+                notifyOk();
+            } else if (k == '*') {
+                keypadModeSet(KM_MENU);
+            }
             break;
         default:   // KM_FP_ENROLL — 등록은 6 의 fpEnrollStep 이 진행한다 (단계마다 15초가 지나면 저절로 끝난다)
             break;
@@ -1889,7 +1906,10 @@ bool keypadLcdTitle(char* out, size_t len) {
             snprintf(out, len, "ADMIN LOGIN");
             return true;
         case KM_MENU:
-            snprintf(out, len, "1FP+ 2FP- *EXIT");
+            snprintf(out, len, "1FP+ 2FP- 5BAT *");
+            return true;
+        case KM_BATT:
+            snprintf(out, len, "NEW 9V BATTERY?");
             return true;
         case KM_PIN_FIRST:
         case KM_PIN_SECOND:
@@ -1937,6 +1957,9 @@ bool keypadLcdText(char* out, size_t len) {
         case KM_FP_ENROLL:
             snprintf(out, len, "FP: WAIT");
             return true;
+        case KM_BATT:
+            snprintf(out, len, "#=YES  *=BACK");
+            return true;
         default:
             break;
     }
@@ -1980,6 +2003,11 @@ bool keypadLcdText(char* out, size_t len) {
 //   - 잠든 동안에도 LCD·지문 센서·레벨 변환기는 5V·3.3V 줄에서 전기를 먹는다 (끊을 부하 스위치가 없다 — 구조안 미해결 그대로).
 //   - 받는 쪽(서버·리스너)은 이 펌웨어 밖에서 POWER_LOST·POWER_RESTORED 두 이름·꼴로 만든다 (2026-11-27). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
 //   - 전원이 완전히 끊기면(9V 도 없음) RTC 메모리가 지워져 돌아와도 POWER_RESTORED 는 안 나간다 — 그때는 비상 중이었는지 알 길이 없다.
+// 배터리 누적 — 사용자 2026-11-28 «얼마나 썻고 얼마정도 남았고 … 교체를 필수 적으로 해달라는 요청의 문구로»:
+//   새 배터리를 넣은 뒤 비상 모드로 지낸 초를 NVS "power"/"batt_s" 에 더해 둔다. 12V 가 돌아와 POWER_RESTORED 를 보낼 때 한 번만 쓴다
+//   (깨어날 때마다 쓰면 30초마다 플래시를 쓴다). POWER_LOST·POWER_RESTORED detail 에 «batt_s=<누적 초>» 를 붙이고,
+//   mAh·남은 % 계산과 «바꿔 주세요» 판정은 리스너가 한다 (추정 값을 펌웨어를 다시 올리지 않고 고치려는 것).
+//   새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → # 로 0 으로 돌린다 (배터리가 금고 안에 있어 바꾸는 자리가 곧 금고 앞이다) → BATT_REPLACED.
 const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
 const int      V12_ABSENT_MV  = 800;
 const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
@@ -1999,6 +2027,30 @@ RTC_DATA_ATTR int64_t  emergencySinceS = 0;         // 비상 모드에 들어�
 bool v12Present = false;
 unsigned long v12LastPoll = 0, v12LowSince = 0;
 volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
+Preferences powerStore;                             // NVS 이름공간 "power" — "batt_s" = 지금 배터리로 비상 모드에 있던 누적 초
+
+uint32_t battUsedS() {
+    powerStore.begin("power", true);
+    uint32_t v = powerStore.getUInt("batt_s", 0);
+    powerStore.end();
+    return v;
+}
+
+static void battStore(uint32_t v) {
+    powerStore.begin("power", false);
+    powerStore.putUInt("batt_s", v);
+    powerStore.end();
+}
+
+// 6-1 관리자 메뉴 5 → # — 새 배터리로 바꿨다
+void battReplaced() {
+    uint32_t before = battUsedS();
+    battStore(0);
+    char detail[32];
+    snprintf(detail, sizeof(detail), "prev_s=%lu", (unsigned long)before);
+    Serial.printf("[전원] 새 9V 배터리로 바꿈 — 누적 비상 시간 %lu초 → 0\n", (unsigned long)before);
+    publishEvent("BATT_REPLACED", detail);
+}
 static void buildEventJson(char* out, size_t outLen, const char* state, const char* detail);
 
 void v12AdcInit() {
@@ -2056,8 +2108,8 @@ void powerLostShutdown(int mv) {
         while (!mqttConnected && millis() - t0 < POWER_LOST_LINK_WAIT_MS) delay(50);
         result = "못 보냄 — 서버 연결 안 됨";
         if (mqttConnected && mqttClient != NULL) {
-            char detail[32], json[256];
-            snprintf(detail, sizeof(detail), "12V_LOST mv=%d", mv);
+            char detail[48], json[256];
+            snprintf(detail, sizeof(detail), "12V_LOST mv=%d batt_s=%lu", mv, (unsigned long)battUsedS());
             buildEventJson(json, sizeof(json), "POWER_LOST", detail);
             int id = esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, json, 0, 1, 0);
             result = "못 보냄 — 발행 실패";
@@ -2243,7 +2295,7 @@ void setup() {
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
     Serial.println(" 'k': 사용자 비밀번호 추가 (잠김 상태에서만 — 숫자는 키패드로 두 번 · 개발용)");
     Serial.println(" 'K': 비밀번호 출고 상태로 (대문자 — 사용자 비번 전부 지움 · 관리자 0000 · 개발용)");
-    Serial.println(" (키패드) '*' 2초 → 관리자 비번 # → 1 지문 등록 · 2 지문 지우기 · 3 비번 추가 · 4 비번 지우기 · 0 관리자 비번 · * 나가기");
+    Serial.println(" (키패드) '*' 2초 → 관리자 비번 # → 1 지문 등록 · 2 지문 지우기 · 3 비번 추가 · 4 비번 지우기 · 5 새 배터리 · 0 관리자 비번 · * 나가기");
     Serial.println("==================================================\n");
 
     otStable = otRaw = digitalRead(PIN_OT);
@@ -2257,8 +2309,10 @@ void setup() {
     Serial.printf("[전원] 9V 비상 표시 = %lu초마다 깨어나 빨강 %lu ms·소리 %lu ms (임시값 · 보드 시험 안 됨 — 시험 필요)\n",
                   (unsigned long)EMERGENCY_WAKE_INTERVAL_S, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
     if (powerRestored) {
-        char detail[48];
-        snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%ld", bootMv, sleptS);
+        uint32_t battS = battUsedS() + (uint32_t)sleptS;   // 이번 비상 시간을 배터리 누적에 더한다 (여기서 한 번만 쓴다)
+        battStore(battS);
+        char detail[64];
+        snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%ld batt_s=%lu", bootMv, sleptS, (unsigned long)battS);
         Serial.printf("[전원] «전원 돌아옴»(POWER_RESTORED) — %s (서버에 붙으면 보냅니다)\n", detail);
         publishEvent("POWER_RESTORED", detail);   // 아직 접속 전이라 보관 칸에 들어가고, 접속하면 순서대로 나간다
     }
