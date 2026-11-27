@@ -110,6 +110,14 @@ def alert_card(first_line, title, detail, color):
                                           text(f"{HEAD}\n**{title}**\n{detail}")])]
 
 
+def gone_card(first_line, title, detail, uid):
+    """역할이 빠져 열쇠를 끈 사람 — 관리자가 «지우기 / 끈 채로 두기» 를 고른다 (서버가 버튼을 받아 기록으로 굳힌다)."""
+    return [container(CARD_ALERT, YELLOW, [
+        text(first_line), sep(), text(f"{HEAD}\n**{title}**\n{detail}"),
+        {"type": 1, "components": [button("지우기", 4, "safe:gone:del:" + str(uid)),
+                                   button("끈 채로 두기", 2, "safe:gone:keep:" + str(uid))]}])]
+
+
 def mentions(ids):
     """사람 ID 는 <@ID>, 앞에 & 를 붙인 역할 ID 는 <@&ID> 로."""
     return " ".join(f"<@&{i[1:]}>" if str(i).startswith("&") else f"<@{i}>" for i in ids)
@@ -286,4 +294,10 @@ class Panel:
         line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
         mid = self.post(alert_card(line, title, detail, color), ping_ids)
         self.log("INFO", "디스코드 경보 카드 붙임", title=title, message_id=mid,
+                 pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)
+
+    def post_gone(self, first_line, title, detail, uid, ping_ids=()):
+        line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
+        mid = self.post(gone_card(line, title, detail, uid), ping_ids)
+        self.log("INFO", "디스코드 열쇠 꺼짐 카드 붙임", title=title, message_id=mid, user_id=uid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)

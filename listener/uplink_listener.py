@@ -125,10 +125,14 @@ OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VER
                "MANUAL_SERIAL_AUTH": "시리얼(시험)"}
 LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
-# 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다
+# 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
+# 이름이 FP_ 로 시작하는 것은 다 여기에 든다(구조안 «서버↔금고 지문 메시지 규격» 의 FP_SLOTS·FP_DENIED 등 포함).
 NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_ENROLL_FAIL", "FP_CLEARED"}
-# 지문 번호 → 이름 (선택, «1=화섭,2=민수»). 없으면 «1번 지문» 으로 적는다
+# 지문 번호 → 이름 (선택, «1=화섭,2=민수») — 사용자 원장에 없는 번호에만 쓴다. 없으면 «주인 없는 지문 1번»
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
+# 사용자 원장 (서버가 쓰는 backend 전용 retained — 구조안 «서버↔금고 지문 메시지 규격» 의 «서버 쪽»)
+TOPIC_USERS = "safe/01/panel/users/+"
+ROLE_WATCH_SEC = 60      # 원장 사람의 디스코드 자격을 다시 보는 간격 (구조안 «결정» — 경고를 못 띄우는 경로를 알아채는 감시)
 FP_MATCH_KEEP_SEC = 5    # 지문 일치(FP_MATCH) 뒤 이 안에 열리면 그 지문으로 연 것으로 본다
 # 경보 카드 둘째 줄 — 제목(«강제 개방 감지»)을 되풀이하지 않고 무슨 일인지 적는다 (사용자 2026-11-17 «이대로 바꿔»).
 # 금고에는 파손 감지기가 없다(뚫림 감지 판 = 발표 때 설명만) — TAMPER_DETECTED 는 펌웨어 시리얼 시험 키 `f` 에서만 난다.
@@ -341,6 +345,8 @@ PANEL = (dp.Panel(DISCORD_BOT_TOKEN, DISCORD_PANEL_CHANNEL_ID,
                   silent=DISCORD_SILENT, api=DISCORD_API_BASE)
          if DISCORD_BOT_TOKEN and DISCORD_PANEL_CHANNEL_ID else None)
 _prefs = {}                     # 디스코드 사용자 ID → 알림 설정 (서버가 retained 로 싣는다)
+_users = {}                     # 디스코드 사용자 ID → 사용자 원장 한 줄 (서버가 retained 로 싣는다 · 역할 감시가 고친다)
+CLIENTS = {}                    # 브로커 이름 → 연결 (원장을 두 브로커에 같이 쓸 때)
 _actors = {}                    # 명령(UNLOCK·SEAL) → (누른 사람 이름, 사용자 ID, 받은 시각)
 _seen_notes = deque(maxlen=64)  # 같은 알림이 두 브로커로 두 번 오므로 한 번만 처리
 
@@ -516,9 +522,9 @@ def _panel_event(d, prev, state, detail):
         if detail == "REMOTE_VERIFIED_UNLOCK":
             action = "UNLOCK"
         elif method == "지문인식":
+            # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다 (구조안 «사용자 관리»)
             fp = d.last_fp
-            fixed = (FINGER_NAMES.get(str(fp[0]), f"{fp[0]}번 지문")
-                     if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름")
+            fixed = _slot_who(int(fp[0])) if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름"
         else:
             fixed = "금고 앞"      # 비밀번호·시리얼은 누가 쳤는지 금고가 모른다
         PANEL.submit("열림", _flow_open, f"🔓 열림 · {method}", now, _ping("activity"), action, fixed)
@@ -532,6 +538,145 @@ def _panel_event(d, prev, state, detail):
         action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
         PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed)
+
+
+# ---------------------------------------------------------------------------
+# 사용자 원장 — 지문 슬롯에 이름 붙이기 · 지문 카드 · 역할 감시
+# ---------------------------------------------------------------------------
+def lcd_name(name, handle):
+    """LCD 1602 에 띄울 이름 — 서버 lcd_name 과 같은 규칙(0x20~0x7E, ':' 뺌, 16자, 비면 핸들). 고치면 두 서버도 같이."""
+    def keep(s):
+        s = "".join(ch for ch in str(s or "") if 0x20 <= ord(ch) <= 0x7E and ch != ":")
+        return " ".join(s.split())[:16]
+    return keep(name) or keep(handle) or "user"
+
+
+def _slot_owner(slot):
+    """슬롯 번호의 주인 원장 줄 (묶인 지문, 없으면 그 슬롯으로 등록 대기 중인 사람). 없으면 None. _lock 안에서 부른다."""
+    for r in _users.values():
+        if any(int(k.get("slot") or 0) == slot for k in r.get("fp") or []):
+            return r
+    for r in _users.values():
+        if int((r.get("pending") or {}).get("slot") or 0) == slot:
+            return r
+    return None
+
+
+def _slot_who(slot):
+    """카드에 적을 «누가» — 원장에 있으면 «@이름», 없으면 «주인 없는 지문 N번». _lock 안에서 부른다."""
+    r = _slot_owner(slot)
+    if r:
+        return f"@{r.get('name') or r.get('handle') or r.get('id')}"
+    return FINGER_NAMES.get(str(slot), f"주인 없는 지문 {slot}번")
+
+
+def _flow_fp_card(kind, slot, why, now, control):
+    """지문 등록 완료 · 지문 거부 → 기록 카드 한 장 + 맨 아래 조작 카드 (패널 워커 안에서 돈다)."""
+    with _lock:
+        owner = _slot_owner(slot)
+        who = _slot_who(slot)
+    if kind == "enrolled":
+        title = f"🖐 지문 등록 · {who}" if owner else "🖐 지문 등록 · 주인 없음"
+        detail = f"{slot}번 · {dp.ts_short(now)}" + ("" if owner else " · 사용자 관리에서 사람에게 묶어 주세요")
+        color = dp.BLUE
+    else:
+        reason = "꺼진 열쇠" if why == "OFF" else "계정에 안 묶임"
+        title = "🚫 지문 거부"
+        detail = f"{who} · {reason} · {dp.ts_short(now)}"
+        color = dp.GRAY
+    PANEL.post_record(title, detail, color)
+    PANEL.show_control(*control)
+
+
+def on_user(topic, raw):
+    """서버·다른 리스너가 쓴 사용자 원장 한 줄 (빈 값 = 그 사람 지움)."""
+    uid = topic.rsplit("/", 1)[-1]
+    try:
+        rec = json.loads(raw) if raw.strip() else None
+    except ValueError:
+        record("WARN", "-", "사용자 원장 형식 틀림 — 버림", user_id=uid, raw=raw[:80])
+        return
+    with _lock:
+        if rec is None:
+            _users.pop(uid, None)
+        else:
+            _users[uid] = rec
+
+
+def _publish_user(uid, rec, why):
+    """원장 한 줄을 두 브로커에 retained 로 (서버와 같은 토픽·같은 모양). 기록에는 판단 값(상태·등급)을 남긴다."""
+    rec = dict(rec, id=uid, updated=int(time.time()))
+    body = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+    with _lock:
+        _users[uid] = rec
+    sent = {}
+    for name, c in CLIENTS.items():
+        sent[name] = c.publish(f"safe/01/panel/users/{uid}", body, qos=1, retain=True).rc
+    record("INFO", "-", f"사용자 원장 고침 — {why}", user_id=uid, state=rec.get("state"), grade=rec.get("grade"),
+           off_why=rec.get("off_why"), publish=",".join(f"{k}:{v}" for k, v in sent.items()))
+
+
+def _role_watch_once(people):
+    """원장 사람마다 지금 디스코드 자격(서버 주인·관리자 권한 역할 → A, «금고 사용자» → U)을 본다 (패널 워커 안에서 돈다).
+    자격이 없어지면 원장을 «꺼짐»(ROLE_LOST) 으로 → 금고가 붙은 노드 서버가 FP_OFF 와 표를 보낸다 · 채널에 «지우기 / 끈 채로
+    두기» 카드. 돌아오면 다시 켠다. 디스코드가 404(서버 나감) 아닌 오류를 내면 그 사람은 건너뛴다 — 오류로 끄지 않는다."""
+    g = _guild_roles()
+    if not g.get("id") or not g.get("roles_at"):
+        return                          # 역할 목록을 한 번도 못 읽었으면 아무도 판정하지 않는다
+    for r in people:
+        uid = str(r.get("id"))
+        st, m = PANEL._req("GET", f"/guilds/{g['id']}/members/{uid}")
+        if st == 404:
+            grade, m, roles = None, None, set()
+        elif st == 200 and isinstance(m, dict):
+            roles = {str(x) for x in m.get("roles") or []}
+            grade = "A" if (uid == g.get("owner") or roles & g["admin_roles"]) else ("U" if roles & g["user_roles"] else None)
+        else:
+            record("WARN", "-", "역할 감시 — 디스코드 응답이 이상해 이 사람은 건너뜀", user_id=uid, http=st)
+            continue
+        _member_roles[uid] = (time.time(), roles)        # _authorized 와 같은 기억
+        new = dict(r)
+        if m:
+            u = m.get("user") or {}
+            name = m.get("nick") or u.get("global_name") or u.get("username") or r.get("name")
+            new.update(name=name, handle=u.get("username") or r.get("handle"), lcd=lcd_name(name, u.get("username")))
+        who = f"@{new.get('name') or new.get('handle') or uid}"
+        slots = "·".join(str(k.get("slot")) for k in sorted(new.get("fp") or [], key=lambda k: int(k.get("slot") or 0)))
+        now = time.time()
+        if grade is None and r.get("state") == "active":
+            new.update(state="off", off_why="ROLE_LOST", off_at=int(now))
+            _publish_user(uid, new, "자격 없어짐(역할 빠짐·서버 나감) — 열쇠 끔" + (" (서버 나감 404)" if st == 404 else ""))
+            with _lock:
+                control = _control_args(_dev(DEFAULT_TARGET_DSN))
+            PANEL.post_gone(f"⚠️ «{DISCORD_USER_ROLE_NAME}» 역할이 빠져 {who} 님의 열쇠를 껐어요. 지울지 정해 주세요.",
+                            f"⚠️ 열쇠 꺼짐 · {who}", f"지문 {slots or '-'}번 · {dp.ts_short(now)}", uid, _resolve_ping("warn"))
+            PANEL.show_control(*control)
+        elif grade and r.get("state") == "off" and r.get("off_why") == "ROLE_LOST":
+            new.update(state="active", off_why=None, off_at=None, grade=grade, off_kept_by=None)
+            _publish_user(uid, new, f"자격 돌아옴 — 열쇠 다시 켬 (등급 {grade})")
+            with _lock:
+                control = _control_args(_dev(DEFAULT_TARGET_DSN))
+            PANEL.post_record(f"▶ 열쇠 다시 켬 · {who}", f"역할이 돌아왔어요 · {dp.ts_short(now)}", dp.GREEN)
+            PANEL.show_control(*control)
+        elif grade and grade != r.get("grade") and r.get("state") == "active":
+            new["grade"] = grade
+            _publish_user(uid, new, f"등급 바뀜 {r.get('grade')} → {grade}")
+        elif new != r:
+            _publish_user(uid, new, "디스코드 이름 바뀜 — LCD 이름 맞춤")
+
+
+def role_watch():
+    """ROLE_WATCH_SEC 마다 — 채널 카드를 맡은 노드일 때만 원장 사람의 자격을 본다 (판정은 패널 워커가 차례대로)."""
+    while True:
+        time.sleep(ROLE_WATCH_SEC)
+        if PANEL is None:
+            continue
+        with _lock:
+            mine = _panel_mine(_dev(DEFAULT_TARGET_DSN))
+            people = [dict(r) for r in _users.values()
+                      if r.get("state") == "active" or r.get("off_why") == "ROLE_LOST"]
+        if mine and people:
+            PANEL.submit("역할 감시", _role_watch_once, people)
 
 
 def _panel_alert(d, kind, detail):
@@ -648,12 +793,18 @@ def on_event(broker, payload, raw, retained):
         d = _dev(device)
         if not retained:
             _mark_live(d, device, broker)
-        if state in NON_STATE_EVENTS:
+        if state in NON_STATE_EVENTS or str(state).startswith("FP_"):
             # 지문 일치·불일치 같은 «일어난 일» — 금고 상태는 그대로 두고, 일치면 번호만 기억한다
             m = re.search(r"id=(\d+)", str(detail))
             if state == "FP_MATCH" and m:
                 d.last_fp = (m.group(1), time.time())
             record("INFO", device, f"지문 이벤트 {state}", detail=detail, broker=broker, retained=retained)
+            # 등록 완료·거부는 채널 기록 카드로 (쓰는 쪽은 다른 카드와 같은 규칙 — 금고가 붙은 브로커의 노드 하나)
+            if m and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None \
+                    and state in ("FP_ENROLLED", "FP_DENIED"):
+                why = (re.search(r"why=([A-Z]+)", str(detail)) or [None, None])[1]
+                PANEL.submit(f"지문 카드 {state}", _flow_fp_card, "enrolled" if state == "FP_ENROLLED" else "denied",
+                             int(m.group(1)), why, time.time(), _control_args(d))
             return
         prev = d.state
         d.state = state
@@ -716,7 +867,8 @@ def make_client(broker_name, host, port, transport):
 
     def on_connect(c, userdata, flags, rc, props=None):
         if rc == 0:
-            c.subscribe([(TOPIC_EVENT, 1), (TOPIC_STATUS, 1), (TOPIC_PANEL_NOTE, 1), (TOPIC_PANEL_PREFS, 1)])
+            c.subscribe([(TOPIC_EVENT, 1), (TOPIC_STATUS, 1), (TOPIC_PANEL_NOTE, 1), (TOPIC_PANEL_PREFS, 1),
+                         (TOPIC_USERS, 1)])
             record("INFO", "-", f"브로커 연결됨 {broker_name}", host=host,
                    session_present=getattr(flags, "session_present", None))
         else:
@@ -727,6 +879,9 @@ def make_client(broker_name, host, port, transport):
 
     def on_message(c, userdata, msg):
         raw = msg.payload.decode("utf-8", "replace")
+        if msg.topic.startswith("safe/01/panel/users/"):
+            on_user(msg.topic, raw)          # 빈 값(사람 지움)도 받아야 해서 JSON 검사보다 먼저
+            return
         try:
             payload = json.loads(raw)
         except Exception:
@@ -754,11 +909,11 @@ def main():
            remote=f"{REMOTE_BROKER_NAME}@wss://{REMOTE_WSS_HOST}/mqtt", grace_sec=OFFLINE_GRACE_SEC, log=EVENT_LOG,
            discord=(f"채널 카드 켜짐 ({'무음 시험' if DISCORD_SILENT else '알림 켬'}, 경보 멘션 = «{DISCORD_USER_ROLE_NAME}» 역할)"
                     if PANEL is not None else ("웹훅 설정됨" if DISCORD_WEBHOOK_URL else "웹훅 미설정 — 기록만")))
-    clients = [
-        make_client(LOCAL_BROKER_NAME, LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, "tcp"),
-        make_client(REMOTE_BROKER_NAME, REMOTE_WSS_HOST, 443, "websockets"),
-    ]
+    CLIENTS[LOCAL_BROKER_NAME] = make_client(LOCAL_BROKER_NAME, LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, "tcp")
+    CLIENTS[REMOTE_BROKER_NAME] = make_client(REMOTE_BROKER_NAME, REMOTE_WSS_HOST, 443, "websockets")
+    clients = list(CLIENTS.values())
     threading.Thread(target=offline_watch, daemon=True).start()
+    threading.Thread(target=role_watch, name="role-watch", daemon=True).start()
 
     stop = threading.Event()
 
