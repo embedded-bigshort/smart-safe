@@ -1,4 +1,4 @@
-// 스마트 금고 — 전 기능 시험 스케치 v2.3 (2026-11-21 — v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
+// 스마트 금고 — 전 기능 시험 스케치 v2.4 (2026-11-24 — v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
 // 원래 펌웨어가 아니다. 판에 붙인 부품이 하나씩 다 도는지만 본다.
 // 핀 = 구조안 «핀 배정» 표 · 조립 배선도 ④ v7.
 // v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(ss-esp32.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
@@ -6,7 +6,7 @@
 // 기록은 사건 한 줄씩(아무 일 없는 주기 출력은 안 한다) — 직렬 115200 과 웹 둘 다로.
 //
 // 명령(직렬 글자 · 웹 단추): s 상태 · i I2C 훑기 · r RGB 돌리기 · b 부저 2.7kHz 1초 · c 부저 계속(10초 뒤 자동 끔, 다시 c = 끔)
-//            h 부저 직류 2초(드레인–소스 전압 잴 때만) · f 지문 찾기 · e 지문 등록(시험 칸) · x 시험 칸 지우기
+//            h 부저 직류 2초(드레인–소스 전압 잴 때만) · m 음계 5초마다(다시 m = 끔) · f 지문 찾기 · e 지문 등록(시험 칸) · x 시험 칸 지우기
 // 키패드:   A RGB · B 부저 · C 지문 찾기 · D 다음 5초 안에 # = 솔레노이드 1초 통전(사람 손으로만 — 직렬·웹 명령 없음)
 #include <Arduino.h>
 #include <Wire.h>
@@ -252,6 +252,68 @@ static void buzDc() {
   logf("부저 직류 끝");
 }
 
+// ---------- 음계 반복 (직렬 m) — 5초마다 도레미파솔라시도 한 번, 5분 뒤 저절로 끔 ----------
+// 9055 는 공진점 2.7kHz 에서 가장 커서 6옥타브(1047~2093Hz)로 낸다 — 4옥타브(262Hz~)는 거의 안 들린다
+static const uint16_t SCALE_HZ[] = {1047, 1175, 1319, 1397, 1568, 1760, 1976, 2093};
+static const uint8_t SCALE_N = sizeof(SCALE_HZ) / sizeof(SCALE_HZ[0]);
+static const uint16_t NOTE_MS = 150, GAP_MS = 30;
+static const uint32_t MEL_PERIOD_MS = 5000, MEL_LIMIT_MS = 300000;
+static bool melOn = false, melGap = false;
+static uint32_t melStart = 0, melCycleAt = 0, melNoteAt = 0, melRounds = 0;
+static int8_t melIdx = -1;  // -1 = 다음 차례까지 쉬는 중
+static void melodyOff(const char *why) {
+  if (!melOn) return;
+  melOn = false;
+  melIdx = -1;
+  buzStop();
+  logf("음계 반복 끔 — %s (%lu번 울림)", why, (unsigned long)melRounds);
+}
+static void melodyToggle() {
+  if (melOn) {
+    melodyOff("다시 m");
+    return;
+  }
+  buzStop();
+  melOn = true;
+  melRounds = 0;
+  melIdx = -1;
+  melStart = melCycleAt = millis();
+  logf("음계 반복 켬 — 5초마다 도레미파솔라시도(1047~2093Hz, 한 음 %ums) · 5분 뒤 저절로 끔 · 다시 m = 끔", NOTE_MS);
+  lcdNote("SCALE every 5s");
+}
+static void melodyLoop(uint32_t now) {
+  if (!melOn) return;
+  if (now - melStart >= MEL_LIMIT_MS) {
+    melodyOff("5분 지남");
+    return;
+  }
+  if (melIdx < 0) {
+    if ((int32_t)(now - melCycleAt) < 0) return;
+    melIdx = 0;
+    melRounds++;
+    melCycleAt += MEL_PERIOD_MS;
+    ledcWriteTone(CH_BUZ, SCALE_HZ[0]);
+    melNoteAt = now;
+    melGap = false;
+    logf("음계 %lu번째", (unsigned long)melRounds);
+    return;
+  }
+  uint32_t t = now - melNoteAt;
+  if (t >= NOTE_MS + GAP_MS) {
+    if (++melIdx >= SCALE_N) {
+      melIdx = -1;
+      buzStop();
+      return;
+    }
+    ledcWriteTone(CH_BUZ, SCALE_HZ[melIdx]);
+    melNoteAt = now;
+    melGap = false;
+  } else if (t >= NOTE_MS && !melGap) {
+    ledcWriteTone(CH_BUZ, 0);  // 음 사이를 짧게 끊어 계단처럼 들리게
+    melGap = true;
+  }
+}
+
 // ---------- 솔레노이드 (IO33 → Q1) — 키패드 D 뒤 # 로만 ----------
 static uint32_t solArmedUntil = 0, solLast = 0;
 static void solPulse() {
@@ -463,13 +525,15 @@ static void printStatus() {
        (unsigned long)(millis() / 1000));
 }
 static void printHelp() {
-  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만)");
+  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만)");
   logf("키패드: A RGB · B 부저 · C 지문 찾기 · D 다음 # = 솔레노이드 1초 (사람 손으로만)");
 }
 static void runCmd(char ch, const char *from) {
-  if (!strchr("sirbchfexwl?", ch)) return;
+  if (!strchr("sirbchmfexwl?", ch)) return;
   logf("명령 '%c' (%s)", ch, from);
+  if (strchr("bch", ch)) melodyOff("다른 부저 명령");
   switch (ch) {
+    case 'm': melodyToggle(); break;
     case 's': printStatus(); break;
     case 'i': i2cScan(false); break;
     case 'r': rgbCycle(); break;
@@ -610,7 +674,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  logf("=== 스마트 금고 전 기능 시험 스케치 v2.3 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
+  logf("=== 스마트 금고 전 기능 시험 스케치 v2.4 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
 
   // 와이파이는 먼저 걸어 두고(저장된 설정 — 소스에 이름·비밀번호 없음) 나머지를 준비하는 동안 붙게 한다.
   // 단, 바로 전 재부팅이 브라운아웃이면 켜지 않는다 — 와이파이를 켜는 순간의 전류로 재부팅을 되풀이하던 것(2026-11-21 실측)을 끊고
@@ -651,7 +715,7 @@ void setup() {
     lcdOk = true;
     lcdInit();
     logf("LCD 0x%02X 로 켬 — 글자가 안 보이면 LCD 뒤 파란 가변저항(명암)", lcdAddr);
-    lcdLine(0, wifiEnabled ? "SAFE HW TEST 2.3" : "2.3 NO WIFI(BO)");
+    lcdLine(0, wifiEnabled ? "SAFE HW TEST 2.4" : "2.4 NO WIFI(BO)");
     lcdNote("booting...", 1500);
   } else {
     logf("LCD 주소(0x20~0x27·0x38~0x3F)를 못 찾음");
@@ -694,6 +758,7 @@ void loop() {
     buzStop();
     logf("부저 계속 — 10초 지나 저절로 끔");
   }
+  melodyLoop(now);
   if (solArmedUntil && now >= solArmedUntil) {
     solArmedUntil = 0;
     logf("솔레노이드 대기 풀림 (5초 안에 # 없음)");
