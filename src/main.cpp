@@ -23,7 +23,9 @@
 // 솔레노이드·부저 게이트에는 10kΩ 풀다운이 있어 부팅 중에도 꺼져 있다 — setup() 맨 앞에서 한 번 더 LOW 로 잡는다.
 const uint8_t PIN_SOLENOID  = 33;  // 솔레노이드 Q1(IRLZ44N) 게이트 — HIGH = 통전(걸쇠 들어감). 코일은 12V 줄에만 이어져 있다
 const uint8_t PIN_OT        = 35;  // 솔레노이드 걸쇠 신호(OT) — 입력 전용·외부 10kΩ 풀업. 0 = 걸쇠 나옴(잠김 위치) · 1 = 걸쇠 들어감
-// 뚜껑 마이크로스위치 자리 = IO34 (입력 전용·외부 10kΩ 풀업) — 실물 시험이 실패해 이 펌웨어는 읽지 않는다. 뚜껑 당김·닫음은 시리얼 o·c 흉내 그대로
+// 뚜껑 마이크로스위치 자리 = IO34 (입력 전용·외부 10kΩ 풀업) — 실물 시험(v2.8)이 실패해 이 펌웨어는 읽지 않는다. 뚜껑 당김·닫음은 시리얼 o·c 흉내 그대로.
+//   ⚠ 그래서 지금 펌웨어로는 실물 금고가 열리지 않는다 — 비번·지문·원격 인증이 맞아도 열림 유예(15초)만 되고, 솔레노이드를 켜는 «뚜껑 당김» 이 시리얼 o 뿐이다.
+//   스위치를 고친 뒤 붙이는 자리·방법 = 아래 «5. 금고 상태 머신» 의 «뚜껑 스위치» 주석 (팀장 담당 — 사용자 2026-11-27 «이거 팀장님 할 범위 아닌가 그럼 설명만 적절히 추가해 넣어»)
 const uint8_t PIN_LCD_SDA   = 21;  // I2C 1602 LCD (PCF8574 뒷판 · 레벨 변환기 경유)
 const uint8_t PIN_LCD_SCL   = 22;
 // 지문 AS608 = UART2 (센서 TX → IO16 · 센서 RX → IO17) — 아래 «6. 지문» 의 Serial2 기본 핀
@@ -321,10 +323,10 @@ bool verifyHmacSha256(const char* cmd, long timestamp, const char* nonce, const 
 enum SafeState {
     STATE_LOCKED,            // 닫힘/잠김 (기본)
     STATE_OPENING_WINDOW,    // 인증 성공 후 15초 열림 유예 상태 (솔레노이드 미통전)
-    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 2.5초 순간 통전
+    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 2.5초 순간 통전 (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
     STATE_OPEN,              // 열림 상태
-    STATE_CLOSING,           // 닫는 중 (3초 연속 스위치 눌림 대기)
-    STATE_AJAR_WARNING,      // 덜 닫힘 경고 (15초 초과)
+    STATE_CLOSING,           // 닫는 중 (3초 연속 스위치 눌림 대기 — 지금은 시리얼 c 뒤 3초, 그 사이 다시 열림은 못 본다)
+    STATE_AJAR_WARNING,      // 덜 닫힘 경고 (15초 초과) — 이 상태로 가는 전이는 아직 없다 (뚜껑 스위치가 있어야 «열린 채 15초» 를 잰다)
     STATE_FORCED_ENTRY       // 강제 개방 (경보)
 };
 
@@ -333,6 +335,20 @@ unsigned long stateTimer = 0;
 const unsigned long WINDOW_TIMEOUT_MS = 15000;    // 열기 유예 15초
 const unsigned long SOLENOID_PULSE_MS = 2500;     // 솔레노이드 통전 2.5초
 const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
+
+// ---------- 뚜껑 스위치 (IO34) — 빠진 것과 고친 뒤 붙이는 법 (설명만 — 코드는 없다) ----------
+// 빠진 것: 뚜껑 마이크로스위치를 읽는 코드. 실물 시험이 실패해 넣지 않았다 → «뚜껑 당김»(열림 유예 → 솔레노이드 통전)과 «뚜껑 닫음»(3초 눌림 → 잠김)이
+//   시리얼 o·c 흉내로만 일어난다. 지금 펌웨어로는 실물이 안 열린다(인증이 맞아도 솔레노이드가 안 켜짐). 임시 신호는 일부러 안 만들었다 (사용자 2026-11-27).
+// 고친 뒤 (팀장 담당 — 스위치 결선을 고친 사람이 이대로 붙이면 된다):
+//   1. 결선 COM·NC 기준: COM → GND · NC → IO34 · IO34 ↔ 3.3V 10kΩ 풀업(이미 있음). 뚜껑 닫힘 = 레버 눌림 = NC 떨어짐 → IO34 HIGH,
+//      뚜껑 들림(당김) = 레버 풀림 = NC 붙음 → LOW. IO34 는 입력 전용이고 안쪽 풀업이 없어 pinMode(PIN_LID, INPUT) 만 쓴다.
+//      주의: 선이 빠져도 풀업 때문에 HIGH = «닫힘» 으로 읽힌다 (COM·NO 로 이으면 반대 — 닫힘 LOW · 선 빠짐 = 열림 = 경보 쪽).
+//   2. 흔들림 거르기: 위 «걸쇠 신호 OT» 의 otPoll() 꼴 그대로 — 값이 바뀐 뒤 30~50ms 같은 값이면 확정, 확정값이 바뀔 때만 기록.
+//   3. 부르는 자리: loop() 의 «3-1. 걸쇠 신호(OT)» 옆에 lidPoll(). 확정값이 바뀔 때 시리얼 o·c 갈래(handleSerialMockInput)를 그대로 부른다 —
+//      HIGH→LOW(들림) = 'o' 와 같게: OPENING_WINDOW 면 solenoidOn() + SOLENOID_ACTIVE("DOOR_PULLED"), LOCKED 면 FORCED_ENTRY("ILLEGAL_OPEN_ATTEMPT").
+//      LOW→HIGH(닫힘) = 'c' 와 같게: OPEN·FORCED_ENTRY 면 CLOSING("SWITCH_PRESSED").
+//   4. 'c' 흉내가 못 하던 것: CLOSING 동안 다시 LOW 가 되면 잠그지 말고 OPEN 으로 되돌린다(«3초 연속 눌림») · OPEN 이 15초 넘으면 AJAR_WARNING.
+//   5. 시리얼 o·c 는 흉내로 남겨 둔다 (스위치 없이 FSM 을 볼 때). README·esp32 문서의 o·c 설명은 그때 같이 고친다.
 
 // 함수 선언
 void changeState(SafeState newState, const char* reason);
@@ -805,7 +821,7 @@ void fpEnrollStart() {
         Serial.println("[FP 등록] 잠김 상태에서만 등록할 수 있습니다");
         return;
     }
-    if (fpNextId > finger.capacity) {
+    if (fpNextId > finger.capacity) {      // ⚠ 용량(300)까지 받지만 인식은 162번까지만 찾는다 — fpPoll 의 «주의» 참고 (결정 보류)
         fpEnrollFinish("FULL");
         return;
     }
@@ -940,6 +956,10 @@ void fpPoll() {
         return;
     }
 
+    // ⚠ 주의 — 고려 필요 (판단·결정 보류, 사용자 2026-11-27 «일단 주의사항이나 고려필요로 두고서 관련판단 및 결정은 보류»):
+    //   fingerFastSearch() 는 라이브러리 안에서 0번 페이지부터 0x00A3(163)칸만 찾는다 (Adafruit_Fingerprint.cpp 의 HISPEEDSEARCH 인자).
+    //   센서가 답한 용량은 300칸(보드 2026-11-25)이고 등록은 next_id 가 용량을 넘을 때까지 받으므로, 163번 칸부터 저장한 지문은 저장은 돼도 여기서 못 찾는다.
+    //   지운 번호를 다시 쓰지 않아 등록·지우기를 되풀이해도 번호가 올라간다. 고치는 안(용량까지 찾는 fingerSearch() · 등록 상한을 162 로)은 정하지 않았다.
     p = finger.fingerFastSearch();
     if (p == FINGERPRINT_OK) {
         char detail[24];
@@ -2263,7 +2283,7 @@ void loop() {
     // 3-0-1. 12V 감지 — 있다가 끊기면 비상 모드(딥슬립)로 들어가고 돌아오지 않는다
     v12Poll();
 
-    // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
+    // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한 (뚜껑 스위치를 고치면 여기 lidPoll() — 5 절 «뚜껑 스위치»)
     otPoll();
     solenoidGuard();
 
@@ -2552,7 +2572,7 @@ void handleSerialMockInput() {
                 }
                 break;
 
-            case 'o': // Open (뚜껑 당김)
+            case 'o': // Open (뚜껑 당김) — 뚜껑 스위치(IO34)를 고치면 lidPoll() 이 들림을 볼 때 이 갈래를 부른다 (5 절 «뚜껑 스위치»)
                 if (currentState == STATE_OPENING_WINDOW) {
                     solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
@@ -2561,7 +2581,7 @@ void handleSerialMockInput() {
                 }
                 break;
 
-            case 'c': // Close (뚜껑 닫음)
+            case 'c': // Close (뚜껑 닫음) — 뚜껑 스위치를 고치면 lidPoll() 이 닫힘(레버 눌림 = HIGH)을 볼 때 이 갈래를 부른다
                 if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY) {
                     changeState(STATE_CLOSING, "SWITCH_PRESSED");
                 }
