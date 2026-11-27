@@ -97,7 +97,7 @@ upload_port = ss-esp32.local
 | 키 | 시뮬레이션 동작 | FSM 전이 및 하드웨어 동작 |
 |---|---|---|
 | `'u'` | 로컬 키패드/지문 또는 원격 디스코드 인증 성공 | `STATE_OPENING_WINDOW` (15초 카운트다운 시작) |
-| `'o'` | 사용자가 손잡이를 당겨 뚜껑 스위치 풀림 | `STATE_SOLENOID_ACTIVE` (내장 LED 2.5초 점등 후 소등 $\rightarrow$ `STATE_OPEN`) |
+| `'o'` | 사용자가 손잡이를 당겨 뚜껑 스위치 풀림 (뚜껑 스위치 IO34 는 아직 안 읽음) | `STATE_SOLENOID_ACTIVE` (IO33 솔레노이드 2.5초 통전 후 차단 — 예전 목업의 내장 LED 2.5초 점등 자리 · 통전 중 걸쇠 신호 OT(IO35)로 걸쇠가 들어갔는지 기록 $\rightarrow$ `STATE_OPEN`) |
 | `'c'` | 뚜껑을 닫아 스위치 체결 | `STATE_CLOSING` (3초간 유지 시 `STATE_LOCKED` 복귀) |
 | `'f'` | 인증 없는 상태에서 뚜껑 강제 개방 | `STATE_FORCED_ENTRY` (경보 알림 발행) |
 | `'r'` | 시스템 리셋 | 즉시 `STATE_LOCKED`로 초기화 |

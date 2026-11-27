@@ -13,9 +13,81 @@
 #include <Adafruit_Fingerprint.h> // AS608 지문 센서 (UART2)
 
 // ==========================================
-// 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
+// 1. 하드웨어 핀 배정 (실물 배선 기준)
 // ==========================================
-#define PIN_LED_INDICATOR 2   // ESP32 내장 LED (솔레노이드 통전 시뮬레이션용)
+// 원본 = 볼트 구조안 «핀 배정» 표. 핀마다 전 기능 시험 스케치(v2.8)로 실물에서 확인한 값이다 (뚜껑 스위치 IO34 만 시험 실패).
+// 솔레노이드·부저 게이트에는 10kΩ 풀다운이 있어 부팅 중에도 꺼져 있다 — setup() 맨 앞에서 한 번 더 LOW 로 잡는다.
+const uint8_t PIN_SOLENOID  = 33;  // 솔레노이드 Q1(IRLZ44N) 게이트 — HIGH = 통전(걸쇠 들어감). 코일은 12V 줄에만 이어져 있다
+const uint8_t PIN_OT        = 35;  // 솔레노이드 걸쇠 신호(OT) — 입력 전용·외부 10kΩ 풀업. 0 = 걸쇠 나옴(잠김 위치) · 1 = 걸쇠 들어감
+// 뚜껑 마이크로스위치 자리 = IO34 (입력 전용·외부 10kΩ 풀업) — 실물 시험이 실패해 이 펌웨어는 읽지 않는다. 뚜껑 당김·닫음은 시리얼 o·c 흉내 그대로
+const uint8_t PIN_LCD_SDA   = 21;  // I2C 1602 LCD (PCF8574 뒷판 · 레벨 변환기 경유)
+const uint8_t PIN_LCD_SCL   = 22;
+// 지문 AS608 = UART2 (센서 TX → IO16 · 센서 RX → IO17) — 아래 «6. 지문» 의 Serial2 기본 핀
+const uint8_t KEYPAD_ROW_PINS[4] = {4, 13, 14, 18};  // 키패드 1~4번 선(행) — 입력 풀업
+const uint8_t KEYPAD_COL_PINS[4] = {19, 23, 5, 15};  // 키패드 5~8번 선(열) — 한 줄씩 LOW 로 내려 훑는다 (5·15 는 스트래핑 핀이라 훑을 때만 출력)
+const uint8_t PIN_RGB_R     = 26;  // RGB 모듈 (저항 내장 · 공통 GND) — PWM
+const uint8_t PIN_RGB_G     = 27;
+const uint8_t PIN_RGB_B     = 32;
+const uint8_t PIN_BUZZER    = 25;  // 부저 Q2(IRLZ44N) 게이트 — PWM
+const uint8_t PIN_12V_SENSE = 36;  // 12V 끊김 감지 — 10k/2.2k 분압 (입력 전용 · ADC1 · RTC 핀)
+
+// ---------- 솔레노이드 구동 (Q1) ----------
+// 상태 머신이 SOLENOID_PULSE_MS 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
+const unsigned long SOLENOID_MAX_ON_MS = 5000;  // 판매처 표기 통전 한도 10초 안쪽 (에이전트 판단)
+unsigned long solenoidOnAt = 0;    // 켠 시각 — 0 = 꺼짐
+bool otSeenRetracted = false;      // 이번 통전 동안 OT 가 0 → 1(걸쇠 들어감)로 바뀐 적이 있는가
+unsigned long otRetractedAfterMs = 0;
+int otAtSolenoidOn = -1;           // 켤 때의 OT — 이미 1 이었으면 바뀜으로는 확인할 수 없다
+int otStable = -1, otRaw = -1;     // 걸쇠 신호 OT (아래 otPoll 이 쓴다)
+unsigned long otRawSince = 0;
+
+void solenoidOn() {
+    digitalWrite(PIN_SOLENOID, HIGH);
+    solenoidOnAt = millis();
+    if (solenoidOnAt == 0) solenoidOnAt = 1;
+    otSeenRetracted = false;
+    otAtSolenoidOn = otStable;
+    Serial.printf("[솔레노이드] 통전 시작 (IO33 HIGH) — 직전 OT=%d\n", otStable);
+}
+
+// 끄면서 이번 통전에서 걸쇠가 실제로 들어갔는지(OT=1)를 남긴다 — 이미 꺼져 있었으면 아무것도 적지 않는다
+void solenoidOff(const char* why) {
+    digitalWrite(PIN_SOLENOID, LOW);
+    if (solenoidOnAt == 0) return;
+    unsigned long ms = millis() - solenoidOnAt;
+    solenoidOnAt = 0;
+    if (otSeenRetracted) {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 걸쇠 들어감 확인 (OT=1, 통전 %lu ms 뒤)\n", why, ms, otRetractedAfterMs);
+    } else if (otAtSolenoidOn == 1) {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 켜기 전부터 OT=1 이라 걸쇠가 들어갔는지 확인 못 함\n", why, ms);
+    } else {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 경고: 통전 중 OT 가 1 이 안 됨, 걸쇠가 안 들어갔을 수 있음 (12V·Q1·솔레노이드 선 확인)\n", why, ms);
+    }
+}
+
+void solenoidGuard() {
+    if (solenoidOnAt != 0 && millis() - solenoidOnAt >= SOLENOID_MAX_ON_MS) solenoidOff("안전 상한");
+}
+
+// ---------- 걸쇠 신호 OT (IO35) — 바뀔 때만 기록 ----------
+const unsigned long OT_DEBOUNCE_MS = 30;  // 시험 스케치와 같은 흔들림 거르기
+
+void otPoll() {
+    int v = digitalRead(PIN_OT);
+    unsigned long now = millis();
+    if (v != otRaw) {
+        otRaw = v;
+        otRawSince = now;
+        return;
+    }
+    if (v == otStable || now - otRawSince < OT_DEBOUNCE_MS) return;
+    otStable = v;
+    if (v == 1 && solenoidOnAt != 0 && !otSeenRetracted) {
+        otSeenRetracted = true;
+        otRetractedAfterMs = now - solenoidOnAt;
+    }
+    Serial.printf("[OT] 걸쇠 %s (IO35=%d)%s\n", v ? "들어감" : "나옴 — 잠김 위치", v, solenoidOnAt != 0 ? " · 통전 중" : "");
+}
 
 // ==========================================
 // 2. 네트워크 및 보안 설정 (외부망 단일 진입점)
@@ -673,8 +745,7 @@ void processIncomingCommand(const char* jsonStr) {
             Serial.println("[안내] 이미 열림 유예 또는 작업 진행 중 상태입니다.");
         }
     } else if (strcmp(cmd, "SEAL") == 0) {
-        digitalWrite(PIN_LED_INDICATOR, LOW);
-        changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");
+        changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");   // 통전 중이었으면 changeState 가 끈다
     } else if (strcmp(cmd, "STATUS") == 0) {
         // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
         publishEvent(stateCode(currentState), "STATUS_QUERY");
@@ -685,6 +756,13 @@ void processIncomingCommand(const char* jsonStr) {
 // 8. setup() 및 loop()
 // ==========================================
 void setup() {
+    // 출력은 맨 먼저 LOW — 게이트 10kΩ 풀다운이 이미 잡고 있지만 한 번 더 (부팅 순간 솔레노이드가 열리지 않게)
+    pinMode(PIN_SOLENOID, OUTPUT);
+    digitalWrite(PIN_SOLENOID, LOW);
+    pinMode(PIN_BUZZER, OUTPUT);
+    digitalWrite(PIN_BUZZER, LOW);
+    pinMode(PIN_OT, INPUT);   // 외부 10kΩ 풀업
+
     Serial.begin(115200);
     delay(1000);
 
@@ -710,8 +788,9 @@ void setup() {
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
     Serial.println("==================================================\n");
 
-    pinMode(PIN_LED_INDICATOR, OUTPUT);
-    digitalWrite(PIN_LED_INDICATOR, LOW);
+    otStable = otRaw = digitalRead(PIN_OT);
+    otRawSince = millis();
+    Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
 
     // [경보 유지] 재부팅(전원 끊김) 전에 강제 개방 경보가 풀리지 않았으면 경보 상태로 다시 시작한다
     // — 전원을 끊었다 켜는 것만으로 경보가 지워지지 않게 하려는 것. 잠김(LOCKED)으로 돌아가면 풀린다.
@@ -781,6 +860,10 @@ void loop() {
     fpEnrollStep();
     fpPoll();
 
+    // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
+    otPoll();
+    solenoidGuard();
+
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
 
@@ -793,8 +876,7 @@ void loop() {
 
         case STATE_SOLENOID_ACTIVE:
             if (now - stateTimer >= SOLENOID_PULSE_MS) {
-                digitalWrite(PIN_LED_INDICATOR, LOW); // 통전 종료
-                changeState(STATE_OPEN, "SOLENOID_CUTOFF");
+                changeState(STATE_OPEN, "SOLENOID_CUTOFF");   // 통전 종료는 changeState 가 한다
             }
             break;
 
@@ -872,12 +954,12 @@ void setupOTA() {
 
     ArduinoOTA
         .onStart([]() {
+            // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
+            solenoidOff("OTA 시작");
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
-            digitalWrite(PIN_LED_INDICATOR, HIGH);
         })
         .onEnd([]() {
             Serial.println("\n[OTA] 업로드 완료! 보드를 재부팅합니다.");
-            digitalWrite(PIN_LED_INDICATOR, LOW);
         })
         .onProgress([](unsigned int progress, unsigned int total) {
             Serial.printf("[OTA] 진행률: %u%%\r", (progress / (total / 100)));
@@ -1023,6 +1105,8 @@ const char* stateLabel(SafeState s) {
 }
 
 void changeState(SafeState newState, const char* reason) {
+    // 통전 상태를 벗어나면 어떤 길로 바뀌든(정해진 시간·강제 잠금·리셋·경보) 솔레노이드를 먼저 끈다
+    if (newState != STATE_SOLENOID_ACTIVE) solenoidOff(reason);
     currentState = newState;
     stateTimer = millis();
 
@@ -1055,7 +1139,7 @@ void handleSerialMockInput() {
 
             case 'o': // Open (뚜껑 당김)
                 if (currentState == STATE_OPENING_WINDOW) {
-                    digitalWrite(PIN_LED_INDICATOR, HIGH); // 솔레노이드 2.5초 통전
+                    solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
                     changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
@@ -1072,8 +1156,7 @@ void handleSerialMockInput() {
                 changeState(STATE_FORCED_ENTRY, "TAMPER_DETECTED");
                 break;
 
-            case 'r': // Reset
-                digitalWrite(PIN_LED_INDICATOR, LOW);
+            case 'r': // Reset (통전 중이었으면 changeState 가 끈다)
                 changeState(STATE_LOCKED, "MANUAL_RESET");
                 break;
 
