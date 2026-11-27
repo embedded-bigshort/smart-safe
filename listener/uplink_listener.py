@@ -148,9 +148,9 @@ POWER_EVENTS = {"POWER_LOST", "POWER_RESTORED"}
 # 얼마정도 남았고 배터리는 일정시간 사용해서 버텼으면 교체를 필수 적으로 해달라는 요청의 문구로». 값은 .env 로 바꿀 수 있다.
 BATT_MAH = float(os.environ.get("BATT_MAH", "").strip() or "600")   # 비어 있으면 기본값
 #   알카라인 9V 정격 — Energizer 522 데이터시트 595~625mAh(25mA 연속 방전, 4.8V 까지)의 가운데 (2026-11-28 조회)
-BATT_USABLE = float(os.environ.get("BATT_USABLE", "").strip() or "0.8")   # 비어 있으면 기본값
-#   에이전트 판단 (임시값) — 1N4007 강하(약 0.7V)·LM2596·ESP32 3.3V 레귤레이터 여유로 배터리가 약 6V 밑이면 못 쓴다고 보고 끝 20% 를 뺌
-#   (방전 곡선과 대조 전)
+BATT_USABLE = float(os.environ.get("BATT_USABLE", "").strip() or "0.7")   # 비어 있으면 기본값
+#   정격의 70% 만 쓸 수 있다고 본다 — 사용자 2026-11-28 «좀 더 좁게 잡아서 24시간이나 28시간 정도로 잡거나 70% 수준으로 여유있게 잡는게 좋을듯?»
+#   (600mAh × 0.7 ÷ 15mA = 28시간). 처음 안 0.8 의 이유(다이오드·레귤레이터 때문에 배터리 약 6V 밑은 못 씀 — 에이전트 판단)에 여유를 더 둔 값
 BATT_AVG_MA = float(os.environ.get("BATT_AVG_MA", "").strip() or "15")   # 비어 있으면 기본값
 #   에이전트 판단 (임시값 · 미측정) — 잠든 동안 9V 쪽 평균 전류: LM2596 대기 5mA(TI SNVS124G) + ESP32 개발 보드 딥슬립 약 4~10mA
 #   (실측 사례 — 전원 LED·3.3V 레귤레이터) + LCD·지문 센서·레벨 변환기 대기(미측정). 30초마다 깨는 빨강·소리는 평균 1mA 안쪽(계산).
