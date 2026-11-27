@@ -7,14 +7,91 @@
 #include <ArduinoJson.h>       // JSON 파싱/생성
 #include <time.h>             // NTP 시간 동기화
 #include "mbedtls/md.h"       // HMAC-SHA256 디지털 서명 검증
+#include "mbedtls/pkcs5.h"    // 키패드 비밀번호 해시 (PBKDF2)
+#include <esp_system.h>       // esp_fill_random (비밀번호 소금값)
 #include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
 #include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
 #include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
+#include <Adafruit_Fingerprint.h> // AS608 지문 센서 (UART2)
+#include <Wire.h>               // I2C LCD (라이브러리 없이 PCF8574 에 직접 쓴다)
+#include "esp_sleep.h"         // 9V 비상 모드 딥슬립 (타이머·IO36 깨움)
 
 // ==========================================
-// 1. 하드웨어 핀 설정 (부품 미도착 상태: 내장 LED 사용)
+// 1. 하드웨어 핀 배정 (실물 배선 기준)
 // ==========================================
-#define PIN_LED_INDICATOR 2   // ESP32 내장 LED (솔레노이드 통전 시뮬레이션용)
+// 원본 = 볼트 구조안 «핀 배정» 표. 핀마다 전 기능 시험 스케치(v2.8)로 실물에서 확인한 값이다 (뚜껑 스위치 IO34 만 시험 실패).
+// 솔레노이드·부저 게이트에는 10kΩ 풀다운이 있어 부팅 중에도 꺼져 있다 — setup() 맨 앞에서 한 번 더 LOW 로 잡는다.
+const uint8_t PIN_SOLENOID  = 33;  // 솔레노이드 Q1(IRLZ44N) 게이트 — HIGH = 통전(걸쇠 들어감). 코일은 12V 줄에만 이어져 있다
+const uint8_t PIN_OT        = 35;  // 솔레노이드 걸쇠 신호(OT) — 입력 전용·외부 10kΩ 풀업. 0 = 걸쇠 나옴(잠김 위치) · 1 = 걸쇠 들어감
+// 뚜껑 마이크로스위치 자리 = IO34 (입력 전용·외부 10kΩ 풀업) — 실물 시험이 실패해 이 펌웨어는 읽지 않는다. 뚜껑 당김·닫음은 시리얼 o·c 흉내 그대로
+const uint8_t PIN_LCD_SDA   = 21;  // I2C 1602 LCD (PCF8574 뒷판 · 레벨 변환기 경유)
+const uint8_t PIN_LCD_SCL   = 22;
+// 지문 AS608 = UART2 (센서 TX → IO16 · 센서 RX → IO17) — 아래 «6. 지문» 의 Serial2 기본 핀
+const uint8_t KEYPAD_ROW_PINS[4] = {4, 13, 14, 18};  // 키패드 1~4번 선(행) — 입력 풀업
+const uint8_t KEYPAD_COL_PINS[4] = {19, 23, 5, 15};  // 키패드 5~8번 선(열) — 한 줄씩 LOW 로 내려 훑는다 (5·15 는 스트래핑 핀이라 훑을 때만 출력)
+const uint8_t PIN_RGB_R     = 26;  // RGB 모듈 (저항 내장 · 공통 GND) — PWM
+const uint8_t PIN_RGB_G     = 27;
+const uint8_t PIN_RGB_B     = 32;
+const uint8_t PIN_BUZZER    = 25;  // 부저 Q2(IRLZ44N) 게이트 — PWM
+const uint8_t PIN_12V_SENSE = 36;  // 12V 끊김 감지 — 10k/2.2k 분압 (입력 전용 · ADC1 · RTC 핀)
+
+// ---------- 솔레노이드 구동 (Q1) ----------
+// 상태 머신이 SOLENOID_PULSE_MS 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
+const unsigned long SOLENOID_MAX_ON_MS = 5000;  // 판매처 표기 통전 한도 10초 안쪽 (에이전트 판단)
+unsigned long solenoidOnAt = 0;    // 켠 시각 — 0 = 꺼짐
+bool otSeenRetracted = false;      // 이번 통전 동안 OT 가 0 → 1(걸쇠 들어감)로 바뀐 적이 있는가
+unsigned long otRetractedAfterMs = 0;
+int otAtSolenoidOn = -1;           // 켤 때의 OT — 이미 1 이었으면 바뀜으로는 확인할 수 없다
+int otStable = -1, otRaw = -1;     // 걸쇠 신호 OT (아래 otPoll 이 쓴다)
+unsigned long otRawSince = 0;
+
+void solenoidOn() {
+    digitalWrite(PIN_SOLENOID, HIGH);
+    solenoidOnAt = millis();
+    if (solenoidOnAt == 0) solenoidOnAt = 1;
+    otSeenRetracted = false;
+    otAtSolenoidOn = otStable;
+    Serial.printf("[솔레노이드] 통전 시작 (IO33 HIGH) — 직전 OT=%d\n", otStable);
+}
+
+// 끄면서 이번 통전에서 걸쇠가 실제로 들어갔는지(OT=1)를 남긴다 — 이미 꺼져 있었으면 아무것도 적지 않는다
+void solenoidOff(const char* why) {
+    digitalWrite(PIN_SOLENOID, LOW);
+    if (solenoidOnAt == 0) return;
+    unsigned long ms = millis() - solenoidOnAt;
+    solenoidOnAt = 0;
+    if (otSeenRetracted) {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 걸쇠 들어감 확인 (OT=1, 통전 %lu ms 뒤)\n", why, ms, otRetractedAfterMs);
+    } else if (otAtSolenoidOn == 1) {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 켜기 전부터 OT=1 이라 걸쇠가 들어갔는지 확인 못 함\n", why, ms);
+    } else {
+        Serial.printf("[솔레노이드] 통전 끝 (%s, %lu ms) — 경고: 통전 중 OT 가 1 이 안 됨, 걸쇠가 안 들어갔을 수 있음 (12V·Q1·솔레노이드 선 확인)\n", why, ms);
+    }
+}
+
+void solenoidGuard() {
+    if (solenoidOnAt != 0 && millis() - solenoidOnAt >= SOLENOID_MAX_ON_MS) solenoidOff("안전 상한");
+}
+
+// ---------- 걸쇠 신호 OT (IO35) — 바뀔 때만 기록 ----------
+const unsigned long OT_DEBOUNCE_MS = 30;  // 시험 스케치와 같은 흔들림 거르기
+
+void otPoll() {
+    int v = digitalRead(PIN_OT);
+    unsigned long now = millis();
+    if (v != otRaw) {
+        otRaw = v;
+        otRawSince = now;
+        return;
+    }
+    if (v == otStable || now - otRawSince < OT_DEBOUNCE_MS) return;
+    otStable = v;
+    if (v == 1 && solenoidOnAt != 0 && !otSeenRetracted) {
+        otSeenRetracted = true;
+        otRetractedAfterMs = now - solenoidOnAt;
+    }
+    Serial.printf("[OT] 걸쇠 %s (IO35=%d)%s\n", v ? "들어감" : "나옴 — 잠김 위치", v, solenoidOnAt != 0 ? " · 통전 중" : "");
+}
 
 // ==========================================
 // 2. 네트워크 및 보안 설정 (외부망 단일 진입점)
@@ -269,6 +346,1145 @@ void processIncomingCommand(const char* jsonStr);
 void flushPendingAndSync();
 void startNetworkServices(bool atBoot);
 const char* stateCode(SafeState s);
+
+// ==========================================
+// 5-1. LCD 상태 표시 (I2C 1602 · PCF8574 뒷판 · 라이브러리 없이)
+// ==========================================
+// 시험 스케치 v2.8 과 같은 방식이다 — PCF8574 P0 = RS · P2 = EN · P3 = 백라이트 · P4~P7 = 데이터 4비트. 실물 주소는 0x27 (2026-11-24 확인).
+// HD44780 글자 ROM 이라 한글을 못 띄운다 — 영문·숫자만 쓴다.
+// 1줄 = 금고 상태 · 2줄 = 잠깐 띄우는 안내(lcdNote), 없으면 통신 상태. 바뀐 줄만 다시 쓴다.
+// LCD 가 없거나 I2C 선이 붙잡혀 있으면 표시만 끄고 금고는 그대로 돈다.
+const uint8_t LCD_ADDR_FIRST = 0x27;              // 실물 주소 — 먼저 본다. 없으면 PCF8574(0x20~0x27)·PCF8574A(0x38~0x3F) 자리를 훑는다
+const unsigned long LCD_REFRESH_MS = 250;         // 남은 초·통신 상태를 다시 보는 간격 (바뀐 줄만 쓴다)
+const uint8_t LCD_RS = 0x01, LCD_EN = 0x04, LCD_BL = 0x08;
+uint8_t lcdAddr = 0;
+bool lcdOk = false;
+uint8_t lcdBlBit = LCD_BL;                        // 백라이트 비트 (0 = 끔)
+char lcdShown[2][17];
+char lcdNoteText[17] = "";
+unsigned long lcdNoteUntil = 0;
+unsigned long lcdLastRefresh = 0;
+
+static void lcdPulse(uint8_t d) {
+    Wire.beginTransmission(lcdAddr);
+    Wire.write(d | LCD_EN);
+    Wire.write(d & ~LCD_EN);
+    Wire.endTransmission();
+    delayMicroseconds(60);
+}
+
+static void lcdSend(uint8_t v, uint8_t rs) {
+    lcdPulse((v & 0xF0) | lcdBlBit | rs);
+    lcdPulse(((v << 4) & 0xF0) | lcdBlBit | rs);
+}
+
+static void lcdCmd(uint8_t c) {
+    lcdSend(c, 0);
+    if (c <= 0x02) delay(2);
+}
+
+// 한 줄을 16칸으로 채워 쓴다 — 지난번과 같으면 버스에 아무것도 안 보낸다
+void lcdLine(uint8_t row, const char* text) {
+    if (!lcdOk) return;
+    char pad[17];
+    snprintf(pad, sizeof(pad), "%-16s", text);
+    if (strcmp(pad, lcdShown[row]) == 0) return;
+    strcpy(lcdShown[row], pad);
+    lcdCmd(0x80 | (row ? 0x40 : 0x00));
+    for (int i = 0; i < 16; i++) lcdSend((uint8_t)pad[i], LCD_RS);
+}
+
+void lcdRefresh();
+bool keypadLcdText(char* out, size_t len);   // 6-1 키패드 — 등록 중·치는 중·제한·봉인일 때 2줄을 쓴다
+
+// 2줄에 잠깐 띄우는 안내 (지문 일치·등록 단계 등) — ms 가 지나면 통신 상태로 돌아간다
+void lcdNote(const char* text, unsigned long ms = 3000) {
+    snprintf(lcdNoteText, sizeof(lcdNoteText), "%s", text);
+    lcdNoteUntil = millis() + ms;
+    lcdRefresh();
+}
+
+static const char* lcdStateText(char* buf, size_t len) {
+    switch (currentState) {
+        case STATE_LOCKED:          return "LOCKED";
+        case STATE_OPENING_WINDOW: {
+            unsigned long elapsed = millis() - stateTimer;
+            unsigned long left = elapsed >= WINDOW_TIMEOUT_MS ? 0 : (WINDOW_TIMEOUT_MS - elapsed + 999) / 1000;
+            snprintf(buf, len, "UNLOCKED %2lus", left);
+            return buf;
+        }
+        case STATE_SOLENOID_ACTIVE: return "UNLATCHING";
+        case STATE_OPEN:            return "OPEN";
+        case STATE_CLOSING:         return "CLOSING";
+        case STATE_AJAR_WARNING:    return "LID NOT CLOSED";
+        case STATE_FORCED_ENTRY:    return "!! ALARM !!";
+    }
+    return "?";
+}
+
+static const char* lcdLinkText() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return wifiManager.getConfigPortalActive() ? "WIFI SETUP AP" : "OFFLINE (LOCAL)";
+    }
+    return mqttConnected ? "ONLINE" : "WIFI OK NO SRV";
+}
+
+// 상태가 바뀔 때(changeState)와 loop() 의 LCD_REFRESH_MS 마다 부른다
+void lcdRefresh() {
+    if (!lcdOk) return;
+    lcdLastRefresh = millis();
+    char buf[17];
+    lcdLine(0, lcdStateText(buf, sizeof(buf)));
+    if (lcdNoteUntil != 0 && (long)(millis() - lcdNoteUntil) < 0) {
+        lcdLine(1, lcdNoteText);
+    } else {
+        lcdNoteUntil = 0;
+        char kp[17];
+        lcdLine(1, keypadLcdText(kp, sizeof(kp)) ? kp : lcdLinkText());
+    }
+}
+
+void lcdTick() {
+    if (lcdOk && millis() - lcdLastRefresh >= LCD_REFRESH_MS) lcdRefresh();
+}
+
+// 부팅 때 한 번 — 선 높낮이를 먼저 보고(붙잡혀 있으면 훑지 않는다), 주소 하나가 0.2초를 넘기면 버스가 멈춘 것으로 보고 그만둔다
+// (시험 스케치 v2·v2.1 에서 3.3V 마디가 끊긴 채로 주소마다 1초씩 멈춰 부팅이 126초 걸렸던 것을 막는 장치 그대로)
+void lcdInit() {
+    pinMode(PIN_LCD_SDA, INPUT);
+    pinMode(PIN_LCD_SCL, INPUT);
+    delay(2);
+    int sda = digitalRead(PIN_LCD_SDA), scl = digitalRead(PIN_LCD_SCL);
+    if (!sda || !scl) {
+        Serial.printf("[LCD] I2C 선이 LOW 로 붙잡힘 (SDA IO21=%d · SCL IO22=%d) — LCD 를 끄고 계속합니다 (레벨 변환기 3.3V·5V 전원 확인)\n", sda, scl);
+        return;
+    }
+    Wire.begin(PIN_LCD_SDA, PIN_LCD_SCL, 100000);
+    Wire.setTimeOut(30);
+
+    uint8_t candidates[17];
+    int n = 0;
+    candidates[n++] = LCD_ADDR_FIRST;
+    for (uint8_t a = 0x20; a <= 0x27; a++) if (a != LCD_ADDR_FIRST) candidates[n++] = a;
+    for (uint8_t a = 0x38; a <= 0x3F; a++) if (a != LCD_ADDR_FIRST) candidates[n++] = a;
+    for (int i = 0; i < n; i++) {
+        unsigned long t0 = millis();
+        Wire.beginTransmission(candidates[i]);
+        uint8_t rc = Wire.endTransmission();
+        if (millis() - t0 > 200) {
+            Serial.printf("[LCD] I2C 버스 멈춤 — 0x%02X 한 번에 %lu ms 걸려 찾기를 그만둠 (LCD 끔)\n", candidates[i], millis() - t0);
+            return;
+        }
+        if (rc == 0) {
+            lcdAddr = candidates[i];
+            break;
+        }
+    }
+    if (lcdAddr == 0) {
+        Serial.println("[LCD] LCD 주소(0x20~0x27·0x38~0x3F)를 못 찾음 — LCD 없이 계속합니다");
+        return;
+    }
+
+    delay(50);
+    lcdPulse(0x30 | lcdBlBit);
+    delay(5);
+    lcdPulse(0x30 | lcdBlBit);
+    delayMicroseconds(200);
+    lcdPulse(0x30 | lcdBlBit);
+    lcdPulse(0x20 | lcdBlBit);
+    lcdCmd(0x28);  // 4비트 · 2줄
+    lcdCmd(0x0C);  // 화면 켬 · 커서 끔
+    lcdCmd(0x01);  // 지움
+    lcdCmd(0x06);  // 글자마다 오른쪽으로
+    memset(lcdShown, 0, sizeof(lcdShown));
+    lcdOk = true;
+    Serial.printf("[LCD] 0x%02X 로 켬%s\n", lcdAddr, lcdAddr == LCD_ADDR_FIRST ? "" : " (실물 주소 0x27 이 아님 — 다른 LCD 인지 확인)");
+    lcdLine(0, "SMART SAFE");
+    lcdLine(1, "BOOTING...");
+}
+
+// ==========================================
+// 5-2. 부저 · RGB 상태 알림
+// ==========================================
+// 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임), 9055 공진점 2.7kHz.
+// 색·소리 배정은 구조안에 정해진 것이 «덜 닫힘 = 띠 띠 띠 띠» 뿐이라 나머지는 모두 임시값이다 (결정 필요):
+//   RGB — 잠김 꺼짐 · 열림 유예 초록 · 통전·열림 파랑 · 닫는 중 노랑 · 덜 닫힘 노랑 깜빡임 · 경보 빨강 깜빡임 · 틀림 빨강 잠깐
+//   부저 — 키 누름 «틱» · 맞음 짧게 둘 · 틀림 길게 하나 · 제한·봉인 짧게 셋 · 덜 닫힘 짧게 넷 · 경보 0.5초 간격 반복(ALARM_BEEP_MS 동안)
+// 부저는 막고 기다리지 않는다(키 «틱» 25ms 만 예외) — loop() 의 notifyTick() 이 차례대로 켜고 끈다.
+const uint8_t  LEDC_CH_R = 0, LEDC_CH_G = 1, LEDC_CH_B = 2;
+const uint8_t  LEDC_CH_BUZZER = 6;               // 6번 = 타이머 3 — RGB(타이머 0·1)와 따로
+const uint16_t BUZZER_HZ = 2700;                 // 9055 공진점 (시험 스케치에서 가장 크게 들린 값)
+const unsigned long ALARM_BEEP_MS = 30000;       // 임시값 — 경보음을 울리는 시간 (그 뒤엔 빨강 깜빡임만)
+const unsigned long RGB_BLINK_MS  = 500;         // 임시값 — 깜빡임 반 주기
+
+static const uint16_t BEEP_OK[]   = {80, 60, 80};             // 켬·끔·켬… (ms)
+static const uint16_t BEEP_FAIL[] = {400};
+static const uint16_t BEEP_LOCK[] = {150, 100, 150, 100, 150};
+static const uint16_t BEEP_AJAR[] = {120, 120, 120, 120, 120, 120, 120};   // 띠 띠 띠 띠 (구조안 «닫힘 판정»)
+static const uint16_t BEEP_ALARM[] = {500, 500};               // 경보 — 되풀이
+
+const uint16_t* buzzSeq = NULL;
+uint8_t buzzLen = 0, buzzIdx = 0;
+bool buzzRepeat = false;
+unsigned long buzzStepAt = 0, buzzRepeatUntil = 0;
+
+uint8_t rgbShown[3] = {1, 1, 1};                 // 마지막으로 쓴 값 (바뀔 때만 다시 쓴다)
+uint8_t rgbFlashColor[3] = {0, 0, 0};
+unsigned long rgbFlashUntil = 0;
+
+static void rgbWrite(uint8_t r, uint8_t g, uint8_t b) {
+    if (rgbShown[0] == r && rgbShown[1] == g && rgbShown[2] == b) return;
+    rgbShown[0] = r;
+    rgbShown[1] = g;
+    rgbShown[2] = b;
+    ledcWrite(LEDC_CH_R, r);
+    ledcWrite(LEDC_CH_G, g);
+    ledcWrite(LEDC_CH_B, b);
+}
+
+static void buzzOff() {
+    ledcWriteTone(LEDC_CH_BUZZER, 0);
+    ledcWrite(LEDC_CH_BUZZER, 0);
+}
+
+void notifyInit() {
+    ledcSetup(LEDC_CH_R, 5000, 8);
+    ledcSetup(LEDC_CH_G, 5000, 8);
+    ledcSetup(LEDC_CH_B, 5000, 8);
+    ledcAttachPin(PIN_RGB_R, LEDC_CH_R);
+    ledcAttachPin(PIN_RGB_G, LEDC_CH_G);
+    ledcAttachPin(PIN_RGB_B, LEDC_CH_B);
+    rgbWrite(0, 0, 0);
+    ledcSetup(LEDC_CH_BUZZER, BUZZER_HZ, 10);
+    ledcAttachPin(PIN_BUZZER, LEDC_CH_BUZZER);
+    buzzOff();
+}
+
+// 소리 하나를 처음부터 (울리던 것은 끊는다). repeatMs > 0 이면 그 시간 동안 되풀이
+void buzzPlay(const uint16_t* seq, uint8_t len, unsigned long repeatMs = 0) {
+    buzzSeq = seq;
+    buzzLen = len;
+    buzzIdx = 0;
+    buzzRepeat = repeatMs > 0;
+    buzzRepeatUntil = millis() + repeatMs;
+    buzzStepAt = millis();
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+}
+
+void buzzStop() {
+    buzzSeq = NULL;
+    buzzRepeat = false;
+    buzzOff();
+}
+
+// 키를 누를 때마다 — 25ms 만 막고 바로 끈다 (울리던 패턴이 있으면 그대로 둔다)
+void buzzClick() {
+    if (buzzSeq != NULL) return;
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+    delay(25);
+    buzzOff();
+}
+
+void rgbFlash(uint8_t r, uint8_t g, uint8_t b, unsigned long ms) {
+    rgbFlashColor[0] = r;
+    rgbFlashColor[1] = g;
+    rgbFlashColor[2] = b;
+    rgbFlashUntil = millis() + ms;
+    if (rgbFlashUntil == 0) rgbFlashUntil = 1;
+}
+
+void notifyOk()   { buzzPlay(BEEP_OK, sizeof(BEEP_OK) / sizeof(BEEP_OK[0])); }
+void notifyFail() { buzzPlay(BEEP_FAIL, 1); rgbFlash(255, 0, 0, 600); }
+void notifyLock() { buzzPlay(BEEP_LOCK, sizeof(BEEP_LOCK) / sizeof(BEEP_LOCK[0])); rgbFlash(255, 0, 0, 1000); }
+
+// changeState 에서 부른다 — 경보·덜 닫힘 소리만 상태가 정하고, 색은 notifyTick 이 상태를 보고 고른다
+void notifyState(SafeState s) {
+    if (s == STATE_FORCED_ENTRY) {
+        buzzPlay(BEEP_ALARM, 2, ALARM_BEEP_MS);
+    } else if (s == STATE_AJAR_WARNING) {
+        buzzPlay(BEEP_AJAR, sizeof(BEEP_AJAR) / sizeof(BEEP_AJAR[0]));
+    } else if (buzzRepeat) {
+        buzzStop();   // 경보에서 벗어나면 경보음을 끊는다
+    }
+}
+
+// loop() 에서 부른다 — 부저 다음 칸 · 상태 색 (바뀔 때만 쓴다)
+void notifyTick() {
+    unsigned long now = millis();
+    if (buzzSeq != NULL && now - buzzStepAt >= buzzSeq[buzzIdx]) {
+        buzzStepAt = now;
+        buzzIdx++;
+        if (buzzIdx >= buzzLen) {
+            if (buzzRepeat && (long)(now - buzzRepeatUntil) < 0) {
+                buzzIdx = 0;
+            } else {
+                buzzStop();
+            }
+        }
+        if (buzzSeq != NULL) ledcWriteTone(LEDC_CH_BUZZER, (buzzIdx % 2 == 0) ? BUZZER_HZ : 0);   // 짝수 칸 = 켬
+    }
+
+    if (rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0) {
+        rgbWrite(rgbFlashColor[0], rgbFlashColor[1], rgbFlashColor[2]);
+        return;
+    }
+    rgbFlashUntil = 0;
+    bool blinkOn = (now / RGB_BLINK_MS) % 2 == 0;
+    switch (currentState) {
+        case STATE_LOCKED:          rgbWrite(0, 0, 0); break;
+        case STATE_OPENING_WINDOW:  rgbWrite(0, 255, 0); break;
+        case STATE_SOLENOID_ACTIVE:
+        case STATE_OPEN:            rgbWrite(0, 0, 255); break;
+        case STATE_CLOSING:         rgbWrite(255, 255, 0); break;
+        case STATE_AJAR_WARNING:    rgbWrite(blinkOn ? 255 : 0, blinkOn ? 255 : 0, 0); break;
+        case STATE_FORCED_ENTRY:    rgbWrite(blinkOn ? 255 : 0, 0, 0); break;
+    }
+}
+
+// 출력을 다 끈다 (OTA 시작 때)
+void notifyAllOff() {
+    buzzStop();
+    rgbFlashUntil = 0;
+    rgbWrite(0, 0, 0);
+}
+
+// ==========================================
+// 6. 지문 인식 (AS608) — 등록·인식·잠금 해제
+// ==========================================
+// 배선: 센서 TX → IO16(RX2) · 센서 RX → IO17(TX2) · 전원 3V3 (5V 금지) · GND.
+// 센서가 없거나 응답하지 않으면 지문 기능만 끈다 — 금고는 센서 없이도 돈다.
+// 지문은 LOCKED 상태에서만 읽는다. 일치하면 원격 UNLOCK 과 같은 전이(LOCKED → OPENING_WINDOW)만 하고,
+// 솔레노이드는 건드리지 않는다. 등록·삭제는 USB 시리얼 명령(e·n·X)으로만 한다.
+// 밖으로 내보내는 것은 지문 번호(id)와 신뢰도(confidence)뿐 — 템플릿은 센서 안 플래시에만 있다.
+const uint32_t      FP_BAUD            = 57600;  // AS608 기본 속도
+const unsigned long FP_POLL_MS         = 200;    // 센서를 부르는 간격
+const uint8_t       FP_MAX_FAIL        = 5;      // 연속 불일치 한도
+const unsigned long FP_LOCKOUT_MS      = 30000;  // 한도를 넘으면 지문 읽기를 멈추는 시간
+const unsigned long FP_STEP_TIMEOUT_MS = 15000;  // 등록 단계마다 기다리는 한도
+// 인식 마진 — «찍히는데 안 맞는» 일을 줄이는 손잡이 둘. 보드 앞에서 키로 바꿔 가며 재고 고른다 (구조안 «D3 인식 마진»)
+const uint8_t       FP_SECURITY_LEVEL  = 3;          // 센서 보안 단계 1~5 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3)
+const uint8_t       FP_RETRY_FRAMES    = 3;          // 한 번 대는 동안 사진을 다시 찍어 검색하는 최대 횟수 (1 = 다시 안 찍음 = 마진 없음). 불일치는 터치당 한 번만 센다
+
+Adafruit_Fingerprint finger(&Serial2);  // 코어가 이미 만든 Serial2 를 쓴다 (기본 핀 RX2=16 · TX2=17)
+Preferences fpStore;                    // NVS 이름공간 "fp" — 키 "next_id" = 다음에 매길 지문 번호 (없으면 1)
+
+bool fpAvailable = false;               // 센서가 응답했는가
+bool fpWaitLift = false;                // 한 번 판정한 손가락이 떨어질 때까지 다시 판정하지 않는다
+uint8_t fpFailCount = 0;                // 연속 불일치 횟수
+bool fpLockedOut = false;               // 연속 불일치로 읽기를 멈춘 중
+unsigned long fpLockoutUntil = 0;
+unsigned long fpLastPoll = 0;
+uint16_t fpNextId = 1;
+uint8_t fpRetryFrames = FP_RETRY_FRAMES;  // 지금 쓰는 값 — 시리얼 t 로 바꾼다 (다음 부팅 때는 위 상수로 돌아간다)
+uint8_t fpTries = 0;                    // 이번 터치에서 처리한 사진 수
+bool fpSawNoMatch = false;              // 이번 터치에서 «못 찾음» 이 있었다
+bool fpSawSearchErr = false;            // 이번 터치에서 검색 통신 오류가 있었다
+
+// 측정용 통계 — 보드 앞에서 «몇 번 대서 몇 번 맞았나» 를 바로 보려는 것 (시리얼 p 로 보고 P 로 지운다)
+struct FpStats {
+    unsigned long touches;       // 판정이 끝난 터치 수
+    unsigned long matched;       // 일치
+    unsigned long matchedRetry;  // 그중 첫 사진이 아니라 다시 찍은 사진에서 일치
+    unsigned long mismatched;    // 불일치 (터치당 한 번)
+    unsigned long featFail;      // 손가락은 댔는데 특징을 못 뽑은 터치
+    unsigned long searchErr;     // 검색 통신 오류만 있던 터치
+    unsigned long confSum;       // 일치 신뢰도 합 (평균용)
+    uint16_t confMin;
+    uint16_t confMax;
+};
+FpStats fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+
+enum FpEnrollStage { FP_ENROLL_IDLE, FP_ENROLL_WAIT1, FP_ENROLL_LIFT, FP_ENROLL_WAIT2 };
+FpEnrollStage fpEnrollStage = FP_ENROLL_IDLE;
+unsigned long fpStageStart = 0;         // 지금 등록 단계를 시작한 시각 (단계마다 FP_STEP_TIMEOUT_MS)
+unsigned long fpEnrollLastPoll = 0;
+uint16_t fpEnrollId = 0;                // 이번에 등록하는 번호
+
+// 부팅 때 센서를 확인한다 — 응답이 없으면 로그만 남기고 지문 기능을 끈다 (finger.begin() 안에서 1초 쉰다)
+void fpInit() {
+    fpStore.begin("fp", false);
+    fpNextId = fpStore.getUShort("next_id", 1);
+
+    finger.begin(FP_BAUD);
+    if (finger.verifyPassword()) {
+        uint8_t gp = finger.getParameters();
+        finger.getTemplateCount();
+        fpAvailable = true;
+        Serial.printf("[FP] 센서 연결 확인 (용량 %u, 등록 %u개)\n", finger.capacity, finger.templateCount);
+
+        // 센서 보안 단계를 상수에 맞춘다 — 다르면 쓰고 다시 읽어, 센서가 받았는지 로그로 남긴다
+        if (gp == FINGERPRINT_OK && finger.security_level != FP_SECURITY_LEVEL) {
+            uint16_t before = finger.security_level;
+            uint8_t sr = finger.setSecurityLevel(FP_SECURITY_LEVEL);
+            finger.getParameters();
+            Serial.printf("[FP] 보안 단계 %u → %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u)\n",
+                          before, FP_SECURITY_LEVEL, sr, finger.security_level);
+        }
+        Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+    } else {
+        fpAvailable = false;
+        Serial.println("[FP] 센서 응답 없음 — 지문 기능 끔");
+    }
+}
+
+// 등록을 끝낸다 — failReason 이 NULL 이면 성공. 끝난 직후 손가락이 센서에 남아 있을 수 있으니 뗄 때까지 판정하지 않는다
+void fpEnrollFinish(const char* failReason) {
+    if (failReason == NULL) {
+        fpNextId = fpEnrollId + 1;
+        fpStore.putUShort("next_id", fpNextId);
+        char detail[24];
+        snprintf(detail, sizeof(detail), "id=%u", fpEnrollId);
+        Serial.printf("[FP 등록] 완료 id=%u\n", fpEnrollId);
+        char note[17];
+        snprintf(note, sizeof(note), "FP SAVED #%u", fpEnrollId);
+        lcdNote(note);
+        notifyOk();
+        publishEvent("FP_ENROLLED", detail);
+    } else {
+        Serial.printf("[FP 등록] 실패: %s\n", failReason);
+        char note[17];
+        snprintf(note, sizeof(note), "FP FAIL %s", failReason);
+        lcdNote(note);
+        notifyFail();
+        publishEvent("FP_ENROLL_FAIL", failReason);
+    }
+    fpEnrollStage = FP_ENROLL_IDLE;
+    fpWaitLift = true;
+}
+
+// 시리얼 'e' — 등록 시작 (잠김 상태에서만)
+void fpEnrollStart() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (currentState != STATE_LOCKED) {
+        Serial.println("[FP 등록] 잠김 상태에서만 등록할 수 있습니다");
+        return;
+    }
+    if (fpNextId > finger.capacity) {
+        fpEnrollFinish("FULL");
+        return;
+    }
+    fpEnrollId = fpNextId;
+    fpEnrollStage = FP_ENROLL_WAIT1;
+    fpStageStart = millis();
+    fpEnrollLastPoll = 0;
+    Serial.printf("[FP 등록] 손가락을 올려 주세요 (id=%u)\n", fpEnrollId);
+    lcdNote("FP: PUT FINGER", FP_STEP_TIMEOUT_MS);
+}
+
+// loop() 에서 부른다 — 등록 중일 때만 단계를 한 걸음씩 진행한다 (FP_POLL_MS 간격으로 센서를 한 번만 불러 loop 를 막지 않는다)
+void fpEnrollStep() {
+    if (fpEnrollStage == FP_ENROLL_IDLE) return;
+
+    unsigned long now = millis();
+    if (now - fpStageStart >= FP_STEP_TIMEOUT_MS) {
+        fpEnrollFinish("TIMEOUT");
+        return;
+    }
+    if (now - fpEnrollLastPoll < FP_POLL_MS) return;
+    fpEnrollLastPoll = now;
+
+    uint8_t p = finger.getImage();
+    switch (fpEnrollStage) {
+        case FP_ENROLL_WAIT1:   // 첫 번째 촬영 → 특징 1번 칸
+            if (p == FINGERPRINT_OK && finger.image2Tz(1) == FINGERPRINT_OK) {
+                Serial.println("[FP 등록] 손가락을 떼 주세요");
+                lcdNote("FP: LIFT FINGER", FP_STEP_TIMEOUT_MS);
+                fpEnrollStage = FP_ENROLL_LIFT;
+                fpStageStart = now;
+            }
+            break;
+
+        case FP_ENROLL_LIFT:    // 손가락이 떨어졌는지
+            if (p == FINGERPRINT_NOFINGER) {
+                Serial.println("[FP 등록] 같은 손가락을 다시 올려 주세요");
+                lcdNote("FP: SAME AGAIN", FP_STEP_TIMEOUT_MS);
+                fpEnrollStage = FP_ENROLL_WAIT2;
+                fpStageStart = now;
+            }
+            break;
+
+        case FP_ENROLL_WAIT2:   // 두 번째 촬영 → 특징 2번 칸 → 합치기 → 저장
+            if (p == FINGERPRINT_OK) {
+                if (finger.image2Tz(2) != FINGERPRINT_OK)              fpEnrollFinish("IMAGE");
+                else if (finger.createModel() != FINGERPRINT_OK)       fpEnrollFinish("MISMATCH");
+                else if (finger.storeModel(fpEnrollId) != FINGERPRINT_OK) fpEnrollFinish("STORE");
+                else                                                   fpEnrollFinish(NULL);
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+void fpResetStats() {
+    fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+}
+
+// 한 번 대는 동안의 판정을 마무리한다 — 시도를 다 썼거나(손가락은 아직 센서 위), 시도 도중 손가락이 떨어졌을 때(fingerStillOn=false).
+// «못 찾음» 이 한 번이라도 있었으면 불일치 1회로 센다 (R4). 특징을 못 뽑았거나 통신 오류만 있었으면 횟수에 안 넣는다
+void fpTouchFinish(bool fingerStillOn) {
+    fpStats.touches++;
+    if (fpSawNoMatch) {
+        fpStats.mismatched++;
+        char detail[24];
+        fpFailCount++;
+        snprintf(detail, sizeof(detail), "fail=%u/%u", fpFailCount, FP_MAX_FAIL);
+        Serial.printf("[FP] 불일치 (%u/%u)\n", fpFailCount, FP_MAX_FAIL);
+        lcdNote("FINGER NO MATCH");
+        if (fpFailCount < FP_MAX_FAIL) notifyFail();
+        publishEvent("FP_NOMATCH", detail);
+        if (fpFailCount >= FP_MAX_FAIL) {
+            fpFailCount = 0;
+            fpLockedOut = true;
+            fpLockoutUntil = millis() + FP_LOCKOUT_MS;
+            snprintf(detail, sizeof(detail), "%lus", FP_LOCKOUT_MS / 1000);
+            Serial.printf("[FP] 연속 %u회 불일치 — %lu초 동안 지문 읽기 중지\n", FP_MAX_FAIL, FP_LOCKOUT_MS / 1000);
+            char note[17];
+            snprintf(note, sizeof(note), "FP LOCKED %lus", FP_LOCKOUT_MS / 1000);
+            lcdNote(note, FP_LOCKOUT_MS);
+            notifyLock();
+            publishEvent("FP_LOCKOUT", detail);
+        }
+    } else if (fpSawSearchErr) {
+        fpStats.searchErr++;
+    } else {
+        fpStats.featFail++;
+    }
+    fpTries = 0;
+    fpSawNoMatch = false;
+    fpSawSearchErr = false;
+    fpWaitLift = fingerStillOn;            // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
+}
+
+// loop() 에서 부른다 — 조건이 하나라도 안 맞으면 바로 돌아간다. 센서는 FP_POLL_MS 간격으로만 부른다.
+// 한 번 대는 동안 최대 fpRetryFrames 장까지 다시 찍어 검색한다 (1 이면 첫 사진에서 끝 = 마진 없음)
+void fpPoll() {
+    if (!fpAvailable) return;
+    if (fpEnrollStage != FP_ENROLL_IDLE || currentState != STATE_LOCKED) {   // 읽을 때가 아니면 터치 도중 상태도 비운다
+        fpTries = 0;
+        fpSawNoMatch = false;
+        fpSawSearchErr = false;
+        return;
+    }
+
+    unsigned long now = millis();
+    if (fpLockedOut) {
+        if ((long)(now - fpLockoutUntil) < 0) return;   // 아직 잠금 시간 안
+        fpLockedOut = false;
+        Serial.println("[FP] 읽기 재개");
+    }
+    if (now - fpLastPoll < FP_POLL_MS) return;
+    fpLastPoll = now;
+
+    uint8_t p = finger.getImage();
+    if (fpWaitLift) {                      // 판정한 손가락이 떨어질 때까지는 다시 판정하지 않는다
+        if (p == FINGERPRINT_NOFINGER) fpWaitLift = false;
+        return;
+    }
+    if (p == FINGERPRINT_NOFINGER) {       // 손가락이 없다 — 시도 도중이었다면 그 터치를 여기서 마무리한다
+        if (fpTries > 0) fpTouchFinish(false);
+        return;
+    }
+    if (p != FINGERPRINT_OK) return;       // 읽기 실패 — 로그 없이 돌아간다
+
+    fpTries++;
+    if (finger.image2Tz(1) != FINGERPRINT_OK) {   // 덜 댄 경우 — 불일치로 세지 않는다. 시도가 남았으면 다음 사진을 본다
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+        return;
+    }
+
+    p = finger.fingerFastSearch();
+    if (p == FINGERPRINT_OK) {
+        char detail[24];
+        fpStats.touches++;
+        fpStats.matched++;
+        if (fpTries > 1) fpStats.matchedRetry++;
+        fpStats.confSum += finger.confidence;
+        if (finger.confidence < fpStats.confMin) fpStats.confMin = finger.confidence;
+        if (finger.confidence > fpStats.confMax) fpStats.confMax = finger.confidence;
+        fpTries = 0;
+        fpSawNoMatch = false;
+        fpSawSearchErr = false;
+        fpFailCount = 0;
+        fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
+        snprintf(detail, sizeof(detail), "id=%u,conf=%u", finger.fingerID, finger.confidence);
+        Serial.printf("[FP] 일치 id=%u 신뢰도=%u\n", finger.fingerID, finger.confidence);
+        char note[17];
+        snprintf(note, sizeof(note), "FINGER OK #%u", finger.fingerID);
+        lcdNote(note);
+        notifyOk();
+        publishEvent("FP_MATCH", detail);
+        changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
+    } else if (p == FINGERPRINT_NOTFOUND) {
+        fpSawNoMatch = true;
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+    } else {
+        Serial.printf("[FP] 검색 실패 (코드 %u)\n", p);   // 센서 통신 오류 등 — 횟수에 넣지 않고 로그만
+        fpSawSearchErr = true;
+        if (fpTries >= fpRetryFrames) fpTouchFinish(true);
+    }
+}
+
+// 시리얼 'n' — 센서에 등록된 지문 수
+void fpCountCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (finger.getTemplateCount() == FINGERPRINT_OK) {
+        Serial.printf("[FP] 등록된 지문 %u개\n", finger.templateCount);
+    } else {
+        Serial.println("[FP] 등록된 지문 수를 읽지 못했습니다");
+    }
+}
+
+// 시리얼 'X'(대문자 — 실수 방지) — 센서 안 지문을 전부 지우고 번호를 1부터 다시 매긴다
+void fpClearCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (finger.emptyDatabase() == FINGERPRINT_OK) {
+        fpNextId = 1;
+        fpStore.putUShort("next_id", fpNextId);
+        Serial.println("[FP] 전부 삭제 완료");
+        publishEvent("FP_CLEARED", "all");
+    } else {
+        Serial.println("[FP] 전부 삭제 실패");
+    }
+}
+
+// 시리얼 'p' — 지금까지 판정한 터치의 통계 (설정을 바꾸면 자동으로 지워진다)
+void fpPrintStats() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    if (fpStats.touches == 0) {
+        Serial.printf("[FP 통계] 아직 판정한 터치 없음 · 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+        return;
+    }
+    unsigned long firstOnly = fpStats.matched - fpStats.matchedRetry;
+    Serial.printf("[FP 통계] 터치 %lu · 일치 %lu (그중 다시 찍어서 %lu) · 불일치 %lu · 특징 추출 실패 %lu · 검색 오류 %lu · 일치율 %lu%% (첫 사진만이면 %lu%%)",
+                  fpStats.touches, fpStats.matched, fpStats.matchedRetry, fpStats.mismatched,
+                  fpStats.featFail, fpStats.searchErr,
+                  fpStats.matched * 100UL / fpStats.touches, firstOnly * 100UL / fpStats.touches);
+    if (fpStats.matched > 0) {
+        Serial.printf(" · 신뢰도 최소 %u 평균 %lu 최대 %u", fpStats.confMin, fpStats.confSum / fpStats.matched, fpStats.confMax);
+    }
+    Serial.printf(" · 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+}
+
+// 시리얼 '1'~'5' — 센서 보안 단계를 바꾼다. 쓴 뒤 다시 읽어 센서가 받았는지 보인다 (다음 부팅 때는 상수 FP_SECURITY_LEVEL 로 되돌린다)
+void fpSetSecurityLevelCommand(uint8_t level) {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    uint8_t sr = finger.setSecurityLevel(level);
+    finger.getParameters();
+    Serial.printf("[FP] 보안 단계 %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u) — 통계를 지웁니다\n", level, sr, finger.security_level);
+    fpResetStats();
+}
+
+// 시리얼 't' — 터치당 시도 횟수를 1 → 3 → 5 → 1 로 돌린다 (다음 부팅 때는 상수 FP_RETRY_FRAMES 로 되돌아간다)
+void fpCycleRetryCommand() {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return;
+    }
+    fpRetryFrames = (fpRetryFrames == 1) ? 3 : (fpRetryFrames == 3 ? 5 : 1);
+    Serial.printf("[FP] 터치당 시도 %u회로 바꿈 — 통계를 지웁니다\n", fpRetryFrames);
+    fpResetStats();
+}
+
+// ==========================================
+// 6-1. 키패드 (4×4) · 비밀번호 열기
+// ==========================================
+// 스캔 = 시험 스케치 v2.8 그대로 (16키 실물 확인 2026-11-27): 행(1~4번 선) = 입력 풀업, 열(5~8번 선) = 한 줄씩 LOW, 30ms 흔들림 거르기.
+// 비밀번호 — 구조안 «사용자 관리» 결정(해시로만 저장)과 «입력 실패» 결정을 따른다:
+//  - NVS 이름공간 "pin" 에 PBKDF2-HMAC-SHA256(비번, 기기마다 무작위 소금값)만 둔다. 비번·누른 숫자는 시리얼에도 찍지 않는다(자릿수만).
+//  - 비번이 아직 없으면 키패드 열기는 꺼져 있다 (LCD «NO PIN SET»). 등록은 USB 시리얼 k 로 시작하고 숫자는 키패드로 두 번 친다
+//    — 지문 첫 등록이 USB 로만인 것과 같은 꼴. 구조안의 출고 비번 0000 · 관리자 인증 · 디스코드·웹에서 시작하는 등록은 넣지 않았다(결정 필요).
+//  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움 · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
+//  - 틀린 횟수 제한: 5·10회 5분 · 15회 30분 · 20·25회 5분 · 30회 봉인. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다.
+//    봉인은 디스코드 원격 열기로만 풀린다. 금고가 열리면(어느 방법이든) 키패드·지문 틀린 횟수는 0 이 된다.
+//  - 틀릴 때마다 디스코드로 알리는 것(구조안 결정)은 아직 없다 — 리스너가 모르는 이벤트 이름을 보내면 금고 상태로 잘못 읽어서, 서버 쪽을 먼저 고쳐야 한다.
+const char KEYPAD_MAP[4][4] = {{'1', '2', '3', 'A'}, {'4', '5', '6', 'B'}, {'7', '8', '9', 'C'}, {'*', '0', '#', 'D'}};
+const unsigned long KEY_DEBOUNCE_MS   = 30;     // 시험 스케치와 같은 값
+const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 (구조안에 자릿수 결정 없음)
+const uint8_t       PIN_MAX_LEN       = 8;      // 임시값
+const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간
+const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록 단계마다 기다리는 시간
+const uint32_t      PIN_KDF_ROUNDS    = 2000;   // 임시값 — 보드에서 «확인 N ms» 기록을 보고 고른다 (구조안: 느린 해시로 대입을 늦출 뿐, 막지는 못함)
+const uint8_t       PIN_SEAL_AT       = 30;     // 이 횟수에서 봉인 (구조안 «입력 실패»)
+#define PIN_SALT_LEN 16
+#define PIN_HASH_LEN 32
+
+Preferences pinStore;                 // 키: salt · hash · rounds · fails · lockms · sealed
+bool pinSet = false;
+uint8_t pinSalt[PIN_SALT_LEN];
+uint8_t pinHash[PIN_HASH_LEN];
+uint32_t pinRounds = PIN_KDF_ROUNDS;
+uint16_t pinFails = 0;                // 틀린 횟수 (금고가 열리면 0)
+bool pinSealed = false;               // 30회 봉인 — 디스코드 원격 열기로만 풀림
+bool pinLocked = false;               // 5분·30분 제한 중
+unsigned long pinLockUntil = 0;
+
+char keyBuf[PIN_MAX_LEN + 1];         // 지금 치고 있는 숫자 (확인·지움·시간 초과 때 0 으로 덮는다)
+uint8_t keyLen = 0;
+unsigned long keyLastAt = 0;
+int8_t keyRaw = -1, keyStable = -1;
+unsigned long keyRawSince = 0;
+
+enum PinSetupStage { PIN_SETUP_IDLE, PIN_SETUP_FIRST, PIN_SETUP_SECOND };
+PinSetupStage pinSetupStage = PIN_SETUP_IDLE;
+unsigned long pinSetupAt = 0;
+char pinSetupFirst[PIN_MAX_LEN + 1];
+
+static void keyBufClear() {
+    memset(keyBuf, 0, sizeof(keyBuf));
+    keyLen = 0;
+}
+
+// 틀린 횟수 → 제한 시간. 0 = 제한 없음 (봉인은 따로)
+static unsigned long pinLockoutFor(uint16_t fails) {
+    switch (fails) {
+        case 5: case 10: case 20: case 25: return 5UL * 60UL * 1000UL;
+        case 15:                           return 30UL * 60UL * 1000UL;
+        default:                           return 0;
+    }
+}
+
+static bool pinDerive(const char* pin, const uint8_t* salt, uint32_t rounds, uint8_t* out) {
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    int rc = mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+    if (rc == 0) {
+        rc = mbedtls_pkcs5_pbkdf2_hmac(&ctx, (const unsigned char*)pin, strlen(pin), salt, PIN_SALT_LEN, rounds, PIN_HASH_LEN, out);
+    }
+    mbedtls_md_free(&ctx);
+    return rc == 0;
+}
+
+static bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // 걸린 시간으로 어디서 틀렸는지 안 드러나게 끝까지 비교
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+void pinLoad() {
+    pinStore.begin("pin", false);
+    pinSet = pinStore.isKey("hash") && pinStore.isKey("salt") &&
+             pinStore.getBytes("hash", pinHash, PIN_HASH_LEN) == PIN_HASH_LEN &&
+             pinStore.getBytes("salt", pinSalt, PIN_SALT_LEN) == PIN_SALT_LEN;
+    pinRounds = pinStore.getUInt("rounds", PIN_KDF_ROUNDS);
+    pinFails = pinStore.getUShort("fails", 0);
+    pinSealed = pinStore.getBool("sealed", false);
+    uint32_t lockMs = pinStore.getUInt("lockms", 0);
+    if (lockMs > 0) {
+        // 재부팅 전에 얼마나 남았는지 모른다 — 처음부터 다시 센다 (전원을 뽑아 제한을 줄이지 못하게)
+        pinLocked = true;
+        pinLockUntil = millis() + lockMs;
+    }
+    Serial.printf("[키패드] 비밀번호 %s · 틀린 횟수 %u%s%s\n", pinSet ? "있음" : "없음 — 키패드 열기 꺼짐 (USB 시리얼 k 로 등록)",
+                  pinFails, pinLocked ? " · 입력 제한 중(재부팅 전부터)" : "", pinSealed ? " · 봉인 중" : "");
+}
+
+void keypadInit() {
+    for (int r = 0; r < 4; r++) pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);
+    for (int c = 0; c < 4; c++) pinMode(KEYPAD_COL_PINS[c], INPUT);
+    pinLoad();
+}
+
+static void pinFail() {
+    pinFails++;
+    pinStore.putUShort("fails", pinFails);
+    if (pinFails >= PIN_SEAL_AT) {
+        pinSealed = true;
+        pinStore.putBool("sealed", true);
+        Serial.printf("[키패드] 비밀번호 틀림 %u회 — 키패드 봉인 (디스코드 원격 열기로만 풀림)\n", pinFails);
+        lcdNote("KEYPAD SEALED", 5000);
+        notifyLock();
+        return;
+    }
+    unsigned long lock = pinLockoutFor(pinFails);
+    if (lock > 0) {
+        pinLocked = true;
+        pinLockUntil = millis() + lock;
+        pinStore.putUInt("lockms", lock);
+        Serial.printf("[키패드] 비밀번호 틀림 %u회 — %lu분 동안 입력 제한\n", pinFails, lock / 60000UL);
+        notifyLock();
+    } else {
+        Serial.printf("[키패드] 비밀번호 틀림 (%u회)\n", pinFails);
+        lcdNote("WRONG PIN");
+        notifyFail();
+    }
+}
+
+static void pinSave(const char* pin) {
+    esp_fill_random(pinSalt, PIN_SALT_LEN);
+    unsigned long t0 = millis();
+    if (!pinDerive(pin, pinSalt, PIN_KDF_ROUNDS, pinHash)) {
+        Serial.println("[비밀번호 등록] 해시 계산 실패 — 저장 안 함");
+        lcdNote("PIN SAVE FAIL");
+        notifyFail();
+        return;
+    }
+    unsigned long ms = millis() - t0;
+    pinStore.putBytes("salt", pinSalt, PIN_SALT_LEN);
+    pinStore.putBytes("hash", pinHash, PIN_HASH_LEN);
+    pinStore.putUInt("rounds", PIN_KDF_ROUNDS);
+    pinRounds = PIN_KDF_ROUNDS;
+    pinSet = true;
+    // 새 비번을 USB 로 넣었다 = 금고 앞에 관리자가 있다 — 틀린 횟수·제한·봉인을 비운다 (에이전트 판단)
+    pinFails = 0;
+    pinLocked = false;
+    pinSealed = false;
+    pinStore.putUShort("fails", 0);
+    pinStore.putUInt("lockms", 0);
+    pinStore.putBool("sealed", false);
+    Serial.printf("[비밀번호 등록] 저장 완료 (%u자리 · 해시 %u회 반복 %lu ms)\n", (unsigned)strlen(pin), PIN_KDF_ROUNDS, ms);
+    lcdNote("PIN SAVED");
+    notifyOk();
+}
+
+// 시리얼 'k' — 비밀번호 등록·바꾸기 시작 (잠김 상태에서만). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
+void pinSetupStartCommand() {
+    if (currentState != STATE_LOCKED) {
+        Serial.println("[비밀번호 등록] 잠김 상태에서만 등록할 수 있습니다");
+        return;
+    }
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    pinSetupStage = PIN_SETUP_FIRST;
+    pinSetupAt = millis();
+    Serial.printf("[비밀번호 등록] 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (%lu초 안에)%s\n", PIN_MIN_LEN, PIN_MAX_LEN,
+                  PIN_SETUP_STEP_MS / 1000, pinSet ? " — 지금 비밀번호를 바꿉니다" : "");
+    lcdRefresh();
+}
+
+// 시리얼 'K'(대문자 — 실수 방지) — 비밀번호를 지운다. 틀린 횟수·제한·봉인도 같이 지워지고 키패드 열기는 꺼진다
+void pinClearCommand() {
+    pinStore.clear();
+    pinSet = false;
+    pinFails = 0;
+    pinLocked = false;
+    pinSealed = false;
+    pinSetupStage = PIN_SETUP_IDLE;
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    Serial.println("[비밀번호] 지움 — 키패드 열기 꺼짐 (USB 시리얼 k 로 다시 등록)");
+    lcdNote("PIN CLEARED");
+}
+
+static void pinSetupSubmit() {
+    if (keyLen < PIN_MIN_LEN) {
+        Serial.printf("[비밀번호 등록] %u자리 — %u~%u자리여야 합니다. 다시 치세요\n", keyLen, PIN_MIN_LEN, PIN_MAX_LEN);
+        lcdNote("NEED 4-8 DIGITS");
+        keyBufClear();
+        pinSetupAt = millis();
+        return;
+    }
+    if (pinSetupStage == PIN_SETUP_FIRST) {
+        memcpy(pinSetupFirst, keyBuf, sizeof(pinSetupFirst));
+        keyBufClear();
+        pinSetupStage = PIN_SETUP_SECOND;
+        pinSetupAt = millis();
+        Serial.println("[비밀번호 등록] 같은 비밀번호를 한 번 더 치고 # 를 누르세요");
+        lcdRefresh();
+        return;
+    }
+    bool same = strcmp(pinSetupFirst, keyBuf) == 0;
+    pinSetupStage = PIN_SETUP_IDLE;
+    if (same) {
+        pinSave(keyBuf);
+    } else {
+        Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다 (시리얼 k 로 다시)");
+        lcdNote("PIN MISMATCH");
+        notifyFail();
+    }
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+}
+
+static void pinSubmit() {
+    unsigned long t0 = millis();
+    uint8_t h[PIN_HASH_LEN];
+    bool ok = keyLen >= PIN_MIN_LEN && pinDerive(keyBuf, pinSalt, pinRounds, h) && sameBytes(h, pinHash, PIN_HASH_LEN);
+    unsigned long ms = millis() - t0;
+    memset(h, 0, sizeof(h));
+    keyBufClear();
+    if (ok) {
+        Serial.printf("[키패드] 비밀번호 일치 (확인 %lu ms)\n", ms);
+        lcdNote("PIN OK");
+        notifyOk();
+        changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
+    } else {
+        pinFail();
+    }
+}
+
+static void keypadOnKey(char k) {
+    keyLastAt = millis();
+    bool digit = (k >= '0' && k <= '9');
+    if (k != '#') buzzClick();   // # 은 뒤따르는 맞음·틀림 소리가 대신한다
+
+    if (pinSetupStage != PIN_SETUP_IDLE) {          // 시리얼 k 로 시작한 등록 중
+        if (digit && keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
+        else if (k == '*') keyBufClear();
+        else if (k == '#') pinSetupSubmit();
+        lcdRefresh();
+        return;
+    }
+
+    if (currentState != STATE_LOCKED) return;       // 잠김 상태에서만 비번을 받는다
+    if (!digit && k != '*' && k != '#') {
+        Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
+        return;
+    }
+    if (!pinSet) {
+        if (keyLen == 0) Serial.println("[키패드] 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (USB 시리얼 k 로 등록)");
+        lcdNote("NO PIN SET");
+        return;
+    }
+    if (pinSealed || pinLocked) {
+        lcdRefresh();   // 2줄에 제한·봉인 표시 (keypadLcdText)
+        return;
+    }
+    if (digit) {
+        if (keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;   // 넘친 숫자는 버린다
+    } else if (k == '*') {
+        keyBufClear();
+    } else if (keyLen > 0) {                        // '#'
+        pinSubmit();
+    }
+    lcdRefresh();
+}
+
+static int8_t keypadScan() {
+    int8_t first = -1;
+    for (int c = 0; c < 4; c++) {
+        pinMode(KEYPAD_COL_PINS[c], OUTPUT);
+        digitalWrite(KEYPAD_COL_PINS[c], LOW);
+        delayMicroseconds(10);
+        for (int r = 0; r < 4; r++) {
+            if (first < 0 && digitalRead(KEYPAD_ROW_PINS[r]) == LOW) first = r * 4 + c;
+        }
+        pinMode(KEYPAD_COL_PINS[c], INPUT);
+    }
+    return first;
+}
+
+// loop() 에서 부른다 — 키 스캔 · 치다 만 숫자 지우기 · 등록 단계 시간 초과 · 입력 제한 풀기
+void keypadPoll() {
+    unsigned long now = millis();
+    int8_t k = keypadScan();
+    if (k != keyRaw) {
+        keyRaw = k;
+        keyRawSince = now;
+    } else if (k != keyStable && now - keyRawSince >= KEY_DEBOUNCE_MS) {
+        keyStable = k;
+        if (k >= 0) keypadOnKey(KEYPAD_MAP[k / 4][k % 4]);
+    }
+
+    if (pinSetupStage != PIN_SETUP_IDLE && now - pinSetupAt >= PIN_SETUP_STEP_MS) {
+        pinSetupStage = PIN_SETUP_IDLE;
+        keyBufClear();
+        memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+        Serial.println("[비밀번호 등록] 시간이 지나 취소했습니다 (시리얼 k 로 다시)");
+        lcdNote("PIN SETUP TIMEOUT");
+    } else if (pinSetupStage == PIN_SETUP_IDLE && keyLen > 0 &&
+               (currentState != STATE_LOCKED || now - keyLastAt >= PIN_ENTRY_IDLE_MS)) {
+        keyBufClear();
+        lcdRefresh();
+    }
+    if (pinLocked && (long)(now - pinLockUntil) >= 0) {
+        pinLocked = false;
+        pinStore.putUInt("lockms", 0);
+        Serial.printf("[키패드] 입력 제한 풀림 (틀린 횟수 %u — 계속 쌓임)\n", pinFails);
+        lcdRefresh();
+    }
+}
+
+// changeState 가 OPENING_WINDOW 로 갈 때 부른다 — 금고가 열리면 틀린 횟수는 0, 봉인은 디스코드 원격 열기일 때만 푼다
+void pinOnSafeOpened(const char* reason) {
+    bool remote = strcmp(reason, "REMOTE_VERIFIED_UNLOCK") == 0;
+    bool unseal = remote && pinSealed;
+    if (pinFails > 0 || pinLocked || unseal) {
+        Serial.printf("[키패드] 금고가 열려 틀린 횟수 %u → 0%s%s\n", pinFails, pinLocked ? " · 입력 제한 풀림" : "", unseal ? " · 봉인 풀림(원격)" : "");
+        pinFails = 0;
+        pinLocked = false;
+        pinStore.putUShort("fails", 0);
+        pinStore.putUInt("lockms", 0);
+        if (unseal) {
+            pinSealed = false;
+            pinStore.putBool("sealed", false);
+        }
+    }
+    fpFailCount = 0;   // 지문 연속 불일치 횟수도 0 (구조안 «입력 실패» — 어느 방법으로 열든)
+}
+
+// LCD 2줄 — 등록 중·치는 중·제한·봉인일 때만 키패드가 쓴다 (아니면 통신 상태)
+bool keypadLcdText(char* out, size_t len) {
+    if (pinSetupStage != PIN_SETUP_IDLE) {
+        snprintf(out, len, "%s%.*s", pinSetupStage == PIN_SETUP_FIRST ? "NEW PIN:" : "AGAIN:", keyLen, "********");
+        return true;
+    }
+    if (currentState != STATE_LOCKED) return false;
+    if (keyLen > 0) {
+        snprintf(out, len, "PIN:%.*s", keyLen, "********");
+        return true;
+    }
+    if (pinSealed) {
+        snprintf(out, len, "KEYPAD SEALED");
+        return true;
+    }
+    if (pinLocked) {
+        unsigned long left = (long)(pinLockUntil - millis()) > 0 ? (pinLockUntil - millis() + 999) / 1000 : 0;
+        snprintf(out, len, "KEY LOCK %lu:%02lu", left / 60, left % 60);
+        return true;
+    }
+    return false;
+}
+
+// ==========================================
+// 6-2. 12V 감지 (IO36) · 9V 비상 동작
+// ==========================================
+// 감지 = 시험 스케치 v2.8 과 같다 — analogReadMilliVolts 8번 평균, 1500mV 를 넘으면 12V 있음 · 800mV 밑이면 없음 (그 사이는 앞 판정 유지).
+//   10k/2.2k 분압이라 입력 전압 ≈ 읽은 값 × 5.55 (실측 2026-11-21: 2028~2045 mV ≈ 11.2V).
+// 비상 동작 — 사용자 결정 2026-11-27 «감지는 모든 전장을 비활성화 하되 최소한의 전력으로만 이용되게 부저나 RGB 의 빨간색을 잠깐씩 울리고 켜지게 하는 방식으로»
+//   · 구조안 «전원»(단전 때 솔레노이드는 포기하고 딥슬립, 통신은 «전원 끊김» 알릴 때만):
+//   12V 가 «있다가» 끊기면(V12_LOSS_CONFIRM_MS 동안 계속 없음) → 솔레노이드·부저 끔 · LCD 백라이트·RGB 끔 → Wi-Fi 가 붙어 있으면
+//   «전원 끊김»(POWER_LOST) 을 한 번 보냄 → Wi-Fi 끔 → 딥슬립. EMERGENCY_WAKE_INTERVAL_S 마다 깨어나 RGB 빨강을 잠깐 켜고 부저를 짧게
+//   한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어간다.
+//   - 부팅 때부터 12V 가 없으면(USB 만 꽂은 개발 중 · 배터리만으로 켬) 비상 모드에 들어가지 않는다 — USB 로 개발하는 동안 금고가 잠들어 버리지 않게 (에이전트 판단).
+//   - 깨움 = 타이머(보장) + IO36 ext0(12V 가 돌아오면 바로 깨우려는 것). 분압 전압 약 2.0V 가 디지털 HIGH 보장 문턱(0.75×3.3V ≈ 2.5V) 아래라
+//     ext0 는 안 깰 수 있다 — 그때는 타이머가 잡는다. 확실히 하려면 구조안 10단계대로 2.2k 자리를 2.2k+1k 로 (그러면 ADC 문턱도 다시 정해야 함).
+//   - 잠든 동안에도 LCD·지문 센서·레벨 변환기는 5V·3.3V 줄에서 전기를 먹는다 (끊을 부하 스위치가 없다 — 구조안 미해결 그대로).
+//   - 서버·리스너는 POWER_LOST 를 아직 모른다 (상태 이름으로 받아 «상태 모름» 으로 보인다). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
+const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
+const int      V12_ABSENT_MV  = 800;
+const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
+const unsigned long V12_POLL_MS          = 200;
+const unsigned long V12_LOSS_CONFIRM_MS  = 1000;    // 임시값 — 이만큼 계속 없어야 끊김으로 본다 (순간 처짐 거르기)
+const uint32_t EMERGENCY_WAKE_INTERVAL_S = 60;      // 사용자 결정 대기 (임시값) — 비상 모드에서 깨어나는 주기
+const unsigned long EMERGENCY_RED_MS     = 200;     // 사용자 결정 대기 (임시값) — 깨어날 때 RGB 빨강을 켜 두는 시간
+const unsigned long EMERGENCY_BEEP_MS    = 60;      // 사용자 결정 대기 (임시값) — 깨어날 때 부저 소리 길이
+const unsigned long POWER_LOST_LINK_WAIT_MS = 8000; // 임시값 — Wi-Fi 는 붙어 있는데 서버 연결이 끊겨 있으면 다시 붙기를 기다리는 시간
+const unsigned long POWER_LOST_ACK_WAIT_MS  = 3000; // 임시값 — 보낸 뒤 서버가 받았다는 답(PUBACK)을 기다리는 시간
+
+RTC_DATA_ATTR uint32_t emergencyWakes = 0;          // 딥슬립을 지나도 남는다 — 비상 모드에서 몇 번 깨어났나 (돌아올 때 기록)
+bool v12Present = false;
+unsigned long v12LastPoll = 0, v12LowSince = 0;
+volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
+static void buildEventJson(char* out, size_t outLen, const char* state, const char* detail);
+
+void v12AdcInit() {
+    analogReadResolution(12);
+    analogSetPinAttenuation(PIN_12V_SENSE, ADC_11db);
+}
+
+int read12mv() {
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(PIN_12V_SENSE);
+    return (int)(sum / 8);
+}
+
+void lcdBacklightOff() {
+    if (!lcdOk) return;
+    lcdBlBit = 0;
+    Wire.beginTransmission(lcdAddr);   // PCF8574 는 5V 줄에 남아 마지막 값을 잡고 있다 — 백라이트 비트를 0 으로 써 둔다
+    Wire.write(0);
+    Wire.endTransmission();
+}
+
+// 비상 표시 한 번 — RGB 빨강을 잠깐 켜고 부저를 짧게 한 번
+void emergencyIndicate() {
+    notifyInit();
+    rgbWrite(255, 0, 0);
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+    delay(EMERGENCY_BEEP_MS);
+    buzzOff();
+    if (EMERGENCY_RED_MS > EMERGENCY_BEEP_MS) delay(EMERGENCY_RED_MS - EMERGENCY_BEEP_MS);
+    rgbWrite(0, 0, 0);
+}
+
+// 돌아오지 않는다 — 다음은 깨어나 setup() 부터.
+// ext0 는 IO36 이 확실히 LOW(800mV 밑 — 디지털 LOW 보장 0.25×3.3V ≈ 0.8V 근처)일 때만 건다: 그 사이 값에서 걸면 잠들자마자 깨어나
+// 빨강·소리를 쉬지 않고 되풀이할 수 있다 (12V 가 반쯤 처진 경우). 그때는 타이머로만 깬다
+void enterEmergencySleep(int mv) {
+    digitalWrite(PIN_SOLENOID, LOW);   // 잠든 동안은 게이트 10kΩ 풀다운이 잡는다
+    esp_sleep_enable_timer_wakeup((uint64_t)EMERGENCY_WAKE_INTERVAL_S * 1000000ULL);
+    if (mv < V12_ABSENT_MV) esp_sleep_enable_ext0_wakeup(GPIO_NUM_36, 1);
+    Serial.flush();
+    esp_deep_sleep_start();
+}
+
+// 정상 동작 중 12V 끊김을 확인했을 때 — 출력 끄기 → «전원 끊김» 한 번 → Wi-Fi 끄기 → 비상 표시 → 딥슬립
+void powerLostShutdown(int mv) {
+    Serial.printf("[전원] 12V 끊김 — IO36 %d mV(입력 약 %.1fV)가 %lu ms 동안 이어짐 · 비상 모드로 들어갑니다 (상태 %s)\n",
+                  mv, mv * V12_DIVIDER / 1000.0f, V12_LOSS_CONFIRM_MS, stateCode(currentState));
+    solenoidOff("12V 끊김");
+    notifyAllOff();
+    lcdBacklightOff();
+
+    const char* result = "안 보냄 — Wi-Fi 안 붙어 있음";
+    if (WiFi.status() == WL_CONNECTED) {
+        unsigned long t0 = millis();
+        while (!mqttConnected && millis() - t0 < POWER_LOST_LINK_WAIT_MS) delay(50);
+        result = "못 보냄 — 서버 연결 안 됨";
+        if (mqttConnected && mqttClient != NULL) {
+            char detail[32], json[256];
+            snprintf(detail, sizeof(detail), "12V_LOST mv=%d", mv);
+            buildEventJson(json, sizeof(json), "POWER_LOST", detail);
+            int id = esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, json, 0, 1, 0);
+            result = "못 보냄 — 발행 실패";
+            if (id >= 0) {
+                unsigned long t1 = millis();
+                while (mqttLastAckId != id && millis() - t1 < POWER_LOST_ACK_WAIT_MS) delay(20);
+                result = (mqttLastAckId == id) ? "보냄 (서버 받음 확인)" : "보냈으나 서버 받음 확인 못 함";
+            }
+        }
+    }
+    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 빨강·소리로 알리고 다시 잡니다\n", result, (unsigned long)EMERGENCY_WAKE_INTERVAL_S);
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    emergencyWakes = 0;
+    emergencyIndicate();
+    enterEmergencySleep(mv);
+}
+
+// loop() 에서 부른다 — 12V 가 들어오고 끊기는 것만 기록 (아무 일 없는 주기 출력은 없다)
+void v12Poll() {
+    unsigned long now = millis();
+    if (now - v12LastPoll < V12_POLL_MS) return;
+    v12LastPoll = now;
+    int mv = read12mv();
+    if (mv >= V12_PRESENT_MV) {
+        if (!v12Present) {
+            v12Present = true;
+            Serial.printf("[전원] 12V 들어옴 — IO36 %d mV(입력 약 %.1fV)\n", mv, mv * V12_DIVIDER / 1000.0f);
+        }
+        v12LowSince = 0;
+        return;
+    }
+    if (mv >= V12_ABSENT_MV || !v12Present) {    // 그 사이 값은 앞 판정 유지 · 처음부터 없으면 비상 모드 아님
+        v12LowSince = 0;
+        return;
+    }
+    if (solenoidOnAt != 0) return;               // 통전하는 동안의 순간 처짐은 세지 않는다 (끝나면 다시 본다)
+    if (v12LowSince == 0) {
+        v12LowSince = now ? now : 1;
+        return;
+    }
+    if (now - v12LowSince >= V12_LOSS_CONFIRM_MS) powerLostShutdown(mv);
+}
+
 // ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
@@ -338,8 +1554,7 @@ void processIncomingCommand(const char* jsonStr) {
             Serial.println("[안내] 이미 열림 유예 또는 작업 진행 중 상태입니다.");
         }
     } else if (strcmp(cmd, "SEAL") == 0) {
-        digitalWrite(PIN_LED_INDICATOR, LOW);
-        changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");
+        changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");   // 통전 중이었으면 changeState 가 끈다
     } else if (strcmp(cmd, "STATUS") == 0) {
         // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
         publishEvent(stateCode(currentState), "STATUS_QUERY");
@@ -350,8 +1565,31 @@ void processIncomingCommand(const char* jsonStr) {
 // 8. setup() 및 loop()
 // ==========================================
 void setup() {
+    // 출력은 맨 먼저 LOW — 게이트 10kΩ 풀다운이 이미 잡고 있지만 한 번 더 (부팅 순간 솔레노이드가 열리지 않게)
+    pinMode(PIN_SOLENOID, OUTPUT);
+    digitalWrite(PIN_SOLENOID, LOW);
+    pinMode(PIN_BUZZER, OUTPUT);
+    digitalWrite(PIN_BUZZER, LOW);
+    pinMode(PIN_OT, INPUT);   // 외부 10kΩ 풀업
+
+    // [9V 비상 모드] 딥슬립에서 깨어났으면 12V 부터 본다 — 아직 없으면 Wi-Fi·LCD·지문을 켜지 않고 표시만 한 뒤 다시 잔다
+    v12AdcInit();
+    esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
+    bool wokeFromEmergency = (wake == ESP_SLEEP_WAKEUP_TIMER || wake == ESP_SLEEP_WAKEUP_EXT0);
+    int bootMv = read12mv();
+    if (wokeFromEmergency && bootMv < V12_PRESENT_MV) {
+        emergencyWakes++;
+        emergencyIndicate();
+        enterEmergencySleep(bootMv);
+    }
+
     Serial.begin(115200);
     delay(1000);
+    if (wokeFromEmergency) {
+        Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s)\n",
+                      (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머");
+        emergencyWakes = 0;
+    }
 
     // [하드웨어 식별] eFuse 공장 MAC 읽기 및 DSN / 동적 KDF 서명키 초기화
     initDeviceIdentity();
@@ -367,10 +1605,30 @@ void setup() {
     Serial.println(" 'f': 무단 개방 (강제 개방 경보)");
     Serial.println(" 'r': 리셋 (초기 잠김 상태)");
     Serial.println(" 'w': Wi-Fi 설정 초기화 (웹 설정 포털 모드)");
+    Serial.println(" 'e': 지문 등록 시작 (잠김 상태에서만)");
+    Serial.println(" 'n': 등록된 지문 개수");
+    Serial.println(" 'X': 지문 전부 삭제 (대문자)");
+    Serial.println(" '1'~'5': 지문 센서 보안 단계 (낮을수록 너그러움)");
+    Serial.println(" 't': 터치당 시도 횟수 바꾸기 (1→3→5)");
+    Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
+    Serial.println(" 'k': 비밀번호 등록·바꾸기 (잠김 상태에서만 — 숫자는 키패드로 두 번)");
+    Serial.println(" 'K': 비밀번호 지우기 (대문자 — 키패드 열기 꺼짐)");
     Serial.println("==================================================\n");
 
-    pinMode(PIN_LED_INDICATOR, OUTPUT);
-    digitalWrite(PIN_LED_INDICATOR, LOW);
+    otStable = otRaw = digitalRead(PIN_OT);
+    otRawSince = millis();
+    Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
+
+    // [전원] 처음 12V — 부팅 때부터 없으면 비상 모드는 12V 가 한 번 들어온 뒤에만 (USB 개발 중 잠들지 않게)
+    v12Present = bootMv >= V12_PRESENT_MV;
+    Serial.printf("[전원] 처음 12V 감지 — IO36 %d mV(입력 약 %.1fV) · %s\n", bootMv, bootMv * V12_DIVIDER / 1000.0f,
+                  v12Present ? "12V 있음" : "12V 없음 (솔레노이드는 움직이지 않음 · 12V 가 들어온 뒤 끊겨야 비상 모드)");
+
+    // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
+    lcdInit();
+
+    // [부저·RGB] LEDC 채널 잡기 — 둘 다 끈 채로 시작
+    notifyInit();
 
     // [경보 유지] 재부팅(전원 끊김) 전에 강제 개방 경보가 풀리지 않았으면 경보 상태로 다시 시작한다
     // — 전원을 끊었다 켜는 것만으로 경보가 지워지지 않게 하려는 것. 잠김(LOCKED)으로 돌아가면 풀린다.
@@ -379,8 +1637,17 @@ void setup() {
         currentState = STATE_FORCED_ENTRY;
         stateTimer = millis();
         Serial.println("[경보 유지] 재부팅 전 강제 개방 경보가 풀리지 않았습니다 — 경보 상태로 시작합니다");
+        notifyState(STATE_FORCED_ENTRY);
         publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
     }
+
+    // [지문] 센서 확인 — 응답이 없어도 부팅은 그대로 가고 지문 기능만 꺼진다
+    fpInit();
+
+    // [키패드] 핀 설정 · 저장된 비밀번호와 틀린 횟수 읽기
+    keypadInit();
+
+    lcdLine(1, "WIFI CONNECT...");   // 저장된 Wi-Fi 시도는 최대 10초 — 그동안 멈춰 보이지 않게
 
     // 1. WiFiManager 로 Wi-Fi 연결 — 실패해도 재부팅하지 않는다 (금고는 통신과 무관하게 동작해야 한다)
     //    붙지 않으면 설정 포털을 뒤에서 열어 두고, loop() 가 저장된 Wi-Fi 를 주기적으로 다시 시도한다
@@ -390,6 +1657,8 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         startNetworkServices(true);
     }
+
+    lcdRefresh();   // 부팅 안내를 지우고 지금 상태로
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
     while (Serial.available() > 0) {
@@ -433,6 +1702,26 @@ void loop() {
     // 2. 시리얼 가상 테스트 명령어 입력 처리
     handleSerialMockInput();
 
+    // 3. 지문 — 등록 단계 진행, 잠김 상태에서 인식 (센서가 없으면 둘 다 바로 돌아간다)
+    fpEnrollStep();
+    fpPoll();
+
+    // 3-0. 키패드 — 비밀번호 입력·등록 (잠김 상태에서만 열기)
+    keypadPoll();
+
+    // 3-0-1. 12V 감지 — 있다가 끊기면 비상 모드(딥슬립)로 들어가고 돌아오지 않는다
+    v12Poll();
+
+    // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
+    otPoll();
+    solenoidGuard();
+
+    // 3-2. LCD — 남은 초·통신 상태 (바뀐 줄만 쓴다)
+    lcdTick();
+
+    // 3-3. 부저 다음 칸 · RGB 상태 색
+    notifyTick();
+
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
 
@@ -445,8 +1734,7 @@ void loop() {
 
         case STATE_SOLENOID_ACTIVE:
             if (now - stateTimer >= SOLENOID_PULSE_MS) {
-                digitalWrite(PIN_LED_INDICATOR, LOW); // 통전 종료
-                changeState(STATE_OPEN, "SOLENOID_CUTOFF");
+                changeState(STATE_OPEN, "SOLENOID_CUTOFF");   // 통전 종료는 changeState 가 한다
             }
             break;
 
@@ -524,12 +1812,14 @@ void setupOTA() {
 
     ArduinoOTA
         .onStart([]() {
+            // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
+            solenoidOff("OTA 시작");
+            notifyAllOff();
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
-            digitalWrite(PIN_LED_INDICATOR, HIGH);
+            lcdNote("OTA UPDATING...", 120000);
         })
         .onEnd([]() {
             Serial.println("\n[OTA] 업로드 완료! 보드를 재부팅합니다.");
-            digitalWrite(PIN_LED_INDICATOR, LOW);
         })
         .onProgress([](unsigned int progress, unsigned int total) {
             Serial.printf("[OTA] 진행률: %u%%\r", (progress / (total / 100)));
@@ -583,6 +1873,7 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
 
         case MQTT_EVENT_PUBLISHED:
             Serial.printf("[MQTT] MQTT_EVENT_PUBLISHED, msg_id=%d\n", event->msg_id);
+            mqttLastAckId = event->msg_id;
             break;
 
         case MQTT_EVENT_DATA: {
@@ -675,6 +1966,9 @@ const char* stateLabel(SafeState s) {
 }
 
 void changeState(SafeState newState, const char* reason) {
+    // 통전 상태를 벗어나면 어떤 길로 바뀌든(정해진 시간·강제 잠금·리셋·경보) 솔레노이드를 먼저 끈다
+    if (newState != STATE_SOLENOID_ACTIVE) solenoidOff(reason);
+    if (newState == STATE_OPENING_WINDOW) pinOnSafeOpened(reason);
     currentState = newState;
     stateTimer = millis();
 
@@ -687,6 +1981,8 @@ void changeState(SafeState newState, const char* reason) {
     }
 
     Serial.printf("[FSM 전이] -> %s (이유: %s)\n", stateLabel(newState), reason);
+    lcdRefresh();
+    notifyState(newState);
     publishEvent(stateCode(newState), reason);
 }
 
@@ -707,7 +2003,7 @@ void handleSerialMockInput() {
 
             case 'o': // Open (뚜껑 당김)
                 if (currentState == STATE_OPENING_WINDOW) {
-                    digitalWrite(PIN_LED_INDICATOR, HIGH); // 솔레노이드 2.5초 통전
+                    solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
                     changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
@@ -724,8 +2020,7 @@ void handleSerialMockInput() {
                 changeState(STATE_FORCED_ENTRY, "TAMPER_DETECTED");
                 break;
 
-            case 'r': // Reset
-                digitalWrite(PIN_LED_INDICATOR, LOW);
+            case 'r': // Reset (통전 중이었으면 changeState 가 끈다)
                 changeState(STATE_LOCKED, "MANUAL_RESET");
                 break;
 
@@ -737,6 +2032,43 @@ void handleSerialMockInput() {
                 }
                 delay(1000);
                 ESP.restart();
+                break;
+
+            case 'e': // 지문 등록 시작 (잠김 상태에서만)
+                fpEnrollStart();
+                break;
+
+            case 'n': // 센서에 등록된 지문 개수
+                fpCountCommand();
+                break;
+
+            case 'X': // 지문 전부 삭제 (대문자만 — 실수 방지)
+                fpClearCommand();
+                break;
+
+            case '1': case '2': case '3': case '4': case '5': // 지문 센서 보안 단계
+                fpSetSecurityLevelCommand(ch - '0');
+                break;
+
+            case 't': // 터치당 시도 횟수 바꾸기 (1 → 3 → 5)
+                fpCycleRetryCommand();
+                break;
+
+            case 'p': // 지문 통계 보기
+                fpPrintStats();
+                break;
+
+            case 'P': // 지문 통계 지우기 (대문자만)
+                fpResetStats();
+                Serial.println("[FP] 통계를 지웠습니다");
+                break;
+
+            case 'k': // 비밀번호 등록·바꾸기 시작 (잠김 상태에서만 — 숫자는 키패드로)
+                pinSetupStartCommand();
+                break;
+
+            case 'K': // 비밀번호 지우기 (대문자만 — 실수 방지)
+                pinClearCommand();
                 break;
 
             default:
