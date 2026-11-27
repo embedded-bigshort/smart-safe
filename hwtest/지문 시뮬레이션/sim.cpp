@@ -102,6 +102,11 @@ void changeState(SafeState s, const char* reason) {
     g_log.push_back(std::string("[FSM 전이] -> ") + (s == STATE_OPENING_WINDOW ? "OPENING_WINDOW" : "OTHER") + " (이유: " + reason + ")");
 }
 void publishEvent(const char* t, const char* d) { g_events.push_back({t, d}); }
+// 통합 펌웨어의 LCD·소리 알림 — 지문 판정 논리와 상관없어 빈 껍데기로 둔다 (5-1·5-2 절)
+void lcdNote(const char*, unsigned long = 3000) {}
+void notifyOk() {}
+void notifyFail() {}
+void notifyLock() {}
 
 // ---------- 실제 소스 블록 ----------
 #include "fp_block.inc"
