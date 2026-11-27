@@ -352,7 +352,7 @@ const char* stateCode(SafeState s);
 // ==========================================
 // 시험 스케치 v2.8 과 같은 방식이다 — PCF8574 P0 = RS · P2 = EN · P3 = 백라이트 · P4~P7 = 데이터 4비트. 실물 주소는 0x27 (2026-11-24 확인).
 // HD44780 글자 ROM 이라 한글을 못 띄운다 — 영문·숫자만 쓴다.
-// 1줄 = 금고 상태 · 2줄 = 잠깐 띄우는 안내(lcdNote), 없으면 통신 상태. 바뀐 줄만 다시 쓴다.
+// 1줄 = 금고 상태(관리자 메뉴 중엔 메뉴 제목) · 2줄 = 잠깐 띄우는 안내(lcdNote), 없으면 키패드·통신 상태. 바뀐 줄만 다시 쓴다.
 // LCD 가 없거나 I2C 선이 붙잡혀 있으면 표시만 끄고 금고는 그대로 돈다.
 const uint8_t LCD_ADDR_FIRST = 0x27;              // 실물 주소 — 먼저 본다. 없으면 PCF8574(0x20~0x27)·PCF8574A(0x38~0x3F) 자리를 훑는다
 const unsigned long LCD_REFRESH_MS = 250;         // 남은 초·통신 상태를 다시 보는 간격 (바뀐 줄만 쓴다)
@@ -395,7 +395,8 @@ void lcdLine(uint8_t row, const char* text) {
 }
 
 void lcdRefresh();
-bool keypadLcdText(char* out, size_t len);   // 6-1 키패드 — 등록 중·치는 중·제한·봉인일 때 2줄을 쓴다
+bool keypadLcdText(char* out, size_t len);   // 6-1 키패드 — 메뉴·등록 중·치는 중·제한·봉인일 때 2줄을 쓴다
+bool keypadLcdTitle(char* out, size_t len);  // 6-1 키패드 — 관리자 메뉴·새 비번 단계일 때 1줄을 쓴다
 
 // 2줄에 잠깐 띄우는 안내 (지문 일치·등록 단계 등) — ms 가 지나면 통신 상태로 돌아간다
 void lcdNote(const char* text, unsigned long ms = 3000) {
@@ -433,8 +434,8 @@ static const char* lcdLinkText() {
 void lcdRefresh() {
     if (!lcdOk) return;
     lcdLastRefresh = millis();
-    char buf[17];
-    lcdLine(0, lcdStateText(buf, sizeof(buf)));
+    char buf[17], title[17];
+    lcdLine(0, keypadLcdTitle(title, sizeof(title)) ? title : lcdStateText(buf, sizeof(buf)));
     if (lcdNoteUntil != 0 && (long)(millis() - lcdNoteUntil) < 0) {
         lcdLine(1, lcdNoteText);
     } else {
@@ -654,7 +655,7 @@ void notifyAllOff() {
 // 배선: 센서 TX → IO16(RX2) · 센서 RX → IO17(TX2) · 전원 3V3 (5V 금지) · GND.
 // 센서가 없거나 응답하지 않으면 지문 기능만 끈다 — 금고는 센서 없이도 돈다.
 // 지문은 LOCKED 상태에서만 읽는다. 일치하면 원격 UNLOCK 과 같은 전이(LOCKED → OPENING_WINDOW)만 하고,
-// 솔레노이드는 건드리지 않는다. 등록·삭제는 USB 시리얼 명령(e·n·X)으로만 한다.
+// 솔레노이드는 건드리지 않는다. 등록·삭제는 USB 시리얼 명령(e·n·X — 개발용)과 금고 안 관리자 메뉴(6-1 — 키패드 * 2초 → 관리자 비번 → 1 등록 · 2 번호로 지우기)로 한다.
 // 밖으로 내보내는 것은 지문 번호(id)와 신뢰도(confidence)뿐 — 템플릿은 센서 안 플래시에만 있다.
 const uint32_t      FP_BAUD            = 57600;  // AS608 기본 속도
 const unsigned long FP_POLL_MS         = 200;    // 센서를 부르는 간격
@@ -942,6 +943,29 @@ void fpCountCommand() {
     }
 }
 
+// 관리자 메뉴 2 — 지문 한 개 지우기. 이벤트는 구조안 «서버↔금고 지문 메시지 규격» 의 FP_DELETED (원래 비어 있던 번호도 센서가 OK 면 지운 것으로 본다).
+// 번호는 다시 쓰지 않는다 — 다음 등록은 계속 next_id 부터 (지운 자리는 «전부 삭제» 때 비워진다)
+bool fpDeleteOne(uint16_t id) {
+    if (!fpAvailable) {
+        Serial.println("[FP] 센서가 없어 실행하지 않음");
+        return false;
+    }
+    if (id < 1 || id > finger.capacity) {
+        Serial.printf("[FP] %u번은 지울 수 없는 번호 (1~%u)\n", id, finger.capacity);
+        return false;
+    }
+    uint8_t r = finger.deleteModel(id);
+    if (r != FINGERPRINT_OK) {
+        Serial.printf("[FP] %u번 삭제 실패 (코드 %u)\n", id, r);
+        return false;
+    }
+    char detail[16];
+    snprintf(detail, sizeof(detail), "id=%u", id);
+    Serial.printf("[FP] %u번 삭제 완료\n", id);
+    publishEvent("FP_DELETED", detail);
+    return true;
+}
+
 // 시리얼 'X'(대문자 — 실수 방지) — 센서 안 지문을 전부 지우고 번호를 1부터 다시 매긴다
 void fpClearCommand() {
     if (!fpAvailable) {
@@ -1011,9 +1035,11 @@ void fpCycleRetryCommand() {
 //    NVS 이름공간 "pin" 의 키 acc0~ 에 계정마다 PBKDF2-HMAC-SHA256(비번, 계정마다 무작위 소금값)만 둔다. 비번·누른 숫자는 시리얼에도 찍지 않는다(자릿수만).
 //  - 첫 부팅(관리자 계정이 없을 때) 관리자를 출고 비번 0000 으로 만든다 (사용자 2026-11-27 «넣고 어드민 계정히나 만들어둬» · 구조안 ⓔ).
 //    출고 비번인 동안 관리자 비번으로는 금고가 열리지 않는다 — 0000 은 누구나 아는 값이라서 (구조안 ⓔ «첫 로그인 때 반드시 바꾸게 한다»).
-//  - 키패드 열기 = 사용자 비번 또는 바꾼 관리자 비번. 열 수 있는 비번이 하나도 없으면 꺼져 있다 (LCD «NO PIN SET»).
+//  - 키패드 열기 = 사용자 비번 또는 바꾼 관리자 비번. 열 수 있는 비번이 하나도 없으면 꺼져 있다 (LCD «NO PIN: HOLD *»).
+//  - 비번·지문 등록·지우기는 금고 안 관리자 메뉴(* 2초 → 관리자 비번 → 번호 메뉴 — 아래 «관리자 메뉴» 주석)에서 한다 (사용자 2026-11-27
+//    «원격지문 등록은 보류하고 일단 임베디드 하드웨어 안에서 가능하게끔 만들고 나중에 추가 하는걸로»). 디스코드에서 시작하는 등록은 아직 없다.
 //    USB 시리얼 k = 사용자 비번 추가(숫자는 키패드로 두 번) · K = 출고 상태로(사용자 비번 전부 지움 · 관리자 0000) — 둘 다 개발용.
-//  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움 · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
+//  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움(2초 누르면 관리자 메뉴) · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
 //  - 틀린 횟수 제한: 5·10회 5분 · 15회 30분 · 20·25회 5분 · 30회 봉인. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다.
 //    봉인은 디스코드 원격 열기로만 풀린다. 금고가 열리면(어느 방법이든) 키패드·지문 틀린 횟수는 0 이 된다.
 //  - 틀릴 때마다 디스코드로 알리는 것(구조안 결정)은 아직 없다 — 리스너가 모르는 이벤트 이름을 보내면 금고 상태로 잘못 읽어서, 서버 쪽을 먼저 고쳐야 한다.
@@ -1024,7 +1050,8 @@ const unsigned long KEY_DEBOUNCE_MS   = 30;     // 시험 스케치와 같은 �
 const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 — 최종 시연 전 팀 안에서 확인 (구조안에 자릿수 결정 없음)
 const uint8_t       PIN_MAX_LEN       = 8;      // 임시값 — 최종 시연 전 팀 안에서 확인
 const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간 (최종 시연 전 팀 안에서 확인)
-const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록 단계마다 기다리는 시간 (최종 시연 전 팀 안에서 확인)
+const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록·관리자 메뉴 단계마다 키를 기다리는 시간 (최종 시연 전 팀 안에서 확인)
+const unsigned long ADMIN_HOLD_MS     = 2000;   // 임시값 — * 를 이만큼 누르고 있으면 관리자 비번 입력으로 (최종 시연 전 팀 안에서 확인)
 const uint32_t      PIN_KDF_ROUNDS    = 2000;   // 임시값 — 보드에서 «확인 N ms» 기록을 보고 고른다 (구조안: 느린 해시로 대입을 늦출 뿐, 막지는 못함)
 const uint8_t       PIN_SEAL_AT       = 30;     // 이 횟수에서 봉인 (구조안 «입력 실패»)
 const char          PIN_FACTORY[]     = "0000"; // 출고 관리자 비번 (구조안 ⓔ · 사용자 지시 2026-11-27) — 이것도 해시로만 저장된다
@@ -1057,10 +1084,25 @@ unsigned long keyLastAt = 0;
 int8_t keyRaw = -1, keyStable = -1;
 unsigned long keyRawSince = 0;
 
-enum PinSetupStage { PIN_SETUP_IDLE, PIN_SETUP_FIRST, PIN_SETUP_SECOND };
-PinSetupStage pinSetupStage = PIN_SETUP_IDLE;
-unsigned long pinSetupAt = 0;
+unsigned long keyDownAt = 0;          // 지금 누르고 있는 키를 누른 시각 (* 길게)
+bool keyHoldDone = false;
+
+// 키패드 단계 — 평소(비번 열기) 말고는 전부 금고 앞의 관리자가 쓰는 단계다 (시리얼 k 의 새 비번만 USB 에서 시작)
+enum KeyMode {
+    KM_NORMAL,        // 잠김 상태에서 비번 열기
+    KM_ADMIN_AUTH,    // * 길게 → 관리자 비번
+    KM_MENU,          // 번호 메뉴
+    KM_PIN_FIRST,     // 새 비번 첫 번째 (관리자 바꾸기 · 사용자 추가 · 시리얼 k)
+    KM_PIN_SECOND,    // 새 비번 한 번 더
+    KM_FP_DEL,        // 지울 지문 번호
+    KM_PIN_DEL,       // 지울 사용자 비번 번호
+    KM_FP_ENROLL      // 지문 등록 중 (6 의 fpEnrollStep 이 진행 — 끝나면 메뉴로)
+};
+KeyMode keyMode = KM_NORMAL;
+unsigned long keyModeAt = 0;          // 이 단계에서 마지막으로 키를 누른 시각 (PIN_SETUP_STEP_MS 동안 안 누르면 닫는다)
 uint8_t pinTarget = 0;                // 새 비번을 걸 계정 번호
+bool keyModeFromMenu = false;         // 새 비번 단계가 끝나면 메뉴로 돌아가나 (시리얼 k 로 시작했으면 아니다)
+bool pinForcedChange = false;         // 출고 비번으로 들어와 관리자 비번을 바꾸는 중 — 바꿔야 메뉴가 열린다
 char pinSetupFirst[PIN_MAX_LEN + 1];
 
 static void keyBufClear() {
@@ -1263,11 +1305,11 @@ static bool pinSaveNew(uint8_t slot, const char* pin) {
     pinStore.putUShort("fails", 0);
     pinStore.putUInt("lockms", 0);
     pinStore.putBool("sealed", false);
-    char who[16];
+    char who[24];
     if (slot == 0) snprintf(who, sizeof(who), "관리자");
     else snprintf(who, sizeof(who), "사용자 %u번", (unsigned)slot);
     Serial.printf("[비밀번호 등록] %s 비번 저장 완료 (%u자리 · 해시 %u회 반복 %ld ms)\n", who, (unsigned)strlen(pin), (unsigned)PIN_KDF_ROUNDS, ms);
-    char note[17];
+    char note[24];   // LCD 에는 앞 16자만 (lcdNote 가 자른다)
     if (slot == 0) snprintf(note, sizeof(note), "ADMIN PIN SAVED");
     else snprintf(note, sizeof(note), "PIN SAVED #%u", (unsigned)slot);
     lcdNote(note);
@@ -1275,48 +1317,94 @@ static bool pinSaveNew(uint8_t slot, const char* pin) {
     return true;
 }
 
-// 새 비번 두 번 치기를 시작한다 — slot 0 = 관리자 비번 바꾸기 · 1~ = 사용자 비번
-static void pinSetupBegin(uint8_t slot) {
+static void keypadModeSet(KeyMode m) {
+    keyMode = m;
+    keyModeAt = millis();
     keyBufClear();
-    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
-    pinTarget = slot;
-    pinSetupStage = PIN_SETUP_FIRST;
-    pinSetupAt = millis();
     lcdRefresh();
 }
 
-static void pinSetupEnd() {
-    pinSetupStage = PIN_SETUP_IDLE;
+// 관리자 메뉴·새 비번 단계를 닫고 평소 비번 열기로 돌아간다 — 이유는 시리얼에, note 가 있으면 LCD 2줄에
+static void keypadModeClose(const char* why, const char* note) {
+    keyMode = KM_NORMAL;
+    pinForcedChange = false;
+    keyModeFromMenu = false;
     keyBufClear();
     memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    Serial.printf("[관리자] %s\n", why);
+    if (note) lcdNote(note);
+    else lcdRefresh();
 }
 
-// 시리얼 'k' — 빈 칸에 사용자 비번 추가 (잠김 상태에서만 · 개발용). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
+static void adminMenuShow() {
+    keypadModeSet(KM_MENU);
+    Serial.println("[관리자] 관리자 메뉴 — 1 지문 등록 · 2 지문 지우기 · 3 사용자 비번 추가 · 4 사용자 비번 지우기 · 0 관리자 비번 바꾸기 · * 나가기");
+}
+
+// 새 비번 두 번 치기를 시작한다 — slot 0 = 관리자 비번 바꾸기 · 1~ = 사용자 비번. fromMenu = 끝나면 관리자 메뉴로 돌아간다
+static void pinSetupBegin(uint8_t slot, bool fromMenu) {
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    pinTarget = slot;
+    keyModeFromMenu = fromMenu;
+    keypadModeSet(KM_PIN_FIRST);
+}
+
+// 새 비번 단계를 끝낸다 — 출고 비번으로 들어와 바꾸는 중이었으면 바꿨을 때만 메뉴를 연다
+static void pinSetupEnd(bool saved) {
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    if (pinForcedChange) {
+        if (saved) {
+            pinForcedChange = false;
+            keyModeFromMenu = false;
+            adminMenuShow();
+        } else {
+            keypadModeClose("출고 비번을 바꾸지 않아 관리자 메뉴를 열지 않았습니다", NULL);
+        }
+        return;
+    }
+    if (keyModeFromMenu) {
+        keyModeFromMenu = false;
+        keypadModeSet(KM_MENU);
+    } else {
+        keyMode = KM_NORMAL;   // 시리얼 k 로 시작한 것
+        lcdRefresh();
+    }
+}
+
+// 시리얼 'k' — 빈 칸에 사용자 비번 추가 (잠김 상태에서만 · 개발용 — USB 를 꽂을 수 있는 사람 = 관리자로 본다).
+// 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
 void pinSetupStartCommand() {
     if (currentState != STATE_LOCKED) {
         Serial.println("[비밀번호 등록] 잠김 상태에서만 등록할 수 있습니다");
         return;
     }
+    if (keyMode != KM_NORMAL) {
+        Serial.println("[비밀번호 등록] 키패드 관리자 메뉴·등록이 열려 있어 실행하지 않음");
+        return;
+    }
     int slot = pinFreeUserSlot();
     if (slot < 0) {
-        Serial.printf("[비밀번호 등록] 사용자 비번 칸(%u개)이 다 찼습니다 — 시리얼 K 로 출고 상태로 되돌린 뒤 다시\n", (unsigned)PIN_USER_MAX);
+        Serial.printf("[비밀번호 등록] 사용자 비번 칸(%u개)이 다 찼습니다 — 관리자 메뉴 4 로 지운 뒤 다시\n", (unsigned)PIN_USER_MAX);
         lcdNote("PIN FULL");
         notifyFail();
         return;
     }
-    pinSetupBegin((uint8_t)slot);
-    Serial.printf("[비밀번호 등록] 사용자 %d번 — 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (%lu초 안에)\n", slot, PIN_MIN_LEN, PIN_MAX_LEN,
+    pinSetupBegin((uint8_t)slot, false);
+    Serial.printf("[비밀번호 등록] 사용자 %d번 — 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (손 떼고 %lu초 지나면 취소)\n", slot, PIN_MIN_LEN, PIN_MAX_LEN,
                   PIN_SETUP_STEP_MS / 1000);
 }
 
 // 시리얼 'K'(대문자 — 실수 방지) — 출고 상태로: 사용자 비번 전부 지움 · 관리자 비번 0000 · 틀린 횟수·제한·봉인도 지움 (개발용)
 void pinClearCommand() {
+    if (keyMode != KM_NORMAL) keypadModeClose("시리얼 K — 열려 있던 관리자 메뉴·등록을 닫았습니다", NULL);
     pinStore.clear();
     memset(pinAcc, 0, sizeof(pinAcc));
     pinFails = 0;
     pinLocked = false;
     pinSealed = false;
-    pinSetupEnd();
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
     Serial.println("[비밀번호] 출고 상태로 되돌림 — 사용자 비번 전부 지움 · 틀린 횟수·제한·봉인 지움");
     pinMakeFactoryAdmin();
     lcdNote("PINS RESET");
@@ -1327,18 +1415,15 @@ static void pinSetupSubmit() {
         Serial.printf("[비밀번호 등록] %u자리 — %u~%u자리여야 합니다. 다시 치세요\n", keyLen, PIN_MIN_LEN, PIN_MAX_LEN);
         lcdNote("NEED 4-8 DIGITS");
         keyBufClear();
-        pinSetupAt = millis();
         return;
     }
-    if (pinSetupStage == PIN_SETUP_FIRST) {
+    if (keyMode == KM_PIN_FIRST) {
         memcpy(pinSetupFirst, keyBuf, sizeof(pinSetupFirst));
-        keyBufClear();
-        pinSetupStage = PIN_SETUP_SECOND;
-        pinSetupAt = millis();
+        keypadModeSet(KM_PIN_SECOND);
         Serial.println("[비밀번호 등록] 같은 비밀번호를 한 번 더 치고 # 를 누르세요");
-        lcdRefresh();
         return;
     }
+    bool saved = false;
     if (strcmp(pinSetupFirst, keyBuf) != 0) {
         Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다");
         lcdNote("PIN MISMATCH");
@@ -1354,10 +1439,10 @@ static void pinSetupSubmit() {
             lcdNote("PIN IN USE");
             notifyFail();
         } else {
-            pinSaveNew(pinTarget, keyBuf);
+            saved = pinSaveNew(pinTarget, keyBuf);
         }
     }
-    pinSetupEnd();
+    pinSetupEnd(saved);
 }
 
 static void pinSubmit() {
@@ -1366,7 +1451,7 @@ static void pinSubmit() {
     keyBufClear();
     if (who >= 0 && pinAcc[who].factory) {
         // 출고 비번(0000)은 누구나 아는 값이라 열지 않는다 — 틀린 횟수에도 넣지 않는다
-        Serial.printf("[키패드] 관리자 출고 비번이라 열지 않습니다 — 관리자 비번을 바꾼 뒤에 열 수 있습니다 (확인 %lu ms)\n", ms);
+        Serial.printf("[키패드] 관리자 출고 비번이라 열지 않습니다 — * 를 2초 누르고 관리자 비번을 대면 바꾸는 화면이 나옵니다 (확인 %lu ms)\n", ms);
         lcdNote("CHANGE ADMIN PIN");
         notifyFail();
     } else if (who >= 0) {
@@ -1379,15 +1464,187 @@ static void pinSubmit() {
     }
 }
 
+// ---------- 금고 안 관리자 메뉴 (키패드·LCD 만으로 — 사용자 2026-11-27 «일단 임베디드 하드웨어 안에서 가능하게끔») ----------
+// 들어가기: 잠김 상태에서 * 를 ADMIN_HOLD_MS(2초) 누르고 있음 → LCD «ADMIN LOGIN» → 관리자 비번 + #
+//   (독립형 키패드 도어락의 «* + 마스터 비번 + # → 번호 메뉴» 꼴 — 짧게 누른 * 는 지금처럼 «지움» 이라 길게로 갈랐다)
+//   - 관리자 비번이 출고 비번(0000)이면 메뉴 대신 «CHANGE 0000 PIN» 화면으로 — 새 관리자 비번을 두 번 쳐야 메뉴가 열린다 (구조안 ⓔ «첫 로그인 때 반드시 바꾸게»)
+//   - 틀린 관리자 비번은 키패드 틀린 횟수(5·10·15… 제한·봉인)에 그대로 센다. 사용자 비번을 댄 것은 세지 않고 «NOT ADMIN PIN» 만
+//   - 입력 제한·봉인 중에는 안 열린다. 관리자 지문으로 들어가기는 없다 (지문 등급표 FP_ROW 를 아직 안 받는다 — 서버↔금고 지문 규격 단계)
+// 메뉴 (LCD 1줄 «1FP+ 2FP- *EXIT» · 2줄 «3PIN+ 4PIN- 0ADM»):
+//   1 = 지문 등록 (6 의 fpEnrollStart — LCD 안내대로 같은 손가락 두 번, 끝나면 메뉴로) · 2 = 지문 지우기 (번호 + #)
+//   3 = 사용자 비번 추가 (빈 칸에 두 번) · 4 = 사용자 비번 지우기 (번호 + #) · 0 = 관리자 비번 바꾸기 · * = 나가기
+//   어느 단계든 * = 친 숫자 지움, 비었을 때 * = 한 단계 뒤로. 키를 PIN_SETUP_STEP_MS(30초) 안 누르면 닫힌다. 금고가 잠김에서 벗어나도 닫힌다.
+// 메뉴 동작은 시리얼에 남긴다 (비번·숫자는 빼고). 서버 이벤트는 지문 등록·지우기(FP_ENROLLED · FP_DELETED)만 — 비번 계정 이벤트 이름은 아직 서버와 안 정했다.
+static void adminLoginStart() {
+    if (pinSealed || pinLocked) {
+        Serial.println("[관리자] 키패드 입력 제한·봉인 중이라 관리자 메뉴를 열 수 없습니다");
+        notifyLock();
+        lcdRefresh();
+        return;
+    }
+    keypadModeSet(KM_ADMIN_AUTH);
+    Serial.println("[관리자] * 길게 — 관리자 비번을 치고 # (* = 지움, 비었을 때 * = 나가기)");
+}
+
+static void adminAuthSubmit() {
+    unsigned long ms = 0;
+    int who = keyLen >= PIN_MIN_LEN ? pinMatch(keyBuf, &ms) : -1;
+    keyBufClear();
+    if (who == 0) {
+        Serial.printf("[관리자] 관리자 인증 (확인 %lu ms)\n", ms);
+        notifyOk();
+        if (pinAcc[0].factory) {
+            Serial.println("[관리자] 관리자 비번이 출고 비번 그대로라 먼저 바꿉니다 — 새 관리자 비번을 두 번 치세요 (바꾸기 전에는 메뉴가 열리지 않음)");
+            pinForcedChange = true;
+            pinSetupBegin(0, true);
+        } else {
+            adminMenuShow();
+        }
+    } else if (who > 0) {
+        keypadModeClose("사용자 비번이라 관리자 메뉴를 열지 않았습니다 (틀린 횟수에 안 셈)", "NOT ADMIN PIN");
+        notifyFail();
+    } else {
+        keypadModeClose("관리자 비번 틀림", NULL);
+        pinFail();
+    }
+}
+
+static void adminMenuKey(char k) {
+    if (k == '1') {
+        if (!fpAvailable) {
+            Serial.println("[관리자] 지문 센서가 없어 등록할 수 없습니다");
+            lcdNote("NO FP SENSOR");
+            notifyFail();
+            return;
+        }
+        fpEnrollStart();                       // 꽉 찼으면 여기서 FULL 로 끝나고 메뉴에 남는다
+        if (fpEnrollStage != FP_ENROLL_IDLE) {
+            keyMode = KM_FP_ENROLL;
+            keyModeAt = millis();
+            Serial.printf("[관리자] 지문 등록 %u번 — LCD 안내대로 같은 손가락을 두 번 (끝나면 메뉴로)\n", fpEnrollId);
+        }
+    } else if (k == '2') {
+        if (!fpAvailable) {
+            Serial.println("[관리자] 지문 센서가 없어 지울 수 없습니다");
+            lcdNote("NO FP SENSOR");
+            notifyFail();
+            return;
+        }
+        keypadModeSet(KM_FP_DEL);
+        Serial.printf("[관리자] 지울 지문 번호(1~%u)를 치고 # (* = 돌아가기)\n", finger.capacity);
+    } else if (k == '3') {
+        int slot = pinFreeUserSlot();
+        if (slot < 0) {
+            Serial.printf("[관리자] 사용자 비번 칸(%u개)이 다 찼습니다 — 4 로 지운 뒤 다시\n", (unsigned)PIN_USER_MAX);
+            lcdNote("PIN FULL");
+            notifyFail();
+            return;
+        }
+        Serial.printf("[관리자] 사용자 %d번 비번 추가 — 새 비번(%u~%u자리)을 두 번 치세요, 끝은 #\n", slot, PIN_MIN_LEN, PIN_MAX_LEN);
+        pinSetupBegin((uint8_t)slot, true);
+    } else if (k == '4') {
+        if (pinUserCount() == 0) {
+            Serial.println("[관리자] 지울 사용자 비번이 없습니다");
+            lcdNote("NO USER PIN");
+            notifyFail();
+            return;
+        }
+        keypadModeSet(KM_PIN_DEL);
+        Serial.printf("[관리자] 지울 사용자 비번 번호(1~%u)를 치고 # (* = 돌아가기)\n", (unsigned)PIN_USER_MAX);
+    } else if (k == '0') {
+        Serial.printf("[관리자] 관리자 비번 바꾸기 — 새 비번(%u~%u자리)을 두 번 치세요, 끝은 #\n", PIN_MIN_LEN, PIN_MAX_LEN);
+        pinSetupBegin(0, true);
+    } else if (k == '*') {
+        keypadModeClose("관리자 메뉴를 닫았습니다", "MENU CLOSED");
+    }
+}
+
+// 메뉴 2·4 — 번호 + #
+static void adminNumberKey(char k, bool digit) {
+    uint8_t maxLen = (keyMode == KM_FP_DEL) ? 3 : 1;
+    if (digit) {
+        if (keyLen < maxLen) keyBuf[keyLen++] = k;
+        return;
+    }
+    if (k == '*') {
+        if (keyLen > 0) keyBufClear();
+        else keypadModeSet(KM_MENU);
+        return;
+    }
+    if (k != '#' || keyLen == 0) return;
+    uint16_t n = (uint16_t)atoi(keyBuf);       // 많아야 세 자리
+    char note[24];   // LCD 에는 앞 16자만 (lcdNote 가 자른다)
+    if (keyMode == KM_FP_DEL) {
+        if (fpDeleteOne((uint16_t)n)) {
+            snprintf(note, sizeof(note), "FP #%u DELETED", (unsigned)n);
+            notifyOk();
+        } else {
+            snprintf(note, sizeof(note), "FP DEL FAIL");
+            notifyFail();
+        }
+    } else if (n >= 1 && n <= PIN_USER_MAX && pinAcc[n].used) {
+        memset(&pinAcc[n], 0, sizeof(PinAccount));
+        pinAccStore((uint8_t)n);
+        Serial.printf("[관리자] 사용자 %u번 비번 지움 (남은 사용자 비번 %u개)\n", (unsigned)n, pinUserCount());
+        snprintf(note, sizeof(note), "PIN #%u DELETED", (unsigned)n);
+        notifyOk();
+    } else {
+        Serial.printf("[관리자] 사용자 %u번 비번이 없습니다\n", (unsigned)n);
+        snprintf(note, sizeof(note), "NO SUCH PIN");
+        notifyFail();
+    }
+    keypadModeSet(KM_MENU);
+    lcdNote(note);
+}
+
+// 평소 비번 열기가 아닌 단계(관리자 메뉴·새 비번)의 키
+static void adminOnKey(char k, bool digit) {
+    switch (keyMode) {
+        case KM_ADMIN_AUTH:
+            if (digit) {
+                if (keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
+            } else if (k == '*') {
+                if (keyLen > 0) keyBufClear();
+                else keypadModeClose("관리자 비번 입력을 그만뒀습니다", "MENU CLOSED");
+            } else if (k == '#' && keyLen > 0) {
+                adminAuthSubmit();
+            }
+            break;
+        case KM_MENU:
+            adminMenuKey(k);
+            break;
+        case KM_PIN_FIRST:
+        case KM_PIN_SECOND:
+            if (digit) {
+                if (keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
+            } else if (k == '*') {
+                if (keyLen > 0) {
+                    keyBufClear();
+                } else {
+                    Serial.println("[비밀번호 등록] 새 비번 입력을 그만뒀습니다");
+                    pinSetupEnd(false);
+                }
+            } else if (k == '#') {
+                pinSetupSubmit();
+            }
+            break;
+        case KM_FP_DEL:
+        case KM_PIN_DEL:
+            adminNumberKey(k, digit);
+            break;
+        default:   // KM_FP_ENROLL — 등록은 6 의 fpEnrollStep 이 진행한다 (단계마다 15초가 지나면 저절로 끝난다)
+            break;
+    }
+}
+
 static void keypadOnKey(char k) {
     keyLastAt = millis();
     bool digit = (k >= '0' && k <= '9');
     if (k != '#') buzzClick();   // # 은 뒤따르는 맞음·틀림 소리가 대신한다
 
-    if (pinSetupStage != PIN_SETUP_IDLE) {          // 새 비번 치는 중
-        if (digit && keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
-        else if (k == '*') keyBufClear();
-        else if (k == '#') pinSetupSubmit();
+    if (keyMode != KM_NORMAL) {                     // 관리자 메뉴·새 비번 단계
+        keyModeAt = millis();
+        adminOnKey(k, digit);
         lcdRefresh();
         return;
     }
@@ -1398,8 +1655,8 @@ static void keypadOnKey(char k) {
         return;
     }
     if (!pinCanOpen()) {
-        if (keyLen == 0) Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다");
-        lcdNote("NO PIN SET");
+        if (keyLen == 0 && k != '*') Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (* 를 2초 누르고 관리자 비번 → 메뉴 3 으로 추가)");
+        lcdNote("NO PIN: HOLD *");
         return;
     }
     if (pinSealed || pinLocked) {
@@ -1430,7 +1687,7 @@ static int8_t keypadScan() {
     return first;
 }
 
-// loop() 에서 부른다 — 키 스캔 · 치다 만 숫자 지우기 · 등록 단계 시간 초과 · 입력 제한 풀기
+// loop() 에서 부른다 — 키 스캔 · * 길게 · 치다 만 숫자 지우기 · 메뉴·등록 단계 시간 초과 · 입력 제한 풀기
 void keypadPoll() {
     unsigned long now = millis();
     int8_t k = keypadScan();
@@ -1439,14 +1696,30 @@ void keypadPoll() {
         keyRawSince = now;
     } else if (k != keyStable && now - keyRawSince >= KEY_DEBOUNCE_MS) {
         keyStable = k;
+        keyDownAt = now;
+        keyHoldDone = false;
         if (k >= 0) keypadOnKey(KEYPAD_MAP[k / 4][k % 4]);
     }
 
-    if (pinSetupStage != PIN_SETUP_IDLE && now - pinSetupAt >= PIN_SETUP_STEP_MS) {
-        pinSetupEnd();
-        Serial.println("[비밀번호 등록] 시간이 지나 취소했습니다");
-        lcdNote("PIN SETUP TIMEOUT");
-    } else if (pinSetupStage == PIN_SETUP_IDLE && keyLen > 0 &&
+    // * 길게 → 관리자 비번 입력 (평소 단계 · 잠김 상태에서만. 누르고 있는 동안 한 번만)
+    if (keyStable >= 0 && !keyHoldDone && KEYPAD_MAP[keyStable / 4][keyStable % 4] == '*' && now - keyDownAt >= ADMIN_HOLD_MS) {
+        keyHoldDone = true;
+        if (keyMode == KM_NORMAL && currentState == STATE_LOCKED) adminLoginStart();
+    }
+
+    if (keyMode != KM_NORMAL && currentState != STATE_LOCKED) {
+        keypadModeClose("금고가 잠김에서 벗어나 관리자 메뉴·등록을 닫았습니다", NULL);
+    } else if (keyMode == KM_FP_ENROLL) {
+        if (fpEnrollStage == FP_ENROLL_IDLE) {     // 등록이 끝남(성공·실패 — 결과는 6 이 LCD·소리·이벤트로) → 메뉴로
+            keyMode = KM_MENU;
+            keyModeAt = now;
+            lcdRefresh();
+        }
+    } else if (keyMode != KM_NORMAL && now - keyModeAt >= PIN_SETUP_STEP_MS) {
+        char why[80];
+        snprintf(why, sizeof(why), "키를 %lu초 동안 안 눌러 닫았습니다", PIN_SETUP_STEP_MS / 1000);
+        keypadModeClose(why, "MENU TIMEOUT");
+    } else if (keyMode == KM_NORMAL && keyLen > 0 &&
                (currentState != STATE_LOCKED || now - keyLastAt >= PIN_ENTRY_IDLE_MS)) {
         keyBufClear();
         lcdRefresh();
@@ -1477,11 +1750,63 @@ void pinOnSafeOpened(const char* reason) {
     fpFailCount = 0;   // 지문 연속 불일치 횟수도 0 (구조안 «입력 실패» — 어느 방법으로 열든)
 }
 
-// LCD 2줄 — 등록 중·치는 중·제한·봉인일 때만 키패드가 쓴다 (아니면 통신 상태)
+// LCD 1줄 — 관리자 메뉴·새 비번 단계에서만 키패드가 쓴다 (아니면 금고 상태)
+bool keypadLcdTitle(char* out, size_t len) {
+    switch (keyMode) {
+        case KM_ADMIN_AUTH:
+            snprintf(out, len, "ADMIN LOGIN");
+            return true;
+        case KM_MENU:
+            snprintf(out, len, "1FP+ 2FP- *EXIT");
+            return true;
+        case KM_PIN_FIRST:
+        case KM_PIN_SECOND:
+            if (pinTarget != 0) snprintf(out, len, "NEW USER PIN #%u", (unsigned)pinTarget);
+            else if (pinForcedChange) snprintf(out, len, "CHANGE 0000 PIN");
+            else snprintf(out, len, "NEW ADMIN PIN");
+            return true;
+        case KM_FP_DEL:
+            snprintf(out, len, "DELETE FP NO.");
+            return true;
+        case KM_PIN_DEL: {
+            size_t n = (size_t)snprintf(out, len, "DEL PIN:");   // 쓰는 칸 번호를 늘어놓는다 (예: DEL PIN: 1 2 4)
+            for (uint8_t i = 1; i < PIN_ACC_MAX && n + 2 < len; i++) {
+                if (pinAcc[i].used) n += (size_t)snprintf(out + n, len - n, " %u", (unsigned)i);
+            }
+            return true;
+        }
+        case KM_FP_ENROLL:
+            snprintf(out, len, "FP ENROLL #%u", fpEnrollId);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// LCD 2줄 — 메뉴·등록 중·치는 중·제한·봉인일 때만 키패드가 쓴다 (아니면 통신 상태)
 bool keypadLcdText(char* out, size_t len) {
-    if (pinSetupStage != PIN_SETUP_IDLE) {
-        snprintf(out, len, "%s%.*s", pinSetupStage == PIN_SETUP_FIRST ? "NEW PIN:" : "AGAIN:", keyLen, "********");
-        return true;
+    switch (keyMode) {
+        case KM_ADMIN_AUTH:
+            snprintf(out, len, "PIN:%.*s", keyLen, "********");
+            return true;
+        case KM_MENU:
+            snprintf(out, len, "3PIN+ 4PIN- 0ADM");
+            return true;
+        case KM_PIN_FIRST:
+            snprintf(out, len, "NEW PIN:%.*s", keyLen, "********");
+            return true;
+        case KM_PIN_SECOND:
+            snprintf(out, len, "AGAIN:%.*s", keyLen, "********");
+            return true;
+        case KM_FP_DEL:
+        case KM_PIN_DEL:
+            snprintf(out, len, "NO.:%s  #=OK", keyBuf);
+            return true;
+        case KM_FP_ENROLL:
+            snprintf(out, len, "FP: WAIT");
+            return true;
+        default:
+            break;
     }
     if (currentState != STATE_LOCKED) return false;
     if (keyLen > 0) {
@@ -1761,6 +2086,7 @@ void setup() {
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
     Serial.println(" 'k': 사용자 비밀번호 추가 (잠김 상태에서만 — 숫자는 키패드로 두 번 · 개발용)");
     Serial.println(" 'K': 비밀번호 출고 상태로 (대문자 — 사용자 비번 전부 지움 · 관리자 0000 · 개발용)");
+    Serial.println(" (키패드) '*' 2초 → 관리자 비번 # → 1 지문 등록 · 2 지문 지우기 · 3 비번 추가 · 4 비번 지우기 · 0 관리자 비번 · * 나가기");
     Serial.println("==================================================\n");
 
     otStable = otRaw = digitalRead(PIN_OT);
