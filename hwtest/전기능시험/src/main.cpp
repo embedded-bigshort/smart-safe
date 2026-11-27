@@ -1,4 +1,4 @@
-// 스마트 금고 — 전 기능 시험 스케치 v2.5 (2026-11-24 — v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
+// 스마트 금고 — 전 기능 시험 스케치 v2.6 (2026-11-25 — v2.6: 직렬 k = 12V 가 있을 때만 솔레노이드 1초(사용자 지시) · 직렬 g = 12V 가 없을 때만 솔레노이드 게이트(IO33)를 최대 15초 켬(도통 시험용 — 12V 있으면 거부) · v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
 // 원래 펌웨어가 아니다. 판에 붙인 부품이 하나씩 다 도는지만 본다.
 // 핀 = 구조안 «핀 배정» 표 · 조립 배선도 ④ v7.
 // v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(ss-esp32.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
@@ -9,6 +9,10 @@
 //            h 부저 직류 2초(드레인–소스 전압 잴 때만) · m 음계 5초마다(다시 m = 끔) · f 지문 찾기 · e 지문 등록(시험 칸) · x 시험 칸 지우기
 // 키패드:   A RGB · B 부저 · C 지문 찾기 · D 다음 5초 안에 # = 솔레노이드 1초 통전(사람 손으로만 — 직렬·웹 명령 없음)
 // BOOT 단추(IO0, 보드 위): 누를 때마다 솔레노이드 1초 통전 — 키패드가 없을 때의 사람 손 길(직렬·웹 명령은 여전히 없음, 3초 쉼은 같음)
+// 직렬 g(도통 시험용, 사용자 지시 2026-11-25): IO36 이 12V 없음(800mV 미만)일 때만 IO33 을 최대 15초 켠다 — Q1 은 켜지지만 코일에 전기가 못 가 솔레노이드는 안 움직인다.
+//            12V 가 있으면 거부, 켜 둔 동안 12V 가 들어오거나 아무 글자가 오면 즉시 끈다. 웹·키패드에는 없다(웹 허용 목록에도 g 없음).
+// 직렬 k(사용자 지시 2026-11-25 «지금 12v 연결 똑바로 했고 솔레노이드에도 연결 했으니까 지금 작동 시켜서 센싱까지 해봐»): 12V 가 있을 때만(IO36 1500mV 이상) 솔레노이드 1초 통전(대문자 K 는 2초) —
+//            BOOT·키패드와 같은 solPulse()(3초 쉼·통전 전중후 IO36·OT 기록). 웹에는 없다. 위의 «직렬·웹 명령 없음» 은 k 만 직렬로 열린 것으로 읽는다.
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -318,17 +322,17 @@ static void melodyLoop(uint32_t now) {
 
 // ---------- 솔레노이드 (IO33 → Q1) — 키패드 D 뒤 # 로만 ----------
 static uint32_t solArmedUntil = 0, solLast = 0;
-static void solPulse() {
+static void solPulse(uint32_t ms = 1000) {  // 키패드·BOOT 는 기본 1초, 직렬 K 만 2초(12V 있을 때)
   if (solLast && millis() - solLast < 3000) {
     logf("솔레노이드 — 직전 통전 뒤 3초가 안 지나 건너뜀");
     return;
   }
   int ot0 = digitalRead(PIN_OT), mv0 = read12mv(), mvMin = mv0, last = ot0, changes = 0;
-  logf("솔레노이드 통전 시작 (1초) — 직전 IO36 %d mV(입력 약 %.1fV) · OT=%d", mv0, mv0 * DIVIDER / 1000, ot0);
-  lcdNote("SOLENOID 1s");
+  logf("솔레노이드 통전 시작 (%lu ms) — 직전 IO36 %d mV(입력 약 %.1fV) · OT=%d", (unsigned long)ms, mv0, mv0 * DIVIDER / 1000, ot0);
+  lcdNote(ms >= 5000 ? "SOLENOID 5s" : ms >= 2000 ? "SOLENOID 2s" : "SOLENOID 1s");
   digitalWrite(PIN_SOL, HIGH);
   uint32_t t0 = millis();
-  while (millis() - t0 < 1000) {  // 이 1초는 웹·OTA 를 돌리지 않는다(통전 시간이 늘어나지 않게)
+  while (millis() - t0 < ms) {  // 이 시간은 웹·OTA 를 돌리지 않는다(통전 시간이 늘어나지 않게)
     int o = digitalRead(PIN_OT);
     if (o != last) {
       changes++;
@@ -343,6 +347,37 @@ static void solPulse() {
   solLast = millis();
   logf("솔레노이드 통전 끝 — 통전 중 IO36 최저 %d mV(약 %.1fV) · OT 바뀜 %d번 · 지금 OT=%d", mvMin,
        mvMin * DIVIDER / 1000, changes, digitalRead(PIN_OT));
+}
+
+// ---------- 솔레노이드 게이트 도통 시험 (직렬 g 만 — 12V 가 없을 때만) ----------
+// 솔레노이드 − 단자(Q1 드레인)↔GND 가 «켜진 동안만» 도통하는지 테스터로 재기 위한 것. 12V 가 없으면 코일에 전기가 못 가서 움직이지 않는다.
+static void solGateTest() {
+  int mv = read12mv();
+  if (mv >= 800 || v12Present) {
+    logf("게이트 시험 거부 — 12V 가 있음(IO36 %d mV·입력 약 %.1fV). 어댑터를 뽑고 다시", mv, mv * DIVIDER / 1000);
+    return;
+  }
+  logf("게이트 시험 시작 (최대 15초) — IO36 %d mV(12V 없음) · IO33=HIGH · 지금 솔레노이드 − 단자↔GND 도통을 재 보세요 · 12V 가 들어오거나 아무 글자를 보내면 즉시 끔", mv);
+  lcdNote("GATE TEST 15s", 15000);
+  while (Serial.available()) Serial.read();
+  digitalWrite(PIN_SOL, HIGH);
+  uint32_t t0 = millis();
+  const char *why = "15초 끝";
+  while (millis() - t0 < 15000) {
+    if (read12mv() >= 800) {
+      why = "12V 들어옴";
+      break;
+    }
+    if (Serial.available()) {
+      Serial.read();
+      why = "글자 받음";
+      break;
+    }
+    delay(20);
+  }
+  digitalWrite(PIN_SOL, LOW);
+  logf("게이트 시험 끝 (%s) — IO33 을 %lu ms 켬", why, (unsigned long)(millis() - t0));
+  lcdNote("GATE TEST end", 1500);
 }
 
 // ---------- 지문 (UART2 16·17, 57600) ----------
@@ -527,11 +562,11 @@ static void printStatus() {
        (unsigned long)(millis() / 1000));
 }
 static void printHelp() {
-  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만)");
+  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만) · g 솔레노이드 게이트 15초(직렬만·12V 없을 때만 — 도통 시험) · k 솔레노이드 1초 · K 2초 · L 5초(직렬만·12V 있을 때만)");
   logf("키패드: A RGB · B 부저 · C 지문 찾기 · D 다음 # = 솔레노이드 1초 · BOOT 단추 = 솔레노이드 1초 (둘 다 사람 손으로만)");
 }
 static void runCmd(char ch, const char *from) {
-  if (!strchr("sirbchmfexwl?", ch)) return;
+  if (!strchr("sirbchmfexwlgkKL?", ch)) return;
   logf("명령 '%c' (%s)", ch, from);
   if (strchr("bch", ch)) melodyOff("다른 부저 명령");
   switch (ch) {
@@ -553,6 +588,26 @@ static void runCmd(char ch, const char *from) {
         wifiStart(ch == 'l');
       }
       break;
+    case 'g':
+      if (strcmp(from, "직렬") == 0) solGateTest();
+      else logf("게이트 시험은 직렬로만 됩니다");
+      break;
+    case 'k':
+    case 'K':
+    case 'L': {  // k = 1초, K = 2초, L = 5초 — 모두 직렬 전용·12V 있을 때만(판매처 표기 통전 한도 10초 안)
+      if (strcmp(from, "직렬") != 0) {
+        logf("솔레노이드 작동은 직렬(k·K·L)·키패드·BOOT 로만 됩니다");
+        break;
+      }
+      int mv = read12mv();
+      if (mv < 1500) {
+        logf("솔레노이드 작동 거부 — 12V 없음(IO36 %d mV). 12V 를 꽂은 뒤 다시", mv);
+        break;
+      }
+      logf("솔레노이드 작동 — 사용자 지시(직렬 %c) · 12V 있음 IO36 %d mV(입력 약 %.1fV)", ch, mv, mv * DIVIDER / 1000);
+      solPulse(ch == 'L' ? 5000 : ch == 'K' ? 2000 : 1000);
+      break;
+    }
     case '?': printHelp(); break;
     default: break;
   }
@@ -676,7 +731,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  logf("=== 스마트 금고 전 기능 시험 스케치 v2.5 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
+  logf("=== 스마트 금고 전 기능 시험 스케치 v2.6 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
 
   // 와이파이는 먼저 걸어 두고(저장된 설정 — 소스에 이름·비밀번호 없음) 나머지를 준비하는 동안 붙게 한다.
   // 단, 바로 전 재부팅이 브라운아웃이면 켜지 않는다 — 와이파이를 켜는 순간의 전류로 재부팅을 되풀이하던 것(2026-11-21 실측)을 끊고
