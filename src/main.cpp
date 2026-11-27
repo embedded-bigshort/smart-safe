@@ -14,6 +14,7 @@
 #include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
 #include <Adafruit_Fingerprint.h> // AS608 지문 센서 (UART2)
 #include <Wire.h>               // I2C LCD (라이브러리 없이 PCF8574 에 직접 쓴다)
+#include "esp_sleep.h"         // 9V 비상 모드 딥슬립 (타이머·IO36 깨움)
 
 // ==========================================
 // 1. 하드웨어 핀 배정 (실물 배선 기준)
@@ -1352,6 +1353,139 @@ bool keypadLcdText(char* out, size_t len) {
 }
 
 // ==========================================
+// 6-2. 12V 감지 (IO36) · 9V 비상 동작
+// ==========================================
+// 감지 = 시험 스케치 v2.8 과 같다 — analogReadMilliVolts 8번 평균, 1500mV 를 넘으면 12V 있음 · 800mV 밑이면 없음 (그 사이는 앞 판정 유지).
+//   10k/2.2k 분압이라 입력 전압 ≈ 읽은 값 × 5.55 (실측 2026-11-21: 2028~2045 mV ≈ 11.2V).
+// 비상 동작 — 사용자 결정 2026-11-27 «감지는 모든 전장을 비활성화 하되 최소한의 전력으로만 이용되게 부저나 RGB 의 빨간색을 잠깐씩 울리고 켜지게 하는 방식으로»
+//   · 구조안 «전원»(단전 때 솔레노이드는 포기하고 딥슬립, 통신은 «전원 끊김» 알릴 때만):
+//   12V 가 «있다가» 끊기면(V12_LOSS_CONFIRM_MS 동안 계속 없음) → 솔레노이드·부저 끔 · LCD 백라이트·RGB 끔 → Wi-Fi 가 붙어 있으면
+//   «전원 끊김»(POWER_LOST) 을 한 번 보냄 → Wi-Fi 끔 → 딥슬립. EMERGENCY_WAKE_INTERVAL_S 마다 깨어나 RGB 빨강을 잠깐 켜고 부저를 짧게
+//   한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어간다.
+//   - 부팅 때부터 12V 가 없으면(USB 만 꽂은 개발 중 · 배터리만으로 켬) 비상 모드에 들어가지 않는다 — USB 로 개발하는 동안 금고가 잠들어 버리지 않게 (에이전트 판단).
+//   - 깨움 = 타이머(보장) + IO36 ext0(12V 가 돌아오면 바로 깨우려는 것). 분압 전압 약 2.0V 가 디지털 HIGH 보장 문턱(0.75×3.3V ≈ 2.5V) 아래라
+//     ext0 는 안 깰 수 있다 — 그때는 타이머가 잡는다. 확실히 하려면 구조안 10단계대로 2.2k 자리를 2.2k+1k 로 (그러면 ADC 문턱도 다시 정해야 함).
+//   - 잠든 동안에도 LCD·지문 센서·레벨 변환기는 5V·3.3V 줄에서 전기를 먹는다 (끊을 부하 스위치가 없다 — 구조안 미해결 그대로).
+//   - 서버·리스너는 POWER_LOST 를 아직 모른다 (상태 이름으로 받아 «상태 모름» 으로 보인다). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
+const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
+const int      V12_ABSENT_MV  = 800;
+const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
+const unsigned long V12_POLL_MS          = 200;
+const unsigned long V12_LOSS_CONFIRM_MS  = 1000;    // 임시값 — 이만큼 계속 없어야 끊김으로 본다 (순간 처짐 거르기)
+const uint32_t EMERGENCY_WAKE_INTERVAL_S = 60;      // 사용자 결정 대기 (임시값) — 비상 모드에서 깨어나는 주기
+const unsigned long EMERGENCY_RED_MS     = 200;     // 사용자 결정 대기 (임시값) — 깨어날 때 RGB 빨강을 켜 두는 시간
+const unsigned long EMERGENCY_BEEP_MS    = 60;      // 사용자 결정 대기 (임시값) — 깨어날 때 부저 소리 길이
+const unsigned long POWER_LOST_LINK_WAIT_MS = 8000; // 임시값 — Wi-Fi 는 붙어 있는데 서버 연결이 끊겨 있으면 다시 붙기를 기다리는 시간
+const unsigned long POWER_LOST_ACK_WAIT_MS  = 3000; // 임시값 — 보낸 뒤 서버가 받았다는 답(PUBACK)을 기다리는 시간
+
+RTC_DATA_ATTR uint32_t emergencyWakes = 0;          // 딥슬립을 지나도 남는다 — 비상 모드에서 몇 번 깨어났나 (돌아올 때 기록)
+bool v12Present = false;
+unsigned long v12LastPoll = 0, v12LowSince = 0;
+volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
+static void buildEventJson(char* out, size_t outLen, const char* state, const char* detail);
+
+void v12AdcInit() {
+    analogReadResolution(12);
+    analogSetPinAttenuation(PIN_12V_SENSE, ADC_11db);
+}
+
+int read12mv() {
+    uint32_t sum = 0;
+    for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(PIN_12V_SENSE);
+    return (int)(sum / 8);
+}
+
+void lcdBacklightOff() {
+    if (!lcdOk) return;
+    lcdBlBit = 0;
+    Wire.beginTransmission(lcdAddr);   // PCF8574 는 5V 줄에 남아 마지막 값을 잡고 있다 — 백라이트 비트를 0 으로 써 둔다
+    Wire.write(0);
+    Wire.endTransmission();
+}
+
+// 비상 표시 한 번 — RGB 빨강을 잠깐 켜고 부저를 짧게 한 번
+void emergencyIndicate() {
+    notifyInit();
+    rgbWrite(255, 0, 0);
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+    delay(EMERGENCY_BEEP_MS);
+    buzzOff();
+    if (EMERGENCY_RED_MS > EMERGENCY_BEEP_MS) delay(EMERGENCY_RED_MS - EMERGENCY_BEEP_MS);
+    rgbWrite(0, 0, 0);
+}
+
+// 돌아오지 않는다 — 다음은 깨어나 setup() 부터.
+// ext0 는 IO36 이 확실히 LOW(800mV 밑 — 디지털 LOW 보장 0.25×3.3V ≈ 0.8V 근처)일 때만 건다: 그 사이 값에서 걸면 잠들자마자 깨어나
+// 빨강·소리를 쉬지 않고 되풀이할 수 있다 (12V 가 반쯤 처진 경우). 그때는 타이머로만 깬다
+void enterEmergencySleep(int mv) {
+    digitalWrite(PIN_SOLENOID, LOW);   // 잠든 동안은 게이트 10kΩ 풀다운이 잡는다
+    esp_sleep_enable_timer_wakeup((uint64_t)EMERGENCY_WAKE_INTERVAL_S * 1000000ULL);
+    if (mv < V12_ABSENT_MV) esp_sleep_enable_ext0_wakeup(GPIO_NUM_36, 1);
+    Serial.flush();
+    esp_deep_sleep_start();
+}
+
+// 정상 동작 중 12V 끊김을 확인했을 때 — 출력 끄기 → «전원 끊김» 한 번 → Wi-Fi 끄기 → 비상 표시 → 딥슬립
+void powerLostShutdown(int mv) {
+    Serial.printf("[전원] 12V 끊김 — IO36 %d mV(입력 약 %.1fV)가 %lu ms 동안 이어짐 · 비상 모드로 들어갑니다 (상태 %s)\n",
+                  mv, mv * V12_DIVIDER / 1000.0f, V12_LOSS_CONFIRM_MS, stateCode(currentState));
+    solenoidOff("12V 끊김");
+    notifyAllOff();
+    lcdBacklightOff();
+
+    const char* result = "안 보냄 — Wi-Fi 안 붙어 있음";
+    if (WiFi.status() == WL_CONNECTED) {
+        unsigned long t0 = millis();
+        while (!mqttConnected && millis() - t0 < POWER_LOST_LINK_WAIT_MS) delay(50);
+        result = "못 보냄 — 서버 연결 안 됨";
+        if (mqttConnected && mqttClient != NULL) {
+            char detail[32], json[256];
+            snprintf(detail, sizeof(detail), "12V_LOST mv=%d", mv);
+            buildEventJson(json, sizeof(json), "POWER_LOST", detail);
+            int id = esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, json, 0, 1, 0);
+            result = "못 보냄 — 발행 실패";
+            if (id >= 0) {
+                unsigned long t1 = millis();
+                while (mqttLastAckId != id && millis() - t1 < POWER_LOST_ACK_WAIT_MS) delay(20);
+                result = (mqttLastAckId == id) ? "보냄 (서버 받음 확인)" : "보냈으나 서버 받음 확인 못 함";
+            }
+        }
+    }
+    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 빨강·소리로 알리고 다시 잡니다\n", result, (unsigned long)EMERGENCY_WAKE_INTERVAL_S);
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    emergencyWakes = 0;
+    emergencyIndicate();
+    enterEmergencySleep(mv);
+}
+
+// loop() 에서 부른다 — 12V 가 들어오고 끊기는 것만 기록 (아무 일 없는 주기 출력은 없다)
+void v12Poll() {
+    unsigned long now = millis();
+    if (now - v12LastPoll < V12_POLL_MS) return;
+    v12LastPoll = now;
+    int mv = read12mv();
+    if (mv >= V12_PRESENT_MV) {
+        if (!v12Present) {
+            v12Present = true;
+            Serial.printf("[전원] 12V 들어옴 — IO36 %d mV(입력 약 %.1fV)\n", mv, mv * V12_DIVIDER / 1000.0f);
+        }
+        v12LowSince = 0;
+        return;
+    }
+    if (mv >= V12_ABSENT_MV || !v12Present) {    // 그 사이 값은 앞 판정 유지 · 처음부터 없으면 비상 모드 아님
+        v12LowSince = 0;
+        return;
+    }
+    if (solenoidOnAt != 0) return;               // 통전하는 동안의 순간 처짐은 세지 않는다 (끝나면 다시 본다)
+    if (v12LowSince == 0) {
+        v12LowSince = now ? now : 1;
+        return;
+    }
+    if (now - v12LowSince >= V12_LOSS_CONFIRM_MS) powerLostShutdown(mv);
+}
+
+// ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
 void processIncomingCommand(const char* jsonStr) {
@@ -1438,8 +1572,24 @@ void setup() {
     digitalWrite(PIN_BUZZER, LOW);
     pinMode(PIN_OT, INPUT);   // 외부 10kΩ 풀업
 
+    // [9V 비상 모드] 딥슬립에서 깨어났으면 12V 부터 본다 — 아직 없으면 Wi-Fi·LCD·지문을 켜지 않고 표시만 한 뒤 다시 잔다
+    v12AdcInit();
+    esp_sleep_wakeup_cause_t wake = esp_sleep_get_wakeup_cause();
+    bool wokeFromEmergency = (wake == ESP_SLEEP_WAKEUP_TIMER || wake == ESP_SLEEP_WAKEUP_EXT0);
+    int bootMv = read12mv();
+    if (wokeFromEmergency && bootMv < V12_PRESENT_MV) {
+        emergencyWakes++;
+        emergencyIndicate();
+        enterEmergencySleep(bootMv);
+    }
+
     Serial.begin(115200);
     delay(1000);
+    if (wokeFromEmergency) {
+        Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s)\n",
+                      (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머");
+        emergencyWakes = 0;
+    }
 
     // [하드웨어 식별] eFuse 공장 MAC 읽기 및 DSN / 동적 KDF 서명키 초기화
     initDeviceIdentity();
@@ -1468,6 +1618,11 @@ void setup() {
     otStable = otRaw = digitalRead(PIN_OT);
     otRawSince = millis();
     Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
+
+    // [전원] 처음 12V — 부팅 때부터 없으면 비상 모드는 12V 가 한 번 들어온 뒤에만 (USB 개발 중 잠들지 않게)
+    v12Present = bootMv >= V12_PRESENT_MV;
+    Serial.printf("[전원] 처음 12V 감지 — IO36 %d mV(입력 약 %.1fV) · %s\n", bootMv, bootMv * V12_DIVIDER / 1000.0f,
+                  v12Present ? "12V 있음" : "12V 없음 (솔레노이드는 움직이지 않음 · 12V 가 들어온 뒤 끊겨야 비상 모드)");
 
     // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
     lcdInit();
@@ -1553,6 +1708,9 @@ void loop() {
 
     // 3-0. 키패드 — 비밀번호 입력·등록 (잠김 상태에서만 열기)
     keypadPoll();
+
+    // 3-0-1. 12V 감지 — 있다가 끊기면 비상 모드(딥슬립)로 들어가고 돌아오지 않는다
+    v12Poll();
 
     // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
     otPoll();
@@ -1715,6 +1873,7 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
 
         case MQTT_EVENT_PUBLISHED:
             Serial.printf("[MQTT] MQTT_EVENT_PUBLISHED, msg_id=%d\n", event->msg_id);
+            mqttLastAckId = event->msg_id;
             break;
 
         case MQTT_EVENT_DATA: {
