@@ -17,7 +17,8 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
   retained 메시지는 시작 값으로만 쓰고 경보 판정에 쓰지 않는다.
 - 그 브로커에서 OFFLINE 이 오면 OFFLINE_GRACE_SEC(기본 60초) 동안 어느 브로커에서도 ONLINE 이
   안 올 때만 WARN 으로 올린다 (같은 브로커 재접속은 1~20초 안에 다시 ONLINE 이 온다).
-- 등급: FORCED_ENTRY_ALARM = ALERT · AJAR_WARNING·60초 넘은 끊김 = WARN · 나머지 = INFO.
+- 등급: FORCED_ENTRY_ALARM = ALERT · AJAR_WARNING·POWER_LOST·60초 넘은 끊김 = WARN · 나머지(POWER_RESTORED 포함) = INFO.
+- POWER_LOST(12V 끊김)·POWER_RESTORED(12V 돌아옴)는 금고 상태가 아니라 «일어난 일» 이다 — 금고 상태를 덮어쓰지 않는다.
 - 경보(강제 개방·덜 닫힘·60초 넘은 끊김)와 끊김 해소는 디스코드로 보낸다.
   두 노드의 리스너가 둘 다 같은 사건을 받으므로, «금고가 붙어 있는 브로커가 자기 노드 브로커일 때만» 보낸다
   — 금고는 한 번에 한 브로커에만 붙으니 경보는 한 건만 간다. 같은 금고 경보는 ALERT_COOLDOWN_SEC 안에 한 번.
@@ -127,7 +128,11 @@ LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED":
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
 # 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
 # 이름이 FP_ 로 시작하는 것은 다 여기에 든다(구조안 «서버↔금고 지문 메시지 규격» 의 FP_SLOTS·FP_DENIED 등 포함).
-NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_ENROLL_FAIL", "FP_CLEARED"}
+NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_ENROLLED", "FP_ENROLL_FAIL", "FP_CLEARED",
+                    "POWER_LOST", "POWER_RESTORED"}
+# 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV>» · «12V_BACK mv=<IO36 mV> slept_s=<비상 모드 초>»)
+POWER_EVENTS = {"POWER_LOST", "POWER_RESTORED"}
+V12_DIVIDER = (10.0 + 2.2) / 2.2   # 10k/2.2k 분압 — 펌웨어 V12_DIVIDER 와 같은 식 (입력 전압 = IO36 mV × 이 값)
 # 지문 번호 → 이름 (선택, «1=화섭,2=민수») — 사용자 원장에 없는 번호에만 쓴다. 없으면 «주인 없는 지문 1번»
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
 # 사용자 원장 (서버가 쓰는 backend 전용 retained — 구조안 «서버↔금고 지문 메시지 규격» 의 «서버 쪽»)
@@ -782,6 +787,31 @@ def on_status(broker, payload, retained):
             record("INFO", device, f"알 수 없는 상태 메시지 {state}", broker=broker)
 
 
+def _power_kv(detail):
+    """«12V_LOST mv=312» · «12V_BACK mv=2030 slept_s=192» → (mV, 비상 모드 초). 없는 값은 None."""
+    mv = re.search(r"\bmv=(-?\d+)", str(detail))
+    slept = re.search(r"\bslept_s=(\d+)", str(detail))
+    return (int(mv.group(1)) if mv else None), (int(slept.group(1)) if slept else None)
+
+
+def _volt(mv):
+    """IO36 mV → 12V 줄 전압 (소수 한 자리). 모르면 None."""
+    return round(mv * V12_DIVIDER / 1000.0, 1) if isinstance(mv, int) else None
+
+
+def _on_power(d, device, state, detail, broker, retained, ts):
+    """12V 전원 이벤트 — 금고 상태(d.state)는 그대로 두고 기록한다 (_lock 안에서 부른다)."""
+    mv, slept = _power_kv(detail)
+    volt = _volt(mv)
+    if state == "POWER_LOST":
+        record("WARN", device, "전원 끊김: POWER_LOST — 금고가 비상 배터리로 잠듦", detail=detail, mv=mv,
+               volt=f"{volt}V" if volt is not None else None, broker=broker, retained=retained, state_kept=d.state)
+    else:
+        record("INFO", device, "전원 돌아옴: POWER_RESTORED — 12V 끊김 해소", detail=detail, mv=mv,
+               volt=f"{volt}V" if volt is not None else None, slept_s=slept, broker=broker, retained=retained,
+               state_kept=d.state)
+
+
 def on_event(broker, payload, raw, retained):
     device = payload.get("device", "?")
     state = payload.get("state", "?")
@@ -793,6 +823,9 @@ def on_event(broker, payload, raw, retained):
         d = _dev(device)
         if not retained:
             _mark_live(d, device, broker)
+        if state in POWER_EVENTS:
+            _on_power(d, device, state, detail, broker, retained, payload.get("ts"))
+            return
         if state in NON_STATE_EVENTS or str(state).startswith("FP_"):
             # 지문 일치·불일치 같은 «일어난 일» — 금고 상태는 그대로 두고, 일치면 번호만 기억한다
             m = re.search(r"id=(\d+)", str(detail))
