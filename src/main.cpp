@@ -715,22 +715,27 @@ void notifyAllOff() {
 // 지문은 LOCKED 상태에서만 읽는다. 일치하면 원격 UNLOCK 과 같은 전이(LOCKED → OPENING_WINDOW)만 하고,
 // 솔레노이드는 건드리지 않는다. 등록·삭제는 USB 시리얼 명령(e·n·X — 개발용)과 금고 안 관리자 메뉴(6-1 — 키패드 * 2초 → 관리자 비번 → 1 등록 · 2 번호로 지우기)로 한다.
 // 밖으로 내보내는 것은 지문 번호(id)와 신뢰도(confidence)뿐 — 템플릿은 센서 안 플래시에만 있다.
+// 틀린 횟수 — 구조안 «입력 실패» 의 «지문 실패» `채택(안)` (사용자 2026-11-10) 그대로: 키패드와 따로 세고, 5번 틀릴 때마다 알리며 제한한다
+//   5회 30초 · 10회 1분 · 15회 지문 봉인. 봉인 중에는 키패드·디스코드로만 연다 (그렇게 열면 봉인이 풀린다).
+//   금고가 열리면(어느 방법이든) 틀린 횟수·제한·봉인은 0 이 된다. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다 (키패드와 같은 이유).
+//   (2026-11-27 까지는 «연속 5회 → 30초» 하나뿐이었다 — 11-14 설계가 첫 단계만 옮겨 적은 것을 사용자 2026-11-28 «지문은 계획대로» 로 바로잡음)
 const uint32_t      FP_BAUD            = 57600;  // AS608 기본 속도
 const unsigned long FP_POLL_MS         = 200;    // 센서를 부르는 간격
-const uint8_t       FP_MAX_FAIL        = 5;      // 연속 불일치 한도
-const unsigned long FP_LOCKOUT_MS      = 30000;  // 한도를 넘으면 지문 읽기를 멈추는 시간
+const uint8_t       FP_FAIL_STEP       = 5;      // 이만큼 틀릴 때마다 알리고 제한
+const uint8_t       FP_SEAL_AT         = 15;     // 이 횟수에서 지문 봉인
 const unsigned long FP_STEP_TIMEOUT_MS = 15000;  // 등록 단계마다 기다리는 한도
 // 인식 마진 — «찍히는데 안 맞는» 일을 줄이는 손잡이 둘. 보드 앞에서 키로 바꿔 가며 재고 고른다 (구조안 «D3 인식 마진»)
 const uint8_t       FP_SECURITY_LEVEL  = 3;          // 센서 보안 단계 1~5 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3)
 const uint8_t       FP_RETRY_FRAMES    = 3;          // 한 번 대는 동안 사진을 다시 찍어 검색하는 최대 횟수 (1 = 다시 안 찍음 = 마진 없음). 불일치는 터치당 한 번만 센다
 
 Adafruit_Fingerprint finger(&Serial2);  // 코어가 이미 만든 Serial2 를 쓴다 (기본 핀 RX2=16 · TX2=17)
-Preferences fpStore;                    // NVS 이름공간 "fp" — 키 "next_id" = 다음에 매길 지문 번호 (없으면 1)
+Preferences fpStore;                    // NVS 이름공간 "fp" — "next_id" = 다음에 매길 지문 번호 (없으면 1) · "fails" 틀린 횟수 · "lockms" 제한 길이 · "sealed" 봉인
 
 bool fpAvailable = false;               // 센서가 응답했는가
 bool fpWaitLift = false;                // 한 번 판정한 손가락이 떨어질 때까지 다시 판정하지 않는다
-uint8_t fpFailCount = 0;                // 연속 불일치 횟수
-bool fpLockedOut = false;               // 연속 불일치로 읽기를 멈춘 중
+uint8_t fpFailCount = 0;                // 틀린 횟수 (금고가 열릴 때까지 쌓인다 — NVS "fails")
+bool fpLockedOut = false;               // 5·10회째라 읽기를 멈춘 중
+bool fpSealed = false;                  // 15회째 지문 봉인 — 키패드·디스코드로 열면 풀림 (NVS "sealed")
 unsigned long fpLockoutUntil = 0;
 unsigned long fpLastPoll = 0;
 uint16_t fpNextId = 1;
@@ -760,9 +765,30 @@ unsigned long fpEnrollLastPoll = 0;
 uint16_t fpEnrollId = 0;                // 이번에 등록하는 번호
 
 // 부팅 때 센서를 확인한다 — 응답이 없으면 로그만 남기고 지문 기능을 끈다 (finger.begin() 안에서 1초 쉰다)
+// 틀린 횟수 → 제한 시간. 0 = 제한 없음 (봉인은 따로)
+unsigned long fpLockoutFor(uint8_t fails) {
+    switch (fails) {
+        case 5:  return 30UL * 1000UL;
+        case 10: return 60UL * 1000UL;
+        default: return 0;
+    }
+}
+
 void fpInit() {
     fpStore.begin("fp", false);
     fpNextId = fpStore.getUShort("next_id", 1);
+    fpFailCount = fpStore.getUChar("fails", 0);
+    fpSealed = fpStore.getBool("sealed", false);
+    uint32_t lockMs = fpStore.getUInt("lockms", 0);
+    if (lockMs > 0) {
+        // 재부팅 전에 얼마나 남았는지 모른다 — 처음부터 다시 센다 (전원을 뽑아 제한을 줄이지 못하게)
+        fpLockedOut = true;
+        fpLockoutUntil = millis() + lockMs;
+    }
+    if (fpFailCount > 0 || fpSealed || fpLockedOut) {
+        Serial.printf("[FP] 틀린 횟수 %u%s%s (재부팅 전부터)\n", fpFailCount,
+                      fpLockedOut ? " · 읽기 제한 중" : "", fpSealed ? " · 지문 봉인 중" : "");
+    }
 
     finger.begin(FP_BAUD);
     if (finger.verifyPassword()) {
@@ -889,24 +915,35 @@ void fpTouchFinish(bool fingerStillOn) {
     fpStats.touches++;
     if (fpSawNoMatch) {
         fpStats.mismatched++;
-        char detail[24];
-        fpFailCount++;
-        snprintf(detail, sizeof(detail), "fail=%u/%u", fpFailCount, FP_MAX_FAIL);
-        Serial.printf("[FP] 불일치 (%u/%u)\n", fpFailCount, FP_MAX_FAIL);
-        lcdNote("FINGER NO MATCH");
-        if (fpFailCount < FP_MAX_FAIL) notifyFail();
-        publishEvent("FP_NOMATCH", detail);
-        if (fpFailCount >= FP_MAX_FAIL) {
-            fpFailCount = 0;
+        char detail[32];
+        if (fpFailCount < 255) fpFailCount++;
+        fpStore.putUChar("fails", fpFailCount);
+        snprintf(detail, sizeof(detail), "fail=%u", fpFailCount);
+        Serial.printf("[FP] 불일치 (%u회째 — %u회마다 제한 · %u회 봉인)\n", fpFailCount, FP_FAIL_STEP, FP_SEAL_AT);
+        publishEvent("FP_NOMATCH", detail);   // 채널 카드는 안 띄운다 — 리스너가 기록만 (알림은 아래 5회마다)
+        unsigned long lock = fpLockoutFor(fpFailCount);
+        if (fpFailCount >= FP_SEAL_AT) {
+            fpSealed = true;
+            fpStore.putBool("sealed", true);
+            snprintf(detail, sizeof(detail), "fails=%u", fpFailCount);
+            Serial.printf("[FP] %u회 틀림 — 지문 봉인 (키패드·디스코드로 열면 풀림)\n", fpFailCount);
+            lcdNote("FP SEALED", 5000);
+            notifyLock();
+            publishEvent("FP_SEALED", detail);
+        } else if (lock > 0) {
             fpLockedOut = true;
-            fpLockoutUntil = millis() + FP_LOCKOUT_MS;
-            snprintf(detail, sizeof(detail), "%lus", FP_LOCKOUT_MS / 1000);
-            Serial.printf("[FP] 연속 %u회 불일치 — %lu초 동안 지문 읽기 중지\n", FP_MAX_FAIL, FP_LOCKOUT_MS / 1000);
+            fpLockoutUntil = millis() + lock;
+            fpStore.putUInt("lockms", lock);
+            snprintf(detail, sizeof(detail), "%lus fails=%u", lock / 1000, fpFailCount);
+            Serial.printf("[FP] %u회 틀림 — %lu초 동안 지문 읽기 중지\n", fpFailCount, lock / 1000);
             char note[17];
-            snprintf(note, sizeof(note), "FP LOCKED %lus", FP_LOCKOUT_MS / 1000);
-            lcdNote(note, FP_LOCKOUT_MS);
+            snprintf(note, sizeof(note), "FP LOCKED %lus", lock / 1000);
+            lcdNote(note, lock);
             notifyLock();
             publishEvent("FP_LOCKOUT", detail);
+        } else {
+            lcdNote("FINGER NO MATCH");
+            notifyFail();
         }
     } else if (fpSawSearchErr) {
         fpStats.searchErr++;
@@ -934,12 +971,25 @@ void fpPoll() {
     if (fpLockedOut) {
         if ((long)(now - fpLockoutUntil) < 0) return;   // 아직 잠금 시간 안
         fpLockedOut = false;
-        Serial.println("[FP] 읽기 재개");
+        fpStore.putUInt("lockms", 0);
+        Serial.printf("[FP] 읽기 재개 (틀린 횟수 %u — 다음 제한은 %u회째)\n", fpFailCount,
+                      (unsigned)((fpFailCount / FP_FAIL_STEP + 1) * FP_FAIL_STEP));
     }
     if (now - fpLastPoll < FP_POLL_MS) return;
     fpLastPoll = now;
 
     uint8_t p = finger.getImage();
+    if (fpSealed) {                        // 봉인 중 — 판정하지 않고, 손가락을 대면 «봉인» 만 보여 준다 (횟수에도 안 넣는다)
+        if (p == FINGERPRINT_NOFINGER) {
+            fpWaitLift = false;
+        } else if (p == FINGERPRINT_OK && !fpWaitLift) {
+            Serial.println("[FP] 지문 봉인 중 — 키패드·디스코드로 열면 풀립니다");
+            lcdNote("FP SEALED");
+            notifyLock();
+            fpWaitLift = true;
+        }
+        return;
+    }
     if (fpWaitLift) {                      // 판정한 손가락이 떨어질 때까지는 다시 판정하지 않는다
         if (p == FINGERPRINT_NOFINGER) fpWaitLift = false;
         return;
@@ -972,8 +1022,7 @@ void fpPoll() {
         fpTries = 0;
         fpSawNoMatch = false;
         fpSawSearchErr = false;
-        fpFailCount = 0;
-        fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
+        fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다 (틀린 횟수는 열림 전이에서 fpOnSafeOpened 가 지운다)
         snprintf(detail, sizeof(detail), "id=%u,conf=%u", finger.fingerID, finger.confidence);
         Serial.printf("[FP] 일치 id=%u 신뢰도=%u\n", finger.fingerID, finger.confidence);
         char note[17];
@@ -990,6 +1039,21 @@ void fpPoll() {
         fpSawSearchErr = true;
         if (fpTries >= fpRetryFrames) fpTouchFinish(true);
     }
+}
+
+// 금고가 열렸을 때 (6-1 pinOnSafeOpened 가 부른다) — 틀린 횟수·제한·봉인을 지운다.
+// 봉인 중에는 지문으로 못 여니, 여기 오는 것은 키패드·디스코드(또는 개발용 시리얼)로 연 때다 — 구조안대로 지문 봉인이 풀린다
+void fpOnSafeOpened(const char* reason) {
+    if (fpFailCount == 0 && !fpLockedOut && !fpSealed) return;
+    Serial.printf("[FP] 금고가 열려(%s) 틀린 횟수 %u → 0%s%s\n", reason, fpFailCount,
+                  fpLockedOut ? " · 읽기 제한 풀림" : "", fpSealed ? " · 지문 봉인 풀림" : "");
+    if (fpSealed) publishEvent("FP_UNSEALED", reason);
+    fpFailCount = 0;
+    fpLockedOut = false;
+    fpSealed = false;
+    fpStore.putUChar("fails", 0);
+    fpStore.putUInt("lockms", 0);
+    fpStore.putBool("sealed", false);
 }
 
 // 시리얼 'n' — 센서에 등록된 지문 수
@@ -1810,7 +1874,7 @@ void pinOnSafeOpened(const char* reason) {
             pinStore.putBool("sealed", false);
         }
     }
-    fpFailCount = 0;   // 지문 연속 불일치 횟수도 0 (구조안 «입력 실패» — 어느 방법으로 열든)
+    fpOnSafeOpened(reason);   // 지문 틀린 횟수·제한·봉인도 0 (구조안 «입력 실패» — 어느 방법으로 열든, 봉인은 키패드·디스코드로 열 때)
 }
 
 // 5-2 의 RGB 가 본다 — 관리자 메뉴·새 비번·지문 등록(시리얼 e 포함) 중이면 «설정 모드»(파랑)
@@ -1888,6 +1952,10 @@ bool keypadLcdText(char* out, size_t len) {
     if (pinLocked) {
         unsigned long left = (long)(pinLockUntil - millis()) > 0 ? (pinLockUntil - millis() + 999) / 1000 : 0;
         snprintf(out, len, "KEY LOCK %lu:%02lu", left / 60, left % 60);
+        return true;
+    }
+    if (fpSealed) {   // 6 의 지문 봉인 — 키패드는 쓸 수 있으니 키패드 줄 뒤에 보인다
+        snprintf(out, len, "FP SEALED");
         return true;
     }
     return false;
