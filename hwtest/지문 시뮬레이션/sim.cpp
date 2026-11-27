@@ -1,0 +1,359 @@
+// 호스트 시뮬레이션 — 저장소 src/main.cpp 의 «6. 지문 인식» 블록을 그대로 뽑아(fp_block.inc) 가짜 센서에 붙여 돌린다.
+// 하드웨어 시험이 아니다: 센서 응답은 이 파일이 정한 대본이고, 보는 것은 상태 머신 논리뿐이다.
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cstdarg>
+#include <string>
+#include <vector>
+#include <deque>
+#include <utility>
+
+typedef uint8_t byte;
+
+// ---------- 가짜 Arduino ----------
+static unsigned long g_ms = 1000;
+unsigned long millis() { return g_ms; }
+
+static std::vector<std::string> g_log;
+static std::vector<std::pair<std::string, std::string>> g_events;
+
+struct FakeSerial {
+    std::string cur;
+    void append(const std::string& s) {
+        cur += s;
+        size_t pos;
+        while ((pos = cur.find('\n')) != std::string::npos) {
+            g_log.push_back(cur.substr(0, pos));
+            cur.erase(0, pos + 1);
+        }
+    }
+    void printf(const char* fmt, ...) {
+        char buf[768];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        append(buf);
+    }
+    void println(const char* s) { append(std::string(s) + "\n"); }
+};
+FakeSerial Serial;
+
+struct HardwareSerial {};
+HardwareSerial Serial2;
+
+#define FINGERPRINT_OK 0x00
+#define FINGERPRINT_NOFINGER 0x02
+#define FINGERPRINT_IMAGEMESS 0x06
+#define FINGERPRINT_NOTFOUND 0x09
+#define FINGERPRINT_ENROLLMISMATCH 0x0A
+#define FINGERPRINT_BADLOCATION 0x0B
+
+struct SearchRes { uint8_t code; uint16_t id; uint16_t conf; };
+
+struct Adafruit_Fingerprint {
+    uint16_t fingerID = 0xFFFF, confidence = 0xFFFF, templateCount = 0, capacity = 162, security_level = 3;
+    uint8_t img = FINGERPRINT_NOFINGER;           // 지금 getImage() 가 돌려줄 값
+    std::deque<uint8_t> tzQ;                      // image2Tz 결과 대본 (비면 OK)
+    std::deque<SearchRes> searchQ;                // 검색 결과 대본 (비면 NOTFOUND)
+    uint8_t createCode = 0, storeCode = 0;
+    bool ignoreSecWrite = false, pwOk = true;
+    int getImageCalls = 0, searchCalls = 0, tzCalls = 0;
+
+    explicit Adafruit_Fingerprint(HardwareSerial*) {}
+    void begin(uint32_t) {}
+    bool verifyPassword() { return pwOk; }
+    uint8_t getParameters() { return 0; }
+    uint8_t getTemplateCount() { return 0; }
+    uint8_t getImage() { getImageCalls++; return img; }
+    uint8_t image2Tz(uint8_t) {
+        tzCalls++;
+        if (tzQ.empty()) return 0;
+        uint8_t r = tzQ.front();
+        tzQ.pop_front();
+        return r;
+    }
+    uint8_t fingerFastSearch() {
+        searchCalls++;
+        SearchRes r{FINGERPRINT_NOTFOUND, 0xFFFF, 0xFFFF};
+        if (!searchQ.empty()) { r = searchQ.front(); searchQ.pop_front(); }
+        fingerID = r.id;
+        confidence = r.conf;
+        return r.code;
+    }
+    uint8_t createModel() { return createCode; }
+    uint8_t storeModel(uint16_t) { return storeCode; }
+    uint8_t emptyDatabase() { return 0; }
+    uint8_t setSecurityLevel(uint8_t l) { if (!ignoreSecWrite) security_level = l; return 0; }
+};
+
+struct Preferences {
+    uint16_t nextId = 1;
+    bool begin(const char*, bool) { return true; }
+    uint16_t getUShort(const char*, uint16_t d) { return nextId ? nextId : d; }
+    size_t putUShort(const char*, uint16_t v) { nextId = v; return 2; }
+};
+
+enum SafeState { STATE_LOCKED, STATE_OPENING_WINDOW, STATE_SOLENOID_ACTIVE, STATE_OPEN, STATE_CLOSING, STATE_AJAR_WARNING, STATE_FORCED_ENTRY };
+SafeState currentState = STATE_LOCKED;
+void changeState(SafeState s, const char* reason) {
+    currentState = s;
+    g_log.push_back(std::string("[FSM 전이] -> ") + (s == STATE_OPENING_WINDOW ? "OPENING_WINDOW" : "OTHER") + " (이유: " + reason + ")");
+}
+void publishEvent(const char* t, const char* d) { g_events.push_back({t, d}); }
+
+// ---------- 실제 소스 블록 ----------
+#include "fp_block.inc"
+
+// ---------- 시험 틀 ----------
+static int g_fail = 0, g_pass = 0;
+#define EXPECT(cond, msg) do { if (cond) { g_pass++; } else { g_fail++; printf("  ✗ 실패: %s  (줄 %d)\n", msg, __LINE__); } } while (0)
+
+static int countLog(const char* sub) {
+    int n = 0;
+    for (auto& l : g_log) if (l.find(sub) != std::string::npos) n++;
+    return n;
+}
+static int countEvent(const char* type, const char* detail = nullptr) {
+    int n = 0;
+    for (auto& e : g_events) if (e.first == type && (!detail || e.second == detail)) n++;
+    return n;
+}
+static void fingerOn()  { finger.img = FINGERPRINT_OK; }
+static void fingerOff() { finger.img = FINGERPRINT_NOFINGER; }
+static void tick(int ms = 200) { g_ms += ms; fpEnrollStep(); fpPoll(); }
+
+static void resetAll(uint8_t retry) {
+    finger = Adafruit_Fingerprint(&Serial2);
+    fpStore.nextId = 1;
+    fpNextId = 1;
+    fpAvailable = true;
+    fpWaitLift = false;
+    fpFailCount = 0;
+    fpLockedOut = false;
+    fpLockoutUntil = 0;
+    fpLastPoll = 0;
+    fpRetryFrames = retry;
+    fpTries = 0;
+    fpSawNoMatch = false;
+    fpSawSearchErr = false;
+    fpResetStats();
+    fpEnrollStage = FP_ENROLL_IDLE;
+    currentState = STATE_LOCKED;
+    g_log.clear();
+    g_events.clear();
+    g_ms += 100000;
+}
+static void title(const char* t) { printf("• %s\n", t); }
+
+int main() {
+    // ----- A. 시도 1회(= 마진 없음, 예전 동작과 같아야 한다) -----
+    title("A. 시도 1회: 불일치는 한 번, 올려 둔 채로는 더 안 쌓임(R6), 떼면 다시 판정");
+    resetAll(1);
+    fingerOn(); finger.tzQ = {0}; finger.searchQ = {{FINGERPRINT_NOTFOUND, 0xFFFF, 0xFFFF}};
+    tick();
+    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "첫 터치 불일치 (1/5)");
+    for (int i = 0; i < 10; i++) tick();
+    EXPECT(countLog("불일치") == 1, "손가락을 올려 둔 채 2초 — 불일치는 한 번만");
+    EXPECT(finger.searchCalls == 1, "올려 둔 동안 검색을 다시 부르지 않음");
+    fingerOff(); tick();
+    EXPECT(!fpWaitLift, "뗐더니 대기가 풀림");
+    fingerOn(); finger.tzQ = {0}; tick();
+    EXPECT(countLog("[FP] 불일치 (2/5)") == 1, "다시 올리면 (2/5)");
+
+    title("A2. 시도 1회: 특징을 못 뽑으면 불일치로 안 센다");
+    resetAll(1);
+    fingerOn(); finger.tzQ = {FINGERPRINT_IMAGEMESS};
+    tick();
+    EXPECT(countLog("불일치") == 0, "특징 추출 실패는 불일치 아님");
+    EXPECT(fpStats.featFail == 1 && fpStats.touches == 1, "통계: 특징 추출 실패 1·터치 1");
+    EXPECT(fpWaitLift, "뗄 때까지 기다림");
+    EXPECT(finger.searchCalls == 0, "검색까지 안 감");
+
+    // ----- B~F. 시도 3회 -----
+    title("B. 시도 3회: 두 번째 사진에서 일치 → 불일치 로그 없이 열림, 통계에 «다시 찍어서» 1");
+    resetAll(3);
+    fingerOn(); finger.tzQ = {0, 0};
+    finger.searchQ = {{FINGERPRINT_NOTFOUND, 0xFFFF, 0xFFFF}, {FINGERPRINT_OK, 1, 120}};
+    tick();
+    EXPECT(countLog("불일치") == 0 && currentState == STATE_LOCKED, "첫 사진 못 찾아도 아직 판정 안 끝남");
+    tick();
+    EXPECT(countLog("[FP] 일치 id=1 신뢰도=120") == 1, "두 번째 사진에서 일치 로그(설계 문구 그대로)");
+    EXPECT(currentState == STATE_OPENING_WINDOW, "OPENING_WINDOW 로 전이");
+    EXPECT(countLog("FINGERPRINT_VERIFIED") == 1, "이유 FINGERPRINT_VERIFIED");
+    EXPECT(countEvent("FP_MATCH", "id=1,conf=120") == 1, "FP_MATCH 이벤트");
+    EXPECT(countLog("불일치") == 0, "불일치 로그 없음");
+    EXPECT(fpStats.matched == 1 && fpStats.matchedRetry == 1 && fpStats.mismatched == 0, "통계: 일치 1(다시 찍어서 1)·불일치 0");
+    EXPECT(fpFailCount == 0, "연속 불일치 0");
+    EXPECT(finger.searchCalls == 2, "검색 2번");
+    fpPrintStats();
+    EXPECT(countLog("[FP 통계] 터치 1 · 일치 1 (그중 다시 찍어서 1) · 불일치 0") == 1, "통계 줄 형식");
+    EXPECT(countLog("신뢰도 최소 120 평균 120 최대 120") == 1, "신뢰도 최소·평균·최대");
+    EXPECT(countLog("일치율 100% (첫 사진만이면 0%)") == 1, "일치율과 첫 사진만 일치율");
+
+    title("C. 시도 3회: 세 번 다 못 찾으면 그때 불일치 1회");
+    resetAll(3);
+    fingerOn();
+    tick(); tick();
+    EXPECT(countLog("불일치") == 0, "두 번째 사진까지는 안 셈");
+    tick();
+    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "세 번째 사진에서 불일치 (1/5) 한 번");
+    for (int i = 0; i < 10; i++) tick();
+    EXPECT(countLog("불일치") == 1 && finger.searchCalls == 3, "올려 둔 채 더 안 쌓임(R6) · 검색은 3번뿐");
+    EXPECT(fpStats.mismatched == 1 && fpStats.touches == 1, "통계: 불일치 1·터치 1");
+
+    title("D. 시도 3회: 한 번 못 찾고 손가락을 떼면 그때 불일치 1회");
+    resetAll(3);
+    fingerOn(); tick();
+    EXPECT(countLog("불일치") == 0, "아직 세지 않음");
+    fingerOff(); tick();
+    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "뗄 때 불일치 1회");
+    EXPECT(!fpWaitLift, "이미 뗐으니 대기 없음");
+
+    title("E. 시도 3회: 특징만 3번 못 뽑으면 불일치 아님");
+    resetAll(3);
+    fingerOn(); finger.tzQ = {6, 6, 6};
+    tick(); tick(); tick();
+    EXPECT(countLog("불일치") == 0, "불일치 로그 없음");
+    EXPECT(fpStats.featFail == 1 && fpStats.touches == 1, "통계: 특징 추출 실패 1");
+    EXPECT(fpWaitLift, "시도를 다 써서 뗄 때까지 기다림");
+
+    title("F. 시도 3회: 못 찾음 → 특징 실패 → 떼기 = 불일치 1회(못 찾음이 한 번이라도 있었으므로)");
+    resetAll(3);
+    fingerOn(); finger.tzQ = {0, 6};
+    tick(); tick();
+    fingerOff(); tick();
+    EXPECT(countLog("[FP] 불일치 (1/5)") == 1 && fpStats.mismatched == 1, "불일치 1회");
+
+    title("F2. 검색 통신 오류는 로그만, 횟수에 안 넣음");
+    resetAll(1);
+    fingerOn(); finger.searchQ = {{0x01, 0xFFFF, 0xFFFF}};
+    tick();
+    EXPECT(countLog("[FP] 검색 실패 (코드 1)") == 1, "검색 실패 로그");
+    EXPECT(countLog("불일치") == 0 && fpStats.searchErr == 1, "불일치 아님 · 통계 검색 오류 1");
+
+    // ----- G. 잠금 -----
+    title("G. 연속 5회 불일치 → 30초 잠금 → 재개 (시도 1회)");
+    resetAll(1);
+    for (int i = 1; i <= 5; i++) { fingerOn(); tick(); fingerOff(); tick(); }
+    EXPECT(countLog("[FP] 불일치 (1/5)") == 1 && countLog("[FP] 불일치 (5/5)") == 1, "(1/5) … (5/5)");
+    EXPECT(countLog("[FP] 연속 5회 불일치 — 30초 동안 지문 읽기 중지") == 1, "잠금 로그 문구");
+    EXPECT(countEvent("FP_LOCKOUT", "30s") == 1, "FP_LOCKOUT 이벤트");
+    int callsBefore = finger.getImageCalls;
+    fingerOn();
+    for (int i = 0; i < 100; i++) tick();   // 20초
+    EXPECT(finger.getImageCalls == callsBefore, "잠금 동안 센서를 안 부름");
+    g_ms += 15000; tick();
+    EXPECT(countLog("[FP] 읽기 재개") == 1, "30초 뒤 읽기 재개 한 번");
+    int searchesBefore = finger.searchCalls;
+    for (int i = 0; i < 10; i++) tick();
+    EXPECT(finger.searchCalls == searchesBefore, "재개 직후에도 손가락을 올려 둔 채면 판정 안 함(떼야 함)");
+    fingerOff(); tick(); fingerOn(); tick();
+    EXPECT(finger.searchCalls == searchesBefore + 1, "뗐다 올리면 판정");
+
+    title("G2. 시도 3회에서도 5터치 → 잠금 (터치당 한 번 센다)");
+    resetAll(3);
+    for (int i = 1; i <= 5; i++) { fingerOn(); tick(); tick(); tick(); fingerOff(); tick(); }
+    EXPECT(countLog("[FP] 불일치 (5/5)") == 1 && countLog("[FP] 불일치 (6/5)") == 0, "5번째에서 잠금");
+    EXPECT(countLog("[FP] 연속 5회 불일치") == 1, "잠금 로그 한 번");
+
+    // ----- H. 등록 (판정 B-2) -----
+    title("H. 등록: e → 올림 → 뗌 → 다시 올림 → 완료, 끝난 손가락은 바로 판정하지 않음");
+    resetAll(3);
+    fpEnrollStart();
+    EXPECT(countLog("[FP 등록] 손가락을 올려 주세요 (id=1)") == 1, "안내 1");
+    fingerOn(); finger.tzQ = {0};
+    tick();
+    EXPECT(countLog("[FP 등록] 손가락을 떼 주세요") == 1, "안내 2");
+    tick();
+    EXPECT(countLog("같은 손가락을 다시 올려 주세요") == 0, "손가락을 안 뗐으면 다음 단계로 안 감");
+    fingerOff(); tick();
+    EXPECT(countLog("[FP 등록] 같은 손가락을 다시 올려 주세요") == 1, "안내 3");
+    fingerOn(); finger.tzQ = {0};
+    tick();
+    EXPECT(countLog("[FP 등록] 완료 id=1") == 1, "완료 id=1");
+    EXPECT(fpNextId == 2 && fpStore.nextId == 2, "다음 번호 2 를 NVS 에 저장");
+    EXPECT(countEvent("FP_ENROLLED", "id=1") == 1, "FP_ENROLLED 이벤트");
+    for (int i = 0; i < 6; i++) tick();
+    EXPECT(countLog("[FP] 일치") == 0 && countLog("불일치") == 0 && finger.searchCalls == 0, "등록 직후 센서 위의 손가락은 판정하지 않음");
+    fingerOff(); tick();
+    EXPECT(!fpWaitLift, "뗐더니 풀림");
+
+    title("H2. 등록 실패 이유 — MISMATCH·STORE·IMAGE·TIMEOUT·FULL");
+    resetAll(1);
+    fpEnrollStart(); fingerOn(); finger.tzQ = {0}; tick(); fingerOff(); tick(); fingerOn(); finger.tzQ = {0}; finger.createCode = FINGERPRINT_ENROLLMISMATCH; tick();
+    EXPECT(countLog("[FP 등록] 실패: MISMATCH") == 1 && fpNextId == 1, "MISMATCH · 번호 안 올림");
+    EXPECT(countEvent("FP_ENROLL_FAIL", "MISMATCH") == 1, "이벤트 MISMATCH");
+    resetAll(1);
+    fpEnrollStart(); fingerOn(); finger.tzQ = {0}; tick(); fingerOff(); tick(); fingerOn(); finger.tzQ = {0}; finger.storeCode = FINGERPRINT_BADLOCATION; tick();
+    EXPECT(countLog("[FP 등록] 실패: STORE") == 1, "STORE");
+    resetAll(1);
+    fpEnrollStart(); fingerOn(); finger.tzQ = {0}; tick(); fingerOff(); tick(); fingerOn(); finger.tzQ = {FINGERPRINT_IMAGEMESS}; tick();
+    EXPECT(countLog("[FP 등록] 실패: IMAGE") == 1, "IMAGE");
+    resetAll(1);
+    fpEnrollStart(); g_ms += 16000; tick();
+    EXPECT(countLog("[FP 등록] 실패: TIMEOUT") == 1, "TIMEOUT(15초)");
+    resetAll(1);
+    fpNextId = 163; fpEnrollStart();
+    EXPECT(countLog("[FP 등록] 실패: FULL") == 1, "FULL");
+
+    // ----- K. R2·R5 -----
+    title("K. 잠김이 아니면 읽지 않고 등록도 거절(R2)");
+    resetAll(3);
+    currentState = STATE_OPENING_WINDOW; fingerOn();
+    for (int i = 0; i < 10; i++) tick();
+    EXPECT(finger.getImageCalls == 0, "잠김이 아니면 센서를 안 부름");
+    fpEnrollStart();
+    EXPECT(countLog("[FP 등록] 잠김 상태에서만 등록할 수 있습니다") == 1, "e 거절 문구");
+    title("K2. 등록 중에는 판정하지 않음(R2)");
+    resetAll(3);
+    fpEnrollStart(); fingerOn(); finger.tzQ = {0}; tick();
+    EXPECT(countLog("[FP] 일치") == 0 && finger.searchCalls == 0, "등록 중 검색 안 함");
+
+    title("L. 센서가 없으면 명령은 메시지만, 읽기는 안 함(R5)");
+    resetAll(3);
+    fpAvailable = false; fingerOn();
+    for (int i = 0; i < 5; i++) tick();
+    EXPECT(finger.getImageCalls == 0, "센서 없음 — 센서 호출 0");
+    fpEnrollStart(); fpCountCommand(); fpClearCommand(); fpPrintStats(); fpCycleRetryCommand(); fpSetSecurityLevelCommand(2);
+    EXPECT(countLog("[FP] 센서가 없어 실행하지 않음") == 6, "6개 명령 모두 같은 문구");
+
+    // ----- N. 부팅 시 보안 단계 -----
+    title("N. 부팅: 보안 단계가 다르면 맞추고 센서가 답한 값을 찍는다");
+    resetAll(3);
+    fpAvailable = false; finger.security_level = 2;
+    fpInit();
+    EXPECT(countLog("[FP] 센서 연결 확인 (용량 162, 등록 0개)") == 1, "B-1 문구 그대로");
+    EXPECT(countLog("[FP] 보안 단계 2 → 3 요청 (쓰기 응답 코드 0, 센서가 답한 값 3)") == 1, "2 → 3 요청, 센서가 3 으로 답함");
+    EXPECT(countLog("[FP] 설정: 보안 단계 3 · 터치당 시도 3회") == 1, "설정 줄");
+    EXPECT(fpAvailable, "센서 사용 가능");
+    resetAll(3);
+    fpAvailable = false; finger.security_level = 2; finger.ignoreSecWrite = true;
+    fpInit();
+    EXPECT(countLog("센서가 답한 값 2)") == 1 && countLog("[FP] 설정: 보안 단계 2") == 1, "센서가 쓰기를 무시하면 읽은 값(2)이 그대로 로그에 남음");
+    resetAll(3);
+    fpAvailable = true; finger.pwOk = false;
+    fpInit();
+    EXPECT(countLog("[FP] 센서 응답 없음 — 지문 기능 끔") == 1 && !fpAvailable, "A-3 문구 · 지문 기능 끔");
+    EXPECT(countLog("[FP] 설정:") == 0, "응답 없으면 설정 줄 없음");
+    resetAll(3);
+    fpAvailable = false; finger.security_level = 3;
+    fpInit();
+    EXPECT(countLog("요청") == 0, "이미 3 이면 쓰지 않음");
+
+    title("O. 키 명령: 1~5 · t · P");
+    resetAll(3);
+    fpStats.touches = 5;
+    fpSetSecurityLevelCommand(2);
+    EXPECT(countLog("[FP] 보안 단계 2 요청 (쓰기 응답 코드 0, 센서가 답한 값 2) — 통계를 지웁니다") == 1 && fpStats.touches == 0, "단계 변경 + 통계 초기화");
+    fpCycleRetryCommand(); EXPECT(fpRetryFrames == 5, "t: 3 → 5");
+    fpCycleRetryCommand(); EXPECT(fpRetryFrames == 1, "t: 5 → 1");
+    fpCycleRetryCommand(); EXPECT(fpRetryFrames == 3, "t: 1 → 3");
+    EXPECT(countLog("[FP] 터치당 시도 5회로 바꿈 — 통계를 지웁니다") == 1, "t 로그");
+    fpPrintStats();
+    EXPECT(countLog("[FP 통계] 아직 판정한 터치 없음") == 1, "통계 없을 때 문구");
+
+    printf("\n결과: 통과 %d · 실패 %d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
