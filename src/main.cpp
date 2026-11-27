@@ -1627,9 +1627,21 @@ static void pinSetupSubmit() {
 // ⚠ 임시 1234# (2026-11-28, 사용자 «그럼 1234# 만 순서대로 눌리면 열리는걸 임시로 넣어줘봐 정상적으로 열린걸로 판정되게 해서»)
 //   잠김 상태에서 1234# → 비번이 맞은 것으로 치고(KEYPAD_VERIFIED) 곧바로 뚜껑을 당긴 것으로 쳐서(시리얼 'o' 와 같다) 솔레노이드 2.5초 → 열림.
 //   뚜껑 스위치를 금고에 달기 전에 솔레노이드를 키패드로 시험하려는 것이다. 등록된 비번이 없어도 받는다.
-//   열린 뒤 다시 잠그려면 뚜껑 스위치를 뗐다가 3초 눌러 둔다(시리얼이면 'c').
+//   열린 뒤 다시 잠그는 길은 아래 TEMP_LOCK_NO_LID 두 가지와, 뚜껑 스위치를 뗐다가 3초 눌러 두기(시리얼이면 'c')다.
 //   ⚠ 누구나 아는 값이라 그대로 두면 아무나 연다 — 시험이 끝나면 TEMP_PIN_1234 를 false 로 바꾸거나 이 블록을 지운다.
 const bool TEMP_PIN_1234 = true;
+
+// ⚠ 임시 잠금 두 가지 (2026-11-28, 사용자 «달려는 있는데 눌리지가 않는 상태라 안달린거랑 진배 없어 그렇게 넣어줘.
+//   아니면 임시로 열고나서 oT가 눌렸다 펴짐 판정이 되면 자동으로 잠기게 하던가»)
+//   뚜껑 스위치가 닫힌 뚜껑에 눌리지 않아, 열린 뒤 «닫는 중» 으로 못 가고 열림에 머문다(키패드도 잠김에서만 받는다). 그동안 쓰는 길:
+//   ① # 를 2초 누르고 있으면 잠김 — 열림·닫는 중·덜 닫힘에서만 (강제 개방 경보 중에는 안 받는다 — 비번 없이 경보를 끄게 되므로)
+//   ② 열림에서 걸쇠 신호(OT)가 «나옴 → 들어감 → 나옴» 으로 바뀌면 잠김 — 뚜껑을 닫을 때 걸쇠 혀가 받침에 밀려 들어갔다 튀어나오는 것.
+//      열림이 된 직후 TEMP_OT_SETTLE_MS 동안은 보지 않는다 (솔레노이드를 끈 직후 걸쇠가 튀어나오는 것을 닫힘으로 잘못 보지 않게 — 에이전트 판단).
+//      뚜껑을 연 채 손으로 혀를 밀었다 놓아도 잠김이 된다 — 임시라 받아들인다.
+//   ⚠ 뚜껑 스위치를 제자리에 달면 TEMP_LOCK_NO_LID 를 false 로 바꾼다. 둘 다 보드에서 아직 시험하지 않았다.
+const bool TEMP_LOCK_NO_LID = true;
+const unsigned long TEMP_LOCK_HOLD_MS  = 2000;   // # 누르고 있는 시간 (관리자 * 길게와 같은 값)
+const unsigned long TEMP_OT_SETTLE_MS  = 1500;   // 열림이 된 뒤 OT 를 안 보는 시간 (임시값 — 에이전트 판단)
 
 static bool tempPin1234Typed() {
     return TEMP_PIN_1234 && keyLen == 4 && memcmp(keyBuf, "1234", 4) == 0;
@@ -1922,6 +1934,18 @@ void keypadPoll() {
         keyDownAt = now;
         keyHoldDone = false;
         if (k >= 0) keypadOnKey(KEYPAD_MAP[k / 4][k % 4]);
+    }
+
+    // ⚠ 임시: # 길게 → 잠김 (열림·닫는 중·덜 닫힘에서만 — TEMP_LOCK_NO_LID 절)
+    if (TEMP_LOCK_NO_LID && keyStable >= 0 && !keyHoldDone && KEYPAD_MAP[keyStable / 4][keyStable % 4] == '#' &&
+        now - keyDownAt >= TEMP_LOCK_HOLD_MS) {
+        keyHoldDone = true;
+        if (currentState == STATE_OPEN || currentState == STATE_CLOSING || currentState == STATE_AJAR_WARNING) {
+            Serial.printf("[키패드] ⚠ 임시 # 길게 — %s 에서 잠급니다 (TEMP_LOCK_NO_LID — 뚜껑 스위치를 달면 끌 것)\n", stateCode(currentState));
+            lcdNote("TEMP # LOCK");
+            notifyOk();
+            changeState(STATE_LOCKED, "TEMP_HASH_HOLD");
+        }
     }
 
     // * 길게 → 관리자 비번 입력 (평소 단계 · 잠김 상태에서만. 누르고 있는 동안 한 번만)
@@ -2552,6 +2576,24 @@ void loop() {
             // 솔레노이드가 켜진 사이에 다시 닫혀 그 바뀜을 못 봤으면 여기서 닫는 중으로 (뚜껑 스위치 — 실측 전 코드)
             if (lidStable == 0 && lidClosedSince != 0) {
                 changeState(STATE_CLOSING, "SWITCH_PRESSED");
+                break;
+            }
+            // ⚠ 임시: 걸쇠 «나옴 → 들어감 → 나옴» 이면 잠김 (TEMP_LOCK_NO_LID 절 ②)
+            if (TEMP_LOCK_NO_LID) {
+                static unsigned long tempOtOpenAt = 0;   // 이번 열림이 시작된 시각 — 바뀌면 단계를 처음부터
+                static uint8_t tempOtStage = 0;          // 0 = 나옴을 기다림 · 1 = 나옴 봄, 들어감을 기다림 · 2 = 들어감 봄, 나옴을 기다림
+                if (tempOtOpenAt != stateTimer) {
+                    tempOtOpenAt = stateTimer;
+                    tempOtStage = 0;
+                }
+                if (now - stateTimer >= TEMP_OT_SETTLE_MS) {
+                    if (tempOtStage == 0 && otStable == 0) tempOtStage = 1;
+                    else if (tempOtStage == 1 && otStable == 1) tempOtStage = 2;
+                    else if (tempOtStage == 2 && otStable == 0) {
+                        Serial.println("[OT] ⚠ 임시 — 열림에서 걸쇠가 들어갔다 나옴 = 뚜껑이 닫혀 걸린 것으로 보고 잠급니다 (TEMP_LOCK_NO_LID)");
+                        changeState(STATE_LOCKED, "TEMP_LATCH_CLOSED");
+                    }
+                }
             }
             break;
 
