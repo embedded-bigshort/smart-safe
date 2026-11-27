@@ -8,6 +8,7 @@
 #include <vector>
 #include <deque>
 #include <utility>
+#include <map>
 
 typedef uint8_t byte;
 
@@ -89,17 +90,27 @@ struct Adafruit_Fingerprint {
     uint8_t setSecurityLevel(uint8_t l) { if (!ignoreSecWrite) security_level = l; return 0; }
 };
 
+// NVS 흉내 — 키마다 값 하나 (재부팅 흉내는 fpInit() 을 다시 부르면 된다)
 struct Preferences {
-    uint16_t nextId = 1;
+    std::map<std::string, uint32_t> kv;
     bool begin(const char*, bool) { return true; }
-    uint16_t getUShort(const char*, uint16_t d) { return nextId ? nextId : d; }
-    size_t putUShort(const char*, uint16_t v) { nextId = v; return 2; }
+    uint32_t get(const char* k, uint32_t d) { auto it = kv.find(k); return it == kv.end() ? d : it->second; }
+    uint16_t getUShort(const char* k, uint16_t d) { return (uint16_t)get(k, d); }
+    size_t putUShort(const char* k, uint16_t v) { kv[k] = v; return 2; }
+    uint8_t getUChar(const char* k, uint8_t d) { return (uint8_t)get(k, d); }
+    size_t putUChar(const char* k, uint8_t v) { kv[k] = v; return 1; }
+    bool getBool(const char* k, bool d) { return get(k, d) != 0; }
+    size_t putBool(const char* k, bool v) { kv[k] = v; return 1; }
+    uint32_t getUInt(const char* k, uint32_t d) { return get(k, d); }
+    size_t putUInt(const char* k, uint32_t v) { kv[k] = v; return 4; }
 };
 
 enum SafeState { STATE_LOCKED, STATE_OPENING_WINDOW, STATE_SOLENOID_ACTIVE, STATE_OPEN, STATE_CLOSING, STATE_AJAR_WARNING, STATE_FORCED_ENTRY };
 SafeState currentState = STATE_LOCKED;
+void fpOnSafeOpened(const char* reason);   // fp_block.inc — 펌웨어 changeState 처럼 열림 전이에서 부른다 (6-1 pinOnSafeOpened 를 거쳐)
 void changeState(SafeState s, const char* reason) {
     currentState = s;
+    if (s == STATE_OPENING_WINDOW) fpOnSafeOpened(reason);
     g_log.push_back(std::string("[FSM 전이] -> ") + (s == STATE_OPENING_WINDOW ? "OPENING_WINDOW" : "OTHER") + " (이유: " + reason + ")");
 }
 void publishEvent(const char* t, const char* d) { g_events.push_back({t, d}); }
@@ -132,12 +143,13 @@ static void tick(int ms = 200) { g_ms += ms; fpEnrollStep(); fpPoll(); }
 
 static void resetAll(uint8_t retry) {
     finger = Adafruit_Fingerprint(&Serial2);
-    fpStore.nextId = 1;
+    fpStore.kv.clear();
     fpNextId = 1;
     fpAvailable = true;
     fpWaitLift = false;
     fpFailCount = 0;
     fpLockedOut = false;
+    fpSealed = false;
     fpLockoutUntil = 0;
     fpLastPoll = 0;
     fpRetryFrames = retry;
@@ -159,14 +171,14 @@ int main() {
     resetAll(1);
     fingerOn(); finger.tzQ = {0}; finger.searchQ = {{FINGERPRINT_NOTFOUND, 0xFFFF, 0xFFFF}};
     tick();
-    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "첫 터치 불일치 (1/5)");
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1, "첫 터치 불일치 (1회째)");
     for (int i = 0; i < 10; i++) tick();
     EXPECT(countLog("불일치") == 1, "손가락을 올려 둔 채 2초 — 불일치는 한 번만");
     EXPECT(finger.searchCalls == 1, "올려 둔 동안 검색을 다시 부르지 않음");
     fingerOff(); tick();
     EXPECT(!fpWaitLift, "뗐더니 대기가 풀림");
     fingerOn(); finger.tzQ = {0}; tick();
-    EXPECT(countLog("[FP] 불일치 (2/5)") == 1, "다시 올리면 (2/5)");
+    EXPECT(countLog("[FP] 불일치 (2회째") == 1, "다시 올리면 (2회째)");
 
     title("A2. 시도 1회: 특징을 못 뽑으면 불일치로 안 센다");
     resetAll(1);
@@ -204,7 +216,7 @@ int main() {
     tick(); tick();
     EXPECT(countLog("불일치") == 0, "두 번째 사진까지는 안 셈");
     tick();
-    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "세 번째 사진에서 불일치 (1/5) 한 번");
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1, "세 번째 사진에서 불일치 (1회째) 한 번");
     for (int i = 0; i < 10; i++) tick();
     EXPECT(countLog("불일치") == 1 && finger.searchCalls == 3, "올려 둔 채 더 안 쌓임(R6) · 검색은 3번뿐");
     EXPECT(fpStats.mismatched == 1 && fpStats.touches == 1, "통계: 불일치 1·터치 1");
@@ -214,7 +226,7 @@ int main() {
     fingerOn(); tick();
     EXPECT(countLog("불일치") == 0, "아직 세지 않음");
     fingerOff(); tick();
-    EXPECT(countLog("[FP] 불일치 (1/5)") == 1, "뗄 때 불일치 1회");
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1, "뗄 때 불일치 1회");
     EXPECT(!fpWaitLift, "이미 뗐으니 대기 없음");
 
     title("E. 시도 3회: 특징만 3번 못 뽑으면 불일치 아님");
@@ -230,7 +242,7 @@ int main() {
     fingerOn(); finger.tzQ = {0, 6};
     tick(); tick();
     fingerOff(); tick();
-    EXPECT(countLog("[FP] 불일치 (1/5)") == 1 && fpStats.mismatched == 1, "불일치 1회");
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && fpStats.mismatched == 1, "불일치 1회");
 
     title("F2. 검색 통신 오류는 로그만, 횟수에 안 넣음");
     resetAll(1);
@@ -240,12 +252,14 @@ int main() {
     EXPECT(countLog("불일치") == 0 && fpStats.searchErr == 1, "불일치 아님 · 통계 검색 오류 1");
 
     // ----- G. 잠금 -----
-    title("G. 연속 5회 불일치 → 30초 잠금 → 재개 (시도 1회)");
+    title("G. 5회 불일치 → 30초 잠금 → 재개 (시도 1회)");
     resetAll(1);
     for (int i = 1; i <= 5; i++) { fingerOn(); tick(); fingerOff(); tick(); }
-    EXPECT(countLog("[FP] 불일치 (1/5)") == 1 && countLog("[FP] 불일치 (5/5)") == 1, "(1/5) … (5/5)");
-    EXPECT(countLog("[FP] 연속 5회 불일치 — 30초 동안 지문 읽기 중지") == 1, "잠금 로그 문구");
-    EXPECT(countEvent("FP_LOCKOUT", "30s") == 1, "FP_LOCKOUT 이벤트");
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && countLog("[FP] 불일치 (5회째") == 1, "(1회째) … (5회째)");
+    EXPECT(countLog("[FP] 5회 틀림 — 30초 동안 지문 읽기 중지") == 1, "잠금 로그 문구");
+    EXPECT(countEvent("FP_LOCKOUT", "30s fails=5") == 1, "FP_LOCKOUT 이벤트 (30s fails=5)");
+    EXPECT(countEvent("FP_NOMATCH") == 5 && countEvent("FP_NOMATCH", "fail=5") == 1, "FP_NOMATCH 는 매번 (기록용)");
+    EXPECT(fpStore.kv["fails"] == 5 && fpStore.kv["lockms"] == 30000, "NVS: 틀린 횟수 5 · 제한 30000ms");
     int callsBefore = finger.getImageCalls;
     fingerOn();
     for (int i = 0; i < 100; i++) tick();   // 20초
@@ -257,12 +271,60 @@ int main() {
     EXPECT(finger.searchCalls == searchesBefore, "재개 직후에도 손가락을 올려 둔 채면 판정 안 함(떼야 함)");
     fingerOff(); tick(); fingerOn(); tick();
     EXPECT(finger.searchCalls == searchesBefore + 1, "뗐다 올리면 판정");
+    EXPECT(fpFailCount == 6 && fpStore.kv["lockms"] == 0, "재개 뒤 횟수는 이어서 센다(6) · NVS 제한 지움");
 
     title("G2. 시도 3회에서도 5터치 → 잠금 (터치당 한 번 센다)");
     resetAll(3);
     for (int i = 1; i <= 5; i++) { fingerOn(); tick(); tick(); tick(); fingerOff(); tick(); }
-    EXPECT(countLog("[FP] 불일치 (5/5)") == 1 && countLog("[FP] 불일치 (6/5)") == 0, "5번째에서 잠금");
-    EXPECT(countLog("[FP] 연속 5회 불일치") == 1, "잠금 로그 한 번");
+    EXPECT(countLog("[FP] 불일치 (5회째") == 1 && countLog("[FP] 불일치 (6회째") == 0, "5번째에서 잠금");
+    EXPECT(countLog("[FP] 5회 틀림") == 1, "잠금 로그 한 번");
+
+    // ----- G3~G6. 단계식 (구조안 «지문 실패» — 5회 30초 · 10회 1분 · 15회 봉인) -----
+    title("G3. 10회째 1분 제한 · 15회째 지문 봉인 · 봉인 중엔 판정 안 함");
+    resetAll(1);
+    for (int i = 1; i <= 15; i++) {
+        fingerOn(); tick(); fingerOff(); tick();
+        if (fpLockedOut) { g_ms += 61000; tick(); }   // 제한이 걸리면 지나가게
+    }
+    EXPECT(countEvent("FP_LOCKOUT", "30s fails=5") == 1 && countEvent("FP_LOCKOUT", "60s fails=10") == 1, "5회 30초 · 10회 60초");
+    EXPECT(countEvent("FP_LOCKOUT") == 2, "제한은 두 번뿐 (15회는 봉인)");
+    EXPECT(countEvent("FP_SEALED", "fails=15") == 1 && fpSealed, "15회째 FP_SEALED");
+    EXPECT(countLog("[FP] 15회 틀림 — 지문 봉인") == 1, "봉인 로그");
+    EXPECT(fpStore.kv["sealed"] == 1 && fpStore.kv["fails"] == 15, "NVS: 봉인 · 15");
+    int s3 = finger.searchCalls;
+    finger.searchQ = {{FINGERPRINT_OK, 1, 150}};
+    fingerOn(); tick();
+    for (int i = 0; i < 5; i++) tick();
+    EXPECT(finger.searchCalls == s3 && currentState == STATE_LOCKED, "봉인 중엔 맞는 지문도 검색·열기 안 함");
+    EXPECT(countLog("[FP] 지문 봉인 중") == 1, "손가락을 대면 «봉인 중» 한 번 (올려 둔 채면 더 안 찍음)");
+    EXPECT(fpFailCount == 15, "봉인 중 터치는 횟수에 안 넣음");
+    fingerOff(); tick(); fingerOn(); tick();
+    EXPECT(countLog("[FP] 지문 봉인 중") == 2, "뗐다 대면 다시 «봉인 중»");
+
+    title("G4. 봉인 중 키패드로 열면 봉인·횟수 풀림 (FP_UNSEALED)");
+    changeState(STATE_OPENING_WINDOW, "KEYPAD_PIN_VERIFIED");
+    EXPECT(!fpSealed && fpFailCount == 0 && !fpLockedOut, "봉인·횟수·제한 풀림");
+    EXPECT(countEvent("FP_UNSEALED", "KEYPAD_PIN_VERIFIED") == 1, "FP_UNSEALED 이벤트 (어느 방법으로 열었나)");
+    EXPECT(fpStore.kv["sealed"] == 0 && fpStore.kv["fails"] == 0 && fpStore.kv["lockms"] == 0, "NVS 도 지움");
+
+    title("G5. 3번 틀린 뒤 지문으로 열면 횟수가 0 (NVS 포함) · 봉인 아니면 FP_UNSEALED 없음");
+    resetAll(1);
+    for (int i = 1; i <= 3; i++) { fingerOn(); tick(); fingerOff(); tick(); }
+    EXPECT(fpStore.kv["fails"] == 3, "NVS 3");
+    fingerOn(); finger.searchQ = {{FINGERPRINT_OK, 2, 140}}; tick();
+    EXPECT(currentState == STATE_OPENING_WINDOW && fpFailCount == 0 && fpStore.kv["fails"] == 0, "열림 → 0 (NVS 도)");
+    EXPECT(countEvent("FP_UNSEALED") == 0, "봉인이 아니었으니 FP_UNSEALED 없음");
+
+    title("G6. 재부팅해도 이어진다 — NVS 에서 횟수·제한·봉인을 읽음");
+    resetAll(1);
+    fpStore.kv["fails"] = 7; fpStore.kv["lockms"] = 60000; fpStore.kv["sealed"] = 0;
+    fpInit();
+    EXPECT(fpFailCount == 7 && fpLockedOut && fpLockoutUntil == g_ms + 60000, "횟수 7 · 제한은 처음부터 다시 60초");
+    EXPECT(countLog("[FP] 틀린 횟수 7 · 읽기 제한 중 (재부팅 전부터)") == 1, "부팅 로그");
+    resetAll(1);
+    fpStore.kv["fails"] = 15; fpStore.kv["sealed"] = 1;
+    fpInit();
+    EXPECT(fpSealed && fpFailCount == 15, "봉인도 이어짐");
 
     // ----- H. 등록 (판정 B-2) -----
     title("H. 등록: e → 올림 → 뗌 → 다시 올림 → 완료, 끝난 손가락은 바로 판정하지 않음");
@@ -279,7 +341,7 @@ int main() {
     fingerOn(); finger.tzQ = {0};
     tick();
     EXPECT(countLog("[FP 등록] 완료 id=1") == 1, "완료 id=1");
-    EXPECT(fpNextId == 2 && fpStore.nextId == 2, "다음 번호 2 를 NVS 에 저장");
+    EXPECT(fpNextId == 2 && fpStore.kv["next_id"] == 2, "다음 번호 2 를 NVS 에 저장");
     EXPECT(countEvent("FP_ENROLLED", "id=1") == 1, "FP_ENROLLED 이벤트");
     for (int i = 0; i < 6; i++) tick();
     EXPECT(countLog("[FP] 일치") == 0 && countLog("불일치") == 0 && finger.searchCalls == 0, "등록 직후 센서 위의 손가락은 판정하지 않음");
