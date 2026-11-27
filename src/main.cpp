@@ -7,6 +7,8 @@
 #include <ArduinoJson.h>       // JSON 파싱/생성
 #include <time.h>             // NTP 시간 동기화
 #include "mbedtls/md.h"       // HMAC-SHA256 디지털 서명 검증
+#include "mbedtls/pkcs5.h"    // 키패드 비밀번호 해시 (PBKDF2)
+#include <esp_system.h>       // esp_fill_random (비밀번호 소금값)
 #include "mqtt_client.h"      // esp-mqtt 공식 클라이언트
 #include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
 #include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
@@ -392,6 +394,7 @@ void lcdLine(uint8_t row, const char* text) {
 }
 
 void lcdRefresh();
+bool keypadLcdText(char* out, size_t len);   // 6-1 키패드 — 등록 중·치는 중·제한·봉인일 때 2줄을 쓴다
 
 // 2줄에 잠깐 띄우는 안내 (지문 일치·등록 단계 등) — ms 가 지나면 통신 상태로 돌아간다
 void lcdNote(const char* text, unsigned long ms = 3000) {
@@ -435,7 +438,8 @@ void lcdRefresh() {
         lcdLine(1, lcdNoteText);
     } else {
         lcdNoteUntil = 0;
-        lcdLine(1, lcdLinkText());
+        char kp[17];
+        lcdLine(1, keypadLcdText(kp, sizeof(kp)) ? kp : lcdLinkText());
     }
 }
 
@@ -848,6 +852,348 @@ void fpCycleRetryCommand() {
 }
 
 // ==========================================
+// 6-1. 키패드 (4×4) · 비밀번호 열기
+// ==========================================
+// 스캔 = 시험 스케치 v2.8 그대로 (16키 실물 확인 2026-11-27): 행(1~4번 선) = 입력 풀업, 열(5~8번 선) = 한 줄씩 LOW, 30ms 흔들림 거르기.
+// 비밀번호 — 구조안 «사용자 관리» 결정(해시로만 저장)과 «입력 실패» 결정을 따른다:
+//  - NVS 이름공간 "pin" 에 PBKDF2-HMAC-SHA256(비번, 기기마다 무작위 소금값)만 둔다. 비번·누른 숫자는 시리얼에도 찍지 않는다(자릿수만).
+//  - 비번이 아직 없으면 키패드 열기는 꺼져 있다 (LCD «NO PIN SET»). 등록은 USB 시리얼 k 로 시작하고 숫자는 키패드로 두 번 친다
+//    — 지문 첫 등록이 USB 로만인 것과 같은 꼴. 구조안의 출고 비번 0000 · 관리자 인증 · 디스코드·웹에서 시작하는 등록은 넣지 않았다(결정 필요).
+//  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움 · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
+//  - 틀린 횟수 제한: 5·10회 5분 · 15회 30분 · 20·25회 5분 · 30회 봉인. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다.
+//    봉인은 디스코드 원격 열기로만 풀린다. 금고가 열리면(어느 방법이든) 키패드·지문 틀린 횟수는 0 이 된다.
+//  - 틀릴 때마다 디스코드로 알리는 것(구조안 결정)은 아직 없다 — 리스너가 모르는 이벤트 이름을 보내면 금고 상태로 잘못 읽어서, 서버 쪽을 먼저 고쳐야 한다.
+const char KEYPAD_MAP[4][4] = {{'1', '2', '3', 'A'}, {'4', '5', '6', 'B'}, {'7', '8', '9', 'C'}, {'*', '0', '#', 'D'}};
+const unsigned long KEY_DEBOUNCE_MS   = 30;     // 시험 스케치와 같은 값
+const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 (구조안에 자릿수 결정 없음)
+const uint8_t       PIN_MAX_LEN       = 8;      // 임시값
+const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간
+const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록 단계마다 기다리는 시간
+const uint32_t      PIN_KDF_ROUNDS    = 2000;   // 임시값 — 보드에서 «확인 N ms» 기록을 보고 고른다 (구조안: 느린 해시로 대입을 늦출 뿐, 막지는 못함)
+const uint8_t       PIN_SEAL_AT       = 30;     // 이 횟수에서 봉인 (구조안 «입력 실패»)
+#define PIN_SALT_LEN 16
+#define PIN_HASH_LEN 32
+
+Preferences pinStore;                 // 키: salt · hash · rounds · fails · lockms · sealed
+bool pinSet = false;
+uint8_t pinSalt[PIN_SALT_LEN];
+uint8_t pinHash[PIN_HASH_LEN];
+uint32_t pinRounds = PIN_KDF_ROUNDS;
+uint16_t pinFails = 0;                // 틀린 횟수 (금고가 열리면 0)
+bool pinSealed = false;               // 30회 봉인 — 디스코드 원격 열기로만 풀림
+bool pinLocked = false;               // 5분·30분 제한 중
+unsigned long pinLockUntil = 0;
+
+char keyBuf[PIN_MAX_LEN + 1];         // 지금 치고 있는 숫자 (확인·지움·시간 초과 때 0 으로 덮는다)
+uint8_t keyLen = 0;
+unsigned long keyLastAt = 0;
+int8_t keyRaw = -1, keyStable = -1;
+unsigned long keyRawSince = 0;
+
+enum PinSetupStage { PIN_SETUP_IDLE, PIN_SETUP_FIRST, PIN_SETUP_SECOND };
+PinSetupStage pinSetupStage = PIN_SETUP_IDLE;
+unsigned long pinSetupAt = 0;
+char pinSetupFirst[PIN_MAX_LEN + 1];
+
+static void keyBufClear() {
+    memset(keyBuf, 0, sizeof(keyBuf));
+    keyLen = 0;
+}
+
+// 틀린 횟수 → 제한 시간. 0 = 제한 없음 (봉인은 따로)
+static unsigned long pinLockoutFor(uint16_t fails) {
+    switch (fails) {
+        case 5: case 10: case 20: case 25: return 5UL * 60UL * 1000UL;
+        case 15:                           return 30UL * 60UL * 1000UL;
+        default:                           return 0;
+    }
+}
+
+static bool pinDerive(const char* pin, const uint8_t* salt, uint32_t rounds, uint8_t* out) {
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    int rc = mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+    if (rc == 0) {
+        rc = mbedtls_pkcs5_pbkdf2_hmac(&ctx, (const unsigned char*)pin, strlen(pin), salt, PIN_SALT_LEN, rounds, PIN_HASH_LEN, out);
+    }
+    mbedtls_md_free(&ctx);
+    return rc == 0;
+}
+
+static bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // 걸린 시간으로 어디서 틀렸는지 안 드러나게 끝까지 비교
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+void pinLoad() {
+    pinStore.begin("pin", false);
+    pinSet = pinStore.isKey("hash") && pinStore.isKey("salt") &&
+             pinStore.getBytes("hash", pinHash, PIN_HASH_LEN) == PIN_HASH_LEN &&
+             pinStore.getBytes("salt", pinSalt, PIN_SALT_LEN) == PIN_SALT_LEN;
+    pinRounds = pinStore.getUInt("rounds", PIN_KDF_ROUNDS);
+    pinFails = pinStore.getUShort("fails", 0);
+    pinSealed = pinStore.getBool("sealed", false);
+    uint32_t lockMs = pinStore.getUInt("lockms", 0);
+    if (lockMs > 0) {
+        // 재부팅 전에 얼마나 남았는지 모른다 — 처음부터 다시 센다 (전원을 뽑아 제한을 줄이지 못하게)
+        pinLocked = true;
+        pinLockUntil = millis() + lockMs;
+    }
+    Serial.printf("[키패드] 비밀번호 %s · 틀린 횟수 %u%s%s\n", pinSet ? "있음" : "없음 — 키패드 열기 꺼짐 (USB 시리얼 k 로 등록)",
+                  pinFails, pinLocked ? " · 입력 제한 중(재부팅 전부터)" : "", pinSealed ? " · 봉인 중" : "");
+}
+
+void keypadInit() {
+    for (int r = 0; r < 4; r++) pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);
+    for (int c = 0; c < 4; c++) pinMode(KEYPAD_COL_PINS[c], INPUT);
+    pinLoad();
+}
+
+static void pinFail() {
+    pinFails++;
+    pinStore.putUShort("fails", pinFails);
+    if (pinFails >= PIN_SEAL_AT) {
+        pinSealed = true;
+        pinStore.putBool("sealed", true);
+        Serial.printf("[키패드] 비밀번호 틀림 %u회 — 키패드 봉인 (디스코드 원격 열기로만 풀림)\n", pinFails);
+        lcdNote("KEYPAD SEALED", 5000);
+        return;
+    }
+    unsigned long lock = pinLockoutFor(pinFails);
+    if (lock > 0) {
+        pinLocked = true;
+        pinLockUntil = millis() + lock;
+        pinStore.putUInt("lockms", lock);
+        Serial.printf("[키패드] 비밀번호 틀림 %u회 — %lu분 동안 입력 제한\n", pinFails, lock / 60000UL);
+    } else {
+        Serial.printf("[키패드] 비밀번호 틀림 (%u회)\n", pinFails);
+        lcdNote("WRONG PIN");
+    }
+}
+
+static void pinSave(const char* pin) {
+    esp_fill_random(pinSalt, PIN_SALT_LEN);
+    unsigned long t0 = millis();
+    if (!pinDerive(pin, pinSalt, PIN_KDF_ROUNDS, pinHash)) {
+        Serial.println("[비밀번호 등록] 해시 계산 실패 — 저장 안 함");
+        lcdNote("PIN SAVE FAIL");
+        return;
+    }
+    unsigned long ms = millis() - t0;
+    pinStore.putBytes("salt", pinSalt, PIN_SALT_LEN);
+    pinStore.putBytes("hash", pinHash, PIN_HASH_LEN);
+    pinStore.putUInt("rounds", PIN_KDF_ROUNDS);
+    pinRounds = PIN_KDF_ROUNDS;
+    pinSet = true;
+    // 새 비번을 USB 로 넣었다 = 금고 앞에 관리자가 있다 — 틀린 횟수·제한·봉인을 비운다 (에이전트 판단)
+    pinFails = 0;
+    pinLocked = false;
+    pinSealed = false;
+    pinStore.putUShort("fails", 0);
+    pinStore.putUInt("lockms", 0);
+    pinStore.putBool("sealed", false);
+    Serial.printf("[비밀번호 등록] 저장 완료 (%u자리 · 해시 %u회 반복 %lu ms)\n", (unsigned)strlen(pin), PIN_KDF_ROUNDS, ms);
+    lcdNote("PIN SAVED");
+}
+
+// 시리얼 'k' — 비밀번호 등록·바꾸기 시작 (잠김 상태에서만). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
+void pinSetupStartCommand() {
+    if (currentState != STATE_LOCKED) {
+        Serial.println("[비밀번호 등록] 잠김 상태에서만 등록할 수 있습니다");
+        return;
+    }
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    pinSetupStage = PIN_SETUP_FIRST;
+    pinSetupAt = millis();
+    Serial.printf("[비밀번호 등록] 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (%lu초 안에)%s\n", PIN_MIN_LEN, PIN_MAX_LEN,
+                  PIN_SETUP_STEP_MS / 1000, pinSet ? " — 지금 비밀번호를 바꿉니다" : "");
+    lcdRefresh();
+}
+
+// 시리얼 'K'(대문자 — 실수 방지) — 비밀번호를 지운다. 틀린 횟수·제한·봉인도 같이 지워지고 키패드 열기는 꺼진다
+void pinClearCommand() {
+    pinStore.clear();
+    pinSet = false;
+    pinFails = 0;
+    pinLocked = false;
+    pinSealed = false;
+    pinSetupStage = PIN_SETUP_IDLE;
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    Serial.println("[비밀번호] 지움 — 키패드 열기 꺼짐 (USB 시리얼 k 로 다시 등록)");
+    lcdNote("PIN CLEARED");
+}
+
+static void pinSetupSubmit() {
+    if (keyLen < PIN_MIN_LEN) {
+        Serial.printf("[비밀번호 등록] %u자리 — %u~%u자리여야 합니다. 다시 치세요\n", keyLen, PIN_MIN_LEN, PIN_MAX_LEN);
+        lcdNote("NEED 4-8 DIGITS");
+        keyBufClear();
+        pinSetupAt = millis();
+        return;
+    }
+    if (pinSetupStage == PIN_SETUP_FIRST) {
+        memcpy(pinSetupFirst, keyBuf, sizeof(pinSetupFirst));
+        keyBufClear();
+        pinSetupStage = PIN_SETUP_SECOND;
+        pinSetupAt = millis();
+        Serial.println("[비밀번호 등록] 같은 비밀번호를 한 번 더 치고 # 를 누르세요");
+        lcdRefresh();
+        return;
+    }
+    bool same = strcmp(pinSetupFirst, keyBuf) == 0;
+    pinSetupStage = PIN_SETUP_IDLE;
+    if (same) {
+        pinSave(keyBuf);
+    } else {
+        Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다 (시리얼 k 로 다시)");
+        lcdNote("PIN MISMATCH");
+    }
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+}
+
+static void pinSubmit() {
+    unsigned long t0 = millis();
+    uint8_t h[PIN_HASH_LEN];
+    bool ok = keyLen >= PIN_MIN_LEN && pinDerive(keyBuf, pinSalt, pinRounds, h) && sameBytes(h, pinHash, PIN_HASH_LEN);
+    unsigned long ms = millis() - t0;
+    memset(h, 0, sizeof(h));
+    keyBufClear();
+    if (ok) {
+        Serial.printf("[키패드] 비밀번호 일치 (확인 %lu ms)\n", ms);
+        lcdNote("PIN OK");
+        changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
+    } else {
+        pinFail();
+    }
+}
+
+static void keypadOnKey(char k) {
+    keyLastAt = millis();
+    bool digit = (k >= '0' && k <= '9');
+
+    if (pinSetupStage != PIN_SETUP_IDLE) {          // 시리얼 k 로 시작한 등록 중
+        if (digit && keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
+        else if (k == '*') keyBufClear();
+        else if (k == '#') pinSetupSubmit();
+        lcdRefresh();
+        return;
+    }
+
+    if (currentState != STATE_LOCKED) return;       // 잠김 상태에서만 비번을 받는다
+    if (!digit && k != '*' && k != '#') {
+        Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
+        return;
+    }
+    if (!pinSet) {
+        if (keyLen == 0) Serial.println("[키패드] 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (USB 시리얼 k 로 등록)");
+        lcdNote("NO PIN SET");
+        return;
+    }
+    if (pinSealed || pinLocked) {
+        lcdRefresh();   // 2줄에 제한·봉인 표시 (keypadLcdText)
+        return;
+    }
+    if (digit) {
+        if (keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;   // 넘친 숫자는 버린다
+    } else if (k == '*') {
+        keyBufClear();
+    } else if (keyLen > 0) {                        // '#'
+        pinSubmit();
+    }
+    lcdRefresh();
+}
+
+static int8_t keypadScan() {
+    int8_t first = -1;
+    for (int c = 0; c < 4; c++) {
+        pinMode(KEYPAD_COL_PINS[c], OUTPUT);
+        digitalWrite(KEYPAD_COL_PINS[c], LOW);
+        delayMicroseconds(10);
+        for (int r = 0; r < 4; r++) {
+            if (first < 0 && digitalRead(KEYPAD_ROW_PINS[r]) == LOW) first = r * 4 + c;
+        }
+        pinMode(KEYPAD_COL_PINS[c], INPUT);
+    }
+    return first;
+}
+
+// loop() 에서 부른다 — 키 스캔 · 치다 만 숫자 지우기 · 등록 단계 시간 초과 · 입력 제한 풀기
+void keypadPoll() {
+    unsigned long now = millis();
+    int8_t k = keypadScan();
+    if (k != keyRaw) {
+        keyRaw = k;
+        keyRawSince = now;
+    } else if (k != keyStable && now - keyRawSince >= KEY_DEBOUNCE_MS) {
+        keyStable = k;
+        if (k >= 0) keypadOnKey(KEYPAD_MAP[k / 4][k % 4]);
+    }
+
+    if (pinSetupStage != PIN_SETUP_IDLE && now - pinSetupAt >= PIN_SETUP_STEP_MS) {
+        pinSetupStage = PIN_SETUP_IDLE;
+        keyBufClear();
+        memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+        Serial.println("[비밀번호 등록] 시간이 지나 취소했습니다 (시리얼 k 로 다시)");
+        lcdNote("PIN SETUP TIMEOUT");
+    } else if (pinSetupStage == PIN_SETUP_IDLE && keyLen > 0 &&
+               (currentState != STATE_LOCKED || now - keyLastAt >= PIN_ENTRY_IDLE_MS)) {
+        keyBufClear();
+        lcdRefresh();
+    }
+    if (pinLocked && (long)(now - pinLockUntil) >= 0) {
+        pinLocked = false;
+        pinStore.putUInt("lockms", 0);
+        Serial.printf("[키패드] 입력 제한 풀림 (틀린 횟수 %u — 계속 쌓임)\n", pinFails);
+        lcdRefresh();
+    }
+}
+
+// changeState 가 OPENING_WINDOW 로 갈 때 부른다 — 금고가 열리면 틀린 횟수는 0, 봉인은 디스코드 원격 열기일 때만 푼다
+void pinOnSafeOpened(const char* reason) {
+    bool remote = strcmp(reason, "REMOTE_VERIFIED_UNLOCK") == 0;
+    bool unseal = remote && pinSealed;
+    if (pinFails > 0 || pinLocked || unseal) {
+        Serial.printf("[키패드] 금고가 열려 틀린 횟수 %u → 0%s%s\n", pinFails, pinLocked ? " · 입력 제한 풀림" : "", unseal ? " · 봉인 풀림(원격)" : "");
+        pinFails = 0;
+        pinLocked = false;
+        pinStore.putUShort("fails", 0);
+        pinStore.putUInt("lockms", 0);
+        if (unseal) {
+            pinSealed = false;
+            pinStore.putBool("sealed", false);
+        }
+    }
+    fpFailCount = 0;   // 지문 연속 불일치 횟수도 0 (구조안 «입력 실패» — 어느 방법으로 열든)
+}
+
+// LCD 2줄 — 등록 중·치는 중·제한·봉인일 때만 키패드가 쓴다 (아니면 통신 상태)
+bool keypadLcdText(char* out, size_t len) {
+    if (pinSetupStage != PIN_SETUP_IDLE) {
+        snprintf(out, len, "%s%.*s", pinSetupStage == PIN_SETUP_FIRST ? "NEW PIN:" : "AGAIN:", keyLen, "********");
+        return true;
+    }
+    if (currentState != STATE_LOCKED) return false;
+    if (keyLen > 0) {
+        snprintf(out, len, "PIN:%.*s", keyLen, "********");
+        return true;
+    }
+    if (pinSealed) {
+        snprintf(out, len, "KEYPAD SEALED");
+        return true;
+    }
+    if (pinLocked) {
+        unsigned long left = (long)(pinLockUntil - millis()) > 0 ? (pinLockUntil - millis() + 999) / 1000 : 0;
+        snprintf(out, len, "KEY LOCK %lu:%02lu", left / 60, left % 60);
+        return true;
+    }
+    return false;
+}
+
+// ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
 void processIncomingCommand(const char* jsonStr) {
@@ -957,6 +1303,8 @@ void setup() {
     Serial.println(" '1'~'5': 지문 센서 보안 단계 (낮을수록 너그러움)");
     Serial.println(" 't': 터치당 시도 횟수 바꾸기 (1→3→5)");
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
+    Serial.println(" 'k': 비밀번호 등록·바꾸기 (잠김 상태에서만 — 숫자는 키패드로 두 번)");
+    Serial.println(" 'K': 비밀번호 지우기 (대문자 — 키패드 열기 꺼짐)");
     Serial.println("==================================================\n");
 
     otStable = otRaw = digitalRead(PIN_OT);
@@ -978,6 +1326,9 @@ void setup() {
 
     // [지문] 센서 확인 — 응답이 없어도 부팅은 그대로 가고 지문 기능만 꺼진다
     fpInit();
+
+    // [키패드] 핀 설정 · 저장된 비밀번호와 틀린 횟수 읽기
+    keypadInit();
 
     lcdLine(1, "WIFI CONNECT...");   // 저장된 Wi-Fi 시도는 최대 10초 — 그동안 멈춰 보이지 않게
 
@@ -1037,6 +1388,9 @@ void loop() {
     // 3. 지문 — 등록 단계 진행, 잠김 상태에서 인식 (센서가 없으면 둘 다 바로 돌아간다)
     fpEnrollStep();
     fpPoll();
+
+    // 3-0. 키패드 — 비밀번호 입력·등록 (잠김 상태에서만 열기)
+    keypadPoll();
 
     // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
     otPoll();
@@ -1289,6 +1643,7 @@ const char* stateLabel(SafeState s) {
 void changeState(SafeState newState, const char* reason) {
     // 통전 상태를 벗어나면 어떤 길로 바뀌든(정해진 시간·강제 잠금·리셋·경보) 솔레노이드를 먼저 끈다
     if (newState != STATE_SOLENOID_ACTIVE) solenoidOff(reason);
+    if (newState == STATE_OPENING_WINDOW) pinOnSafeOpened(reason);
     currentState = newState;
     stateTimer = millis();
 
@@ -1380,6 +1735,14 @@ void handleSerialMockInput() {
             case 'P': // 지문 통계 지우기 (대문자만)
                 fpResetStats();
                 Serial.println("[FP] 통계를 지웠습니다");
+                break;
+
+            case 'k': // 비밀번호 등록·바꾸기 시작 (잠김 상태에서만 — 숫자는 키패드로)
+                pinSetupStartCommand();
+                break;
+
+            case 'K': // 비밀번호 지우기 (대문자만 — 실수 방지)
+                pinClearCommand();
                 break;
 
             default:
