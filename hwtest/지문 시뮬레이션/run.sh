@@ -8,7 +8,8 @@ REPO="${FP_REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"   # 기본 = 이 저장�
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-awk '/^\/\/ 6\. 지문 인식/{f=1} /^\/\/ 7\. 명령 무결성/{f=0} f' "$REPO/src/main.cpp" > "$WORK/fp_block.inc"
+# «6. 지문 인식» 절 하나만 — 다음 절 머리(// 6-1. · // 7. 등)에서 멈춘다 (통합 뒤 6 과 7 사이에 키패드·12V 절이 들어옴)
+awk '/^\/\/ 6\. 지문 인식/{f=1; print; next} f && /^\/\/ [0-9]+(-[0-9]+)?\. /{f=0} f' "$REPO/src/main.cpp" > "$WORK/fp_block.inc"
 [ -s "$WORK/fp_block.inc" ] || { echo "지문 블록을 못 찾았습니다 — $REPO/src/main.cpp 의 «6. 지문 인식» 절 확인"; exit 2; }
 cp "$HERE/sim.cpp" "$WORK/"
 clang++ -std=c++17 -Wall -Wextra -Wno-unused-parameter -o "$WORK/sim" "$WORK/sim.cpp"
