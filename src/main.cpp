@@ -503,6 +503,151 @@ void lcdInit() {
 }
 
 // ==========================================
+// 5-2. 부저 · RGB 상태 알림
+// ==========================================
+// 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임), 9055 공진점 2.7kHz.
+// 색·소리 배정은 구조안에 정해진 것이 «덜 닫힘 = 띠 띠 띠 띠» 뿐이라 나머지는 모두 임시값이다 (결정 필요):
+//   RGB — 잠김 꺼짐 · 열림 유예 초록 · 통전·열림 파랑 · 닫는 중 노랑 · 덜 닫힘 노랑 깜빡임 · 경보 빨강 깜빡임 · 틀림 빨강 잠깐
+//   부저 — 키 누름 «틱» · 맞음 짧게 둘 · 틀림 길게 하나 · 제한·봉인 짧게 셋 · 덜 닫힘 짧게 넷 · 경보 0.5초 간격 반복(ALARM_BEEP_MS 동안)
+// 부저는 막고 기다리지 않는다(키 «틱» 25ms 만 예외) — loop() 의 notifyTick() 이 차례대로 켜고 끈다.
+const uint8_t  LEDC_CH_R = 0, LEDC_CH_G = 1, LEDC_CH_B = 2;
+const uint8_t  LEDC_CH_BUZZER = 6;               // 6번 = 타이머 3 — RGB(타이머 0·1)와 따로
+const uint16_t BUZZER_HZ = 2700;                 // 9055 공진점 (시험 스케치에서 가장 크게 들린 값)
+const unsigned long ALARM_BEEP_MS = 30000;       // 임시값 — 경보음을 울리는 시간 (그 뒤엔 빨강 깜빡임만)
+const unsigned long RGB_BLINK_MS  = 500;         // 임시값 — 깜빡임 반 주기
+
+static const uint16_t BEEP_OK[]   = {80, 60, 80};             // 켬·끔·켬… (ms)
+static const uint16_t BEEP_FAIL[] = {400};
+static const uint16_t BEEP_LOCK[] = {150, 100, 150, 100, 150};
+static const uint16_t BEEP_AJAR[] = {120, 120, 120, 120, 120, 120, 120};   // 띠 띠 띠 띠 (구조안 «닫힘 판정»)
+static const uint16_t BEEP_ALARM[] = {500, 500};               // 경보 — 되풀이
+
+const uint16_t* buzzSeq = NULL;
+uint8_t buzzLen = 0, buzzIdx = 0;
+bool buzzRepeat = false;
+unsigned long buzzStepAt = 0, buzzRepeatUntil = 0;
+
+uint8_t rgbShown[3] = {1, 1, 1};                 // 마지막으로 쓴 값 (바뀔 때만 다시 쓴다)
+uint8_t rgbFlashColor[3] = {0, 0, 0};
+unsigned long rgbFlashUntil = 0;
+
+static void rgbWrite(uint8_t r, uint8_t g, uint8_t b) {
+    if (rgbShown[0] == r && rgbShown[1] == g && rgbShown[2] == b) return;
+    rgbShown[0] = r;
+    rgbShown[1] = g;
+    rgbShown[2] = b;
+    ledcWrite(LEDC_CH_R, r);
+    ledcWrite(LEDC_CH_G, g);
+    ledcWrite(LEDC_CH_B, b);
+}
+
+static void buzzOff() {
+    ledcWriteTone(LEDC_CH_BUZZER, 0);
+    ledcWrite(LEDC_CH_BUZZER, 0);
+}
+
+void notifyInit() {
+    ledcSetup(LEDC_CH_R, 5000, 8);
+    ledcSetup(LEDC_CH_G, 5000, 8);
+    ledcSetup(LEDC_CH_B, 5000, 8);
+    ledcAttachPin(PIN_RGB_R, LEDC_CH_R);
+    ledcAttachPin(PIN_RGB_G, LEDC_CH_G);
+    ledcAttachPin(PIN_RGB_B, LEDC_CH_B);
+    rgbWrite(0, 0, 0);
+    ledcSetup(LEDC_CH_BUZZER, BUZZER_HZ, 10);
+    ledcAttachPin(PIN_BUZZER, LEDC_CH_BUZZER);
+    buzzOff();
+}
+
+// 소리 하나를 처음부터 (울리던 것은 끊는다). repeatMs > 0 이면 그 시간 동안 되풀이
+void buzzPlay(const uint16_t* seq, uint8_t len, unsigned long repeatMs = 0) {
+    buzzSeq = seq;
+    buzzLen = len;
+    buzzIdx = 0;
+    buzzRepeat = repeatMs > 0;
+    buzzRepeatUntil = millis() + repeatMs;
+    buzzStepAt = millis();
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+}
+
+void buzzStop() {
+    buzzSeq = NULL;
+    buzzRepeat = false;
+    buzzOff();
+}
+
+// 키를 누를 때마다 — 25ms 만 막고 바로 끈다 (울리던 패턴이 있으면 그대로 둔다)
+void buzzClick() {
+    if (buzzSeq != NULL) return;
+    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+    delay(25);
+    buzzOff();
+}
+
+void rgbFlash(uint8_t r, uint8_t g, uint8_t b, unsigned long ms) {
+    rgbFlashColor[0] = r;
+    rgbFlashColor[1] = g;
+    rgbFlashColor[2] = b;
+    rgbFlashUntil = millis() + ms;
+    if (rgbFlashUntil == 0) rgbFlashUntil = 1;
+}
+
+void notifyOk()   { buzzPlay(BEEP_OK, sizeof(BEEP_OK) / sizeof(BEEP_OK[0])); }
+void notifyFail() { buzzPlay(BEEP_FAIL, 1); rgbFlash(255, 0, 0, 600); }
+void notifyLock() { buzzPlay(BEEP_LOCK, sizeof(BEEP_LOCK) / sizeof(BEEP_LOCK[0])); rgbFlash(255, 0, 0, 1000); }
+
+// changeState 에서 부른다 — 경보·덜 닫힘 소리만 상태가 정하고, 색은 notifyTick 이 상태를 보고 고른다
+void notifyState(SafeState s) {
+    if (s == STATE_FORCED_ENTRY) {
+        buzzPlay(BEEP_ALARM, 2, ALARM_BEEP_MS);
+    } else if (s == STATE_AJAR_WARNING) {
+        buzzPlay(BEEP_AJAR, sizeof(BEEP_AJAR) / sizeof(BEEP_AJAR[0]));
+    } else if (buzzRepeat) {
+        buzzStop();   // 경보에서 벗어나면 경보음을 끊는다
+    }
+}
+
+// loop() 에서 부른다 — 부저 다음 칸 · 상태 색 (바뀔 때만 쓴다)
+void notifyTick() {
+    unsigned long now = millis();
+    if (buzzSeq != NULL && now - buzzStepAt >= buzzSeq[buzzIdx]) {
+        buzzStepAt = now;
+        buzzIdx++;
+        if (buzzIdx >= buzzLen) {
+            if (buzzRepeat && (long)(now - buzzRepeatUntil) < 0) {
+                buzzIdx = 0;
+            } else {
+                buzzStop();
+            }
+        }
+        if (buzzSeq != NULL) ledcWriteTone(LEDC_CH_BUZZER, (buzzIdx % 2 == 0) ? BUZZER_HZ : 0);   // 짝수 칸 = 켬
+    }
+
+    if (rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0) {
+        rgbWrite(rgbFlashColor[0], rgbFlashColor[1], rgbFlashColor[2]);
+        return;
+    }
+    rgbFlashUntil = 0;
+    bool blinkOn = (now / RGB_BLINK_MS) % 2 == 0;
+    switch (currentState) {
+        case STATE_LOCKED:          rgbWrite(0, 0, 0); break;
+        case STATE_OPENING_WINDOW:  rgbWrite(0, 255, 0); break;
+        case STATE_SOLENOID_ACTIVE:
+        case STATE_OPEN:            rgbWrite(0, 0, 255); break;
+        case STATE_CLOSING:         rgbWrite(255, 255, 0); break;
+        case STATE_AJAR_WARNING:    rgbWrite(blinkOn ? 255 : 0, blinkOn ? 255 : 0, 0); break;
+        case STATE_FORCED_ENTRY:    rgbWrite(blinkOn ? 255 : 0, 0, 0); break;
+    }
+}
+
+// 출력을 다 끈다 (OTA 시작 때)
+void notifyAllOff() {
+    buzzStop();
+    rgbFlashUntil = 0;
+    rgbWrite(0, 0, 0);
+}
+
+// ==========================================
 // 6. 지문 인식 (AS608) — 등록·인식·잠금 해제
 // ==========================================
 // 배선: 센서 TX → IO16(RX2) · 센서 RX → IO17(TX2) · 전원 3V3 (5V 금지) · GND.
@@ -592,12 +737,14 @@ void fpEnrollFinish(const char* failReason) {
         char note[17];
         snprintf(note, sizeof(note), "FP SAVED #%u", fpEnrollId);
         lcdNote(note);
+        notifyOk();
         publishEvent("FP_ENROLLED", detail);
     } else {
         Serial.printf("[FP 등록] 실패: %s\n", failReason);
         char note[17];
         snprintf(note, sizeof(note), "FP FAIL %s", failReason);
         lcdNote(note);
+        notifyFail();
         publishEvent("FP_ENROLL_FAIL", failReason);
     }
     fpEnrollStage = FP_ENROLL_IDLE;
@@ -687,6 +834,7 @@ void fpTouchFinish(bool fingerStillOn) {
         snprintf(detail, sizeof(detail), "fail=%u/%u", fpFailCount, FP_MAX_FAIL);
         Serial.printf("[FP] 불일치 (%u/%u)\n", fpFailCount, FP_MAX_FAIL);
         lcdNote("FINGER NO MATCH");
+        if (fpFailCount < FP_MAX_FAIL) notifyFail();
         publishEvent("FP_NOMATCH", detail);
         if (fpFailCount >= FP_MAX_FAIL) {
             fpFailCount = 0;
@@ -697,6 +845,7 @@ void fpTouchFinish(bool fingerStillOn) {
             char note[17];
             snprintf(note, sizeof(note), "FP LOCKED %lus", FP_LOCKOUT_MS / 1000);
             lcdNote(note, FP_LOCKOUT_MS);
+            notifyLock();
             publishEvent("FP_LOCKOUT", detail);
         }
     } else if (fpSawSearchErr) {
@@ -766,6 +915,7 @@ void fpPoll() {
         char note[17];
         snprintf(note, sizeof(note), "FINGER OK #%u", finger.fingerID);
         lcdNote(note);
+        notifyOk();
         publishEvent("FP_MATCH", detail);
         changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
     } else if (p == FINGERPRINT_NOTFOUND) {
@@ -958,6 +1108,7 @@ static void pinFail() {
         pinStore.putBool("sealed", true);
         Serial.printf("[키패드] 비밀번호 틀림 %u회 — 키패드 봉인 (디스코드 원격 열기로만 풀림)\n", pinFails);
         lcdNote("KEYPAD SEALED", 5000);
+        notifyLock();
         return;
     }
     unsigned long lock = pinLockoutFor(pinFails);
@@ -966,9 +1117,11 @@ static void pinFail() {
         pinLockUntil = millis() + lock;
         pinStore.putUInt("lockms", lock);
         Serial.printf("[키패드] 비밀번호 틀림 %u회 — %lu분 동안 입력 제한\n", pinFails, lock / 60000UL);
+        notifyLock();
     } else {
         Serial.printf("[키패드] 비밀번호 틀림 (%u회)\n", pinFails);
         lcdNote("WRONG PIN");
+        notifyFail();
     }
 }
 
@@ -978,6 +1131,7 @@ static void pinSave(const char* pin) {
     if (!pinDerive(pin, pinSalt, PIN_KDF_ROUNDS, pinHash)) {
         Serial.println("[비밀번호 등록] 해시 계산 실패 — 저장 안 함");
         lcdNote("PIN SAVE FAIL");
+        notifyFail();
         return;
     }
     unsigned long ms = millis() - t0;
@@ -995,6 +1149,7 @@ static void pinSave(const char* pin) {
     pinStore.putBool("sealed", false);
     Serial.printf("[비밀번호 등록] 저장 완료 (%u자리 · 해시 %u회 반복 %lu ms)\n", (unsigned)strlen(pin), PIN_KDF_ROUNDS, ms);
     lcdNote("PIN SAVED");
+    notifyOk();
 }
 
 // 시리얼 'k' — 비밀번호 등록·바꾸기 시작 (잠김 상태에서만). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
@@ -1050,6 +1205,7 @@ static void pinSetupSubmit() {
     } else {
         Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다 (시리얼 k 로 다시)");
         lcdNote("PIN MISMATCH");
+        notifyFail();
     }
     keyBufClear();
     memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
@@ -1065,6 +1221,7 @@ static void pinSubmit() {
     if (ok) {
         Serial.printf("[키패드] 비밀번호 일치 (확인 %lu ms)\n", ms);
         lcdNote("PIN OK");
+        notifyOk();
         changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
     } else {
         pinFail();
@@ -1074,6 +1231,7 @@ static void pinSubmit() {
 static void keypadOnKey(char k) {
     keyLastAt = millis();
     bool digit = (k >= '0' && k <= '9');
+    if (k != '#') buzzClick();   // # 은 뒤따르는 맞음·틀림 소리가 대신한다
 
     if (pinSetupStage != PIN_SETUP_IDLE) {          // 시리얼 k 로 시작한 등록 중
         if (digit && keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
@@ -1314,6 +1472,9 @@ void setup() {
     // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
     lcdInit();
 
+    // [부저·RGB] LEDC 채널 잡기 — 둘 다 끈 채로 시작
+    notifyInit();
+
     // [경보 유지] 재부팅(전원 끊김) 전에 강제 개방 경보가 풀리지 않았으면 경보 상태로 다시 시작한다
     // — 전원을 끊었다 켜는 것만으로 경보가 지워지지 않게 하려는 것. 잠김(LOCKED)으로 돌아가면 풀린다.
     alarmStore.begin("safe", false);
@@ -1321,6 +1482,7 @@ void setup() {
         currentState = STATE_FORCED_ENTRY;
         stateTimer = millis();
         Serial.println("[경보 유지] 재부팅 전 강제 개방 경보가 풀리지 않았습니다 — 경보 상태로 시작합니다");
+        notifyState(STATE_FORCED_ENTRY);
         publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
     }
 
@@ -1398,6 +1560,9 @@ void loop() {
 
     // 3-2. LCD — 남은 초·통신 상태 (바뀐 줄만 쓴다)
     lcdTick();
+
+    // 3-3. 부저 다음 칸 · RGB 상태 색
+    notifyTick();
 
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
@@ -1491,6 +1656,7 @@ void setupOTA() {
         .onStart([]() {
             // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
             solenoidOff("OTA 시작");
+            notifyAllOff();
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
             lcdNote("OTA UPDATING...", 120000);
         })
@@ -1657,6 +1823,7 @@ void changeState(SafeState newState, const char* reason) {
 
     Serial.printf("[FSM 전이] -> %s (이유: %s)\n", stateLabel(newState), reason);
     lcdRefresh();
+    notifyState(newState);
     publishEvent(stateCode(newState), reason);
 }
 
