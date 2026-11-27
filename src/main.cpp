@@ -1006,30 +1006,46 @@ void fpCycleRetryCommand() {
 // 6-1. 키패드 (4×4) · 비밀번호 열기
 // ==========================================
 // 스캔 = 시험 스케치 v2.8 그대로 (16키 실물 확인 2026-11-27): 행(1~4번 선) = 입력 풀업, 열(5~8번 선) = 한 줄씩 LOW, 30ms 흔들림 거르기.
-// 비밀번호 — 구조안 «사용자 관리» 결정(해시로만 저장)과 «입력 실패» 결정을 따른다:
-//  - NVS 이름공간 "pin" 에 PBKDF2-HMAC-SHA256(비번, 기기마다 무작위 소금값)만 둔다. 비번·누른 숫자는 시리얼에도 찍지 않는다(자릿수만).
-//  - 비번이 아직 없으면 키패드 열기는 꺼져 있다 (LCD «NO PIN SET»). 등록은 USB 시리얼 k 로 시작하고 숫자는 키패드로 두 번 친다
-//    — 지문 첫 등록이 USB 로만인 것과 같은 꼴. 구조안의 출고 비번 0000 · 관리자 인증 · 디스코드·웹에서 시작하는 등록은 넣지 않았다(결정 필요).
+// 비밀번호 — 구조안 «사용자 관리» 결정(해시로만 저장 · 등급 A 관리자 / U 사용자 · ⓔ 로컬 관리자 0000)과 «입력 실패» 결정을 따른다:
+//  - 계정 = 0번 로컬 관리자(등급 A · 지울 수 없고 비번만 바꾼다) + 1~PIN_USER_MAX 번 사용자 비번(등급 U).
+//    NVS 이름공간 "pin" 의 키 acc0~ 에 계정마다 PBKDF2-HMAC-SHA256(비번, 계정마다 무작위 소금값)만 둔다. 비번·누른 숫자는 시리얼에도 찍지 않는다(자릿수만).
+//  - 첫 부팅(관리자 계정이 없을 때) 관리자를 출고 비번 0000 으로 만든다 (사용자 2026-11-27 «넣고 어드민 계정히나 만들어둬» · 구조안 ⓔ).
+//    출고 비번인 동안 관리자 비번으로는 금고가 열리지 않는다 — 0000 은 누구나 아는 값이라서 (구조안 ⓔ «첫 로그인 때 반드시 바꾸게 한다»).
+//  - 키패드 열기 = 사용자 비번 또는 바꾼 관리자 비번. 열 수 있는 비번이 하나도 없으면 꺼져 있다 (LCD «NO PIN SET»).
+//    USB 시리얼 k = 사용자 비번 추가(숫자는 키패드로 두 번) · K = 출고 상태로(사용자 비번 전부 지움 · 관리자 0000) — 둘 다 개발용.
 //  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움 · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
 //  - 틀린 횟수 제한: 5·10회 5분 · 15회 30분 · 20·25회 5분 · 30회 봉인. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다.
 //    봉인은 디스코드 원격 열기로만 풀린다. 금고가 열리면(어느 방법이든) 키패드·지문 틀린 횟수는 0 이 된다.
 //  - 틀릴 때마다 디스코드로 알리는 것(구조안 결정)은 아직 없다 — 리스너가 모르는 이벤트 이름을 보내면 금고 상태로 잘못 읽어서, 서버 쪽을 먼저 고쳐야 한다.
+//  - 자릿수 4~8 · 입력 대기 10초 · 등록 단계 30초는 사용자 2026-11-27 «이렇게 일단 설정하고 실제 테스트나 최종 시연전 팀안에서 시연에서 확인 하면 좋을듯함»
+//    — 값은 그대로 두고 최종 시연 전 팀 안에서 확인한다.
 const char KEYPAD_MAP[4][4] = {{'1', '2', '3', 'A'}, {'4', '5', '6', 'B'}, {'7', '8', '9', 'C'}, {'*', '0', '#', 'D'}};
 const unsigned long KEY_DEBOUNCE_MS   = 30;     // 시험 스케치와 같은 값
-const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 (구조안에 자릿수 결정 없음)
-const uint8_t       PIN_MAX_LEN       = 8;      // 임시값
-const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간
-const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록 단계마다 기다리는 시간
+const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 — 최종 시연 전 팀 안에서 확인 (구조안에 자릿수 결정 없음)
+const uint8_t       PIN_MAX_LEN       = 8;      // 임시값 — 최종 시연 전 팀 안에서 확인
+const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간 (최종 시연 전 팀 안에서 확인)
+const unsigned long PIN_SETUP_STEP_MS = 30000;  // 임시값 — 등록 단계마다 기다리는 시간 (최종 시연 전 팀 안에서 확인)
 const uint32_t      PIN_KDF_ROUNDS    = 2000;   // 임시값 — 보드에서 «확인 N ms» 기록을 보고 고른다 (구조안: 느린 해시로 대입을 늦출 뿐, 막지는 못함)
 const uint8_t       PIN_SEAL_AT       = 30;     // 이 횟수에서 봉인 (구조안 «입력 실패»)
+const char          PIN_FACTORY[]     = "0000"; // 출고 관리자 비번 (구조안 ⓔ · 사용자 지시 2026-11-27) — 이것도 해시로만 저장된다
 #define PIN_SALT_LEN 16
 #define PIN_HASH_LEN 32
+#define PIN_USER_MAX 4                          // 임시값 — 사용자 비번 칸 수 (열 때 칸마다 해시를 한 번씩 계산하므로 늘리면 확인이 느려진다)
+#define PIN_ACC_MAX  (1 + PIN_USER_MAX)         // 0번 = 관리자
+const uint8_t PIN_GRADE_ADMIN = 'A', PIN_GRADE_USER = 'U';
 
-Preferences pinStore;                 // 키: salt · hash · rounds · fails · lockms · sealed
-bool pinSet = false;
-uint8_t pinSalt[PIN_SALT_LEN];
-uint8_t pinHash[PIN_HASH_LEN];
-uint32_t pinRounds = PIN_KDF_ROUNDS;
+struct PinAccount {                   // NVS 에 통째로 (키 acc0 ~ acc4)
+    uint8_t  used;
+    uint8_t  grade;                   // 'A' 관리자 · 'U' 사용자
+    uint8_t  factory;                 // 1 = 출고 비번 그대로 (관리자만) — 이 비번으로는 열지 않는다
+    uint8_t  reserved;
+    uint32_t rounds;
+    uint8_t  salt[PIN_SALT_LEN];
+    uint8_t  hash[PIN_HASH_LEN];
+};
+
+Preferences pinStore;                 // 키: acc0~acc4 · fails · lockms · sealed
+PinAccount pinAcc[PIN_ACC_MAX];
 uint16_t pinFails = 0;                // 틀린 횟수 (금고가 열리면 0)
 bool pinSealed = false;               // 30회 봉인 — 디스코드 원격 열기로만 풀림
 bool pinLocked = false;               // 5분·30분 제한 중
@@ -1044,6 +1060,7 @@ unsigned long keyRawSince = 0;
 enum PinSetupStage { PIN_SETUP_IDLE, PIN_SETUP_FIRST, PIN_SETUP_SECOND };
 PinSetupStage pinSetupStage = PIN_SETUP_IDLE;
 unsigned long pinSetupAt = 0;
+uint8_t pinTarget = 0;                // 새 비번을 걸 계정 번호
 char pinSetupFirst[PIN_MAX_LEN + 1];
 
 static void keyBufClear() {
@@ -1077,12 +1094,114 @@ static bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // 걸�
     return d == 0;
 }
 
+static void pinAccKey(char* key, size_t len, uint8_t i) {
+    snprintf(key, len, "acc%u", (unsigned)i);
+}
+
+static bool pinAccStore(uint8_t i) {
+    char key[8];
+    pinAccKey(key, sizeof(key), i);
+    if (!pinAcc[i].used) {
+        if (pinStore.isKey(key)) pinStore.remove(key);
+        return true;
+    }
+    return pinStore.putBytes(key, &pinAcc[i], sizeof(PinAccount)) == sizeof(PinAccount);
+}
+
+// 계정 i 에 비번을 새로 건다 (소금값도 새로) — 해시에 걸린 ms, 실패면 -1
+static long pinAccSet(uint8_t i, const char* pin, uint8_t grade, bool factory) {
+    PinAccount a;
+    memset(&a, 0, sizeof(a));
+    a.used = 1;
+    a.grade = grade;
+    a.factory = factory ? 1 : 0;
+    a.rounds = PIN_KDF_ROUNDS;
+    esp_fill_random(a.salt, PIN_SALT_LEN);
+    unsigned long t0 = millis();
+    bool ok = pinDerive(pin, a.salt, a.rounds, a.hash);
+    long ms = (long)(millis() - t0);
+    if (ok) {
+        pinAcc[i] = a;
+        ok = pinAccStore(i);
+    }
+    memset(&a, 0, sizeof(a));
+    return ok ? ms : -1;
+}
+
+static void pinMakeFactoryAdmin() {
+    long ms = pinAccSet(0, PIN_FACTORY, PIN_GRADE_ADMIN, true);
+    if (ms >= 0) {
+        Serial.printf("[계정] 관리자 계정을 출고 비번(0000)으로 만들었습니다 (해시 %u회 반복 %ld ms) — 바꾸기 전에는 이 비번으로 금고가 열리지 않습니다\n",
+                      (unsigned)PIN_KDF_ROUNDS, ms);
+    } else {
+        Serial.println("[계정] 관리자 계정을 만들지 못했습니다 (해시 계산 또는 NVS 저장 실패) — 다음 부팅 때 다시 만듭니다");
+    }
+}
+
+// 친 비번과 맞는 계정 번호 (없으면 -1). 쓰는 칸은 맞는 것을 찾은 뒤에도 끝까지 계산한다 — 걸린 시간으로 몇 번 칸인지 덜 드러나게
+static int pinMatch(const char* pin, unsigned long* msOut) {
+    int found = -1;
+    uint8_t h[PIN_HASH_LEN];
+    unsigned long t0 = millis();
+    for (uint8_t i = 0; i < PIN_ACC_MAX; i++) {
+        if (!pinAcc[i].used) continue;
+        if (pinDerive(pin, pinAcc[i].salt, pinAcc[i].rounds, h) && sameBytes(h, pinAcc[i].hash, PIN_HASH_LEN) && found < 0) found = i;
+    }
+    memset(h, 0, sizeof(h));
+    if (msOut) *msOut = millis() - t0;
+    return found;
+}
+
+static bool pinCanOpen() {            // 열 수 있는 비번이 하나라도 있나 (출고 비번 관리자는 못 연다)
+    for (uint8_t i = 0; i < PIN_ACC_MAX; i++) {
+        if (pinAcc[i].used && !pinAcc[i].factory) return true;
+    }
+    return false;
+}
+
+static uint8_t pinUserCount() {
+    uint8_t n = 0;
+    for (uint8_t i = 1; i < PIN_ACC_MAX; i++) if (pinAcc[i].used) n++;
+    return n;
+}
+
+static int pinFreeUserSlot() {
+    for (uint8_t i = 1; i < PIN_ACC_MAX; i++) if (!pinAcc[i].used) return i;
+    return -1;
+}
+
 void pinLoad() {
     pinStore.begin("pin", false);
-    pinSet = pinStore.isKey("hash") && pinStore.isKey("salt") &&
-             pinStore.getBytes("hash", pinHash, PIN_HASH_LEN) == PIN_HASH_LEN &&
-             pinStore.getBytes("salt", pinSalt, PIN_SALT_LEN) == PIN_SALT_LEN;
-    pinRounds = pinStore.getUInt("rounds", PIN_KDF_ROUNDS);
+    for (uint8_t i = 0; i < PIN_ACC_MAX; i++) {
+        char key[8];
+        pinAccKey(key, sizeof(key), i);
+        memset(&pinAcc[i], 0, sizeof(PinAccount));
+        if (pinStore.isKey(key) && pinStore.getBytes(key, &pinAcc[i], sizeof(PinAccount)) != sizeof(PinAccount)) {
+            memset(&pinAcc[i], 0, sizeof(PinAccount));
+            Serial.printf("[계정] %u번 계정 기록이 깨져 비웁니다\n", (unsigned)i);
+        }
+    }
+    // 옛 판(비번 하나 — 키 salt·hash·rounds)이 남아 있으면 사용자 1번으로 옮긴다 (그 비번으로 계속 열리게)
+    if (pinStore.isKey("hash") || pinStore.isKey("salt")) {
+        PinAccount a;
+        memset(&a, 0, sizeof(a));
+        if (!pinAcc[1].used && pinStore.isKey("hash") && pinStore.isKey("salt") &&
+            pinStore.getBytes("hash", a.hash, PIN_HASH_LEN) == PIN_HASH_LEN &&
+            pinStore.getBytes("salt", a.salt, PIN_SALT_LEN) == PIN_SALT_LEN) {
+            a.used = 1;
+            a.grade = PIN_GRADE_USER;
+            a.rounds = pinStore.getUInt("rounds", PIN_KDF_ROUNDS);
+            pinAcc[1] = a;
+            pinAccStore(1);
+            Serial.println("[계정] 옛 판의 비번 하나를 사용자 1번으로 옮겼습니다");
+        }
+        memset(&a, 0, sizeof(a));
+        if (pinStore.isKey("hash")) pinStore.remove("hash");
+        if (pinStore.isKey("salt")) pinStore.remove("salt");
+        if (pinStore.isKey("rounds")) pinStore.remove("rounds");
+    }
+    if (!pinAcc[0].used) pinMakeFactoryAdmin();
+
     pinFails = pinStore.getUShort("fails", 0);
     pinSealed = pinStore.getBool("sealed", false);
     uint32_t lockMs = pinStore.getUInt("lockms", 0);
@@ -1091,7 +1210,9 @@ void pinLoad() {
         pinLocked = true;
         pinLockUntil = millis() + lockMs;
     }
-    Serial.printf("[키패드] 비밀번호 %s · 틀린 횟수 %u%s%s\n", pinSet ? "있음" : "없음 — 키패드 열기 꺼짐 (USB 시리얼 k 로 등록)",
+    Serial.printf("[키패드] 관리자 비번 %s · 사용자 비번 %u개%s · 틀린 횟수 %u%s%s\n",
+                  pinAcc[0].factory ? "출고 비번 그대로 (바꾸기 전에는 관리자 비번으로 안 열림)" : "바꿈",
+                  pinUserCount(), pinCanOpen() ? "" : " — 열 수 있는 비번이 없어 키패드 열기 꺼짐",
                   pinFails, pinLocked ? " · 입력 제한 중(재부팅 전부터)" : "", pinSealed ? " · 봉인 중" : "");
 }
 
@@ -1126,60 +1247,79 @@ static void pinFail() {
     }
 }
 
-static void pinSave(const char* pin) {
-    esp_fill_random(pinSalt, PIN_SALT_LEN);
-    unsigned long t0 = millis();
-    if (!pinDerive(pin, pinSalt, PIN_KDF_ROUNDS, pinHash)) {
-        Serial.println("[비밀번호 등록] 해시 계산 실패 — 저장 안 함");
+// 계정 slot 에 새 비번을 저장한다 — 성공하면 틀린 횟수·제한·봉인을 비운다
+// (새 비번을 넣는 사람 = 금고 앞의 관리자 — USB 를 꽂았거나 관리자 비번을 댔다. 에이전트 판단)
+static bool pinSaveNew(uint8_t slot, const char* pin) {
+    long ms = pinAccSet(slot, pin, slot == 0 ? PIN_GRADE_ADMIN : PIN_GRADE_USER, false);
+    if (ms < 0) {
+        Serial.println("[비밀번호 등록] 해시 계산 또는 NVS 저장 실패 — 저장 안 함");
         lcdNote("PIN SAVE FAIL");
         notifyFail();
-        return;
+        return false;
     }
-    unsigned long ms = millis() - t0;
-    pinStore.putBytes("salt", pinSalt, PIN_SALT_LEN);
-    pinStore.putBytes("hash", pinHash, PIN_HASH_LEN);
-    pinStore.putUInt("rounds", PIN_KDF_ROUNDS);
-    pinRounds = PIN_KDF_ROUNDS;
-    pinSet = true;
-    // 새 비번을 USB 로 넣었다 = 금고 앞에 관리자가 있다 — 틀린 횟수·제한·봉인을 비운다 (에이전트 판단)
     pinFails = 0;
     pinLocked = false;
     pinSealed = false;
     pinStore.putUShort("fails", 0);
     pinStore.putUInt("lockms", 0);
     pinStore.putBool("sealed", false);
-    Serial.printf("[비밀번호 등록] 저장 완료 (%u자리 · 해시 %u회 반복 %lu ms)\n", (unsigned)strlen(pin), PIN_KDF_ROUNDS, ms);
-    lcdNote("PIN SAVED");
+    char who[16];
+    if (slot == 0) snprintf(who, sizeof(who), "관리자");
+    else snprintf(who, sizeof(who), "사용자 %u번", (unsigned)slot);
+    Serial.printf("[비밀번호 등록] %s 비번 저장 완료 (%u자리 · 해시 %u회 반복 %ld ms)\n", who, (unsigned)strlen(pin), (unsigned)PIN_KDF_ROUNDS, ms);
+    char note[17];
+    if (slot == 0) snprintf(note, sizeof(note), "ADMIN PIN SAVED");
+    else snprintf(note, sizeof(note), "PIN SAVED #%u", (unsigned)slot);
+    lcdNote(note);
     notifyOk();
+    return true;
 }
 
-// 시리얼 'k' — 비밀번호 등록·바꾸기 시작 (잠김 상태에서만). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
+// 새 비번 두 번 치기를 시작한다 — slot 0 = 관리자 비번 바꾸기 · 1~ = 사용자 비번
+static void pinSetupBegin(uint8_t slot) {
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    pinTarget = slot;
+    pinSetupStage = PIN_SETUP_FIRST;
+    pinSetupAt = millis();
+    lcdRefresh();
+}
+
+static void pinSetupEnd() {
+    pinSetupStage = PIN_SETUP_IDLE;
+    keyBufClear();
+    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+}
+
+// 시리얼 'k' — 빈 칸에 사용자 비번 추가 (잠김 상태에서만 · 개발용). 숫자는 키패드로만 받는다 — 비번이 USB 선으로도 안 지나가게
 void pinSetupStartCommand() {
     if (currentState != STATE_LOCKED) {
         Serial.println("[비밀번호 등록] 잠김 상태에서만 등록할 수 있습니다");
         return;
     }
-    keyBufClear();
-    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
-    pinSetupStage = PIN_SETUP_FIRST;
-    pinSetupAt = millis();
-    Serial.printf("[비밀번호 등록] 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (%lu초 안에)%s\n", PIN_MIN_LEN, PIN_MAX_LEN,
-                  PIN_SETUP_STEP_MS / 1000, pinSet ? " — 지금 비밀번호를 바꿉니다" : "");
-    lcdRefresh();
+    int slot = pinFreeUserSlot();
+    if (slot < 0) {
+        Serial.printf("[비밀번호 등록] 사용자 비번 칸(%u개)이 다 찼습니다 — 시리얼 K 로 출고 상태로 되돌린 뒤 다시\n", (unsigned)PIN_USER_MAX);
+        lcdNote("PIN FULL");
+        notifyFail();
+        return;
+    }
+    pinSetupBegin((uint8_t)slot);
+    Serial.printf("[비밀번호 등록] 사용자 %d번 — 키패드로 새 비밀번호(%u~%u자리)를 치고 # 를 누르세요 (%lu초 안에)\n", slot, PIN_MIN_LEN, PIN_MAX_LEN,
+                  PIN_SETUP_STEP_MS / 1000);
 }
 
-// 시리얼 'K'(대문자 — 실수 방지) — 비밀번호를 지운다. 틀린 횟수·제한·봉인도 같이 지워지고 키패드 열기는 꺼진다
+// 시리얼 'K'(대문자 — 실수 방지) — 출고 상태로: 사용자 비번 전부 지움 · 관리자 비번 0000 · 틀린 횟수·제한·봉인도 지움 (개발용)
 void pinClearCommand() {
     pinStore.clear();
-    pinSet = false;
+    memset(pinAcc, 0, sizeof(pinAcc));
     pinFails = 0;
     pinLocked = false;
     pinSealed = false;
-    pinSetupStage = PIN_SETUP_IDLE;
-    keyBufClear();
-    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
-    Serial.println("[비밀번호] 지움 — 키패드 열기 꺼짐 (USB 시리얼 k 로 다시 등록)");
-    lcdNote("PIN CLEARED");
+    pinSetupEnd();
+    Serial.println("[비밀번호] 출고 상태로 되돌림 — 사용자 비번 전부 지움 · 틀린 횟수·제한·봉인 지움");
+    pinMakeFactoryAdmin();
+    lcdNote("PINS RESET");
 }
 
 static void pinSetupSubmit() {
@@ -1199,28 +1339,38 @@ static void pinSetupSubmit() {
         lcdRefresh();
         return;
     }
-    bool same = strcmp(pinSetupFirst, keyBuf) == 0;
-    pinSetupStage = PIN_SETUP_IDLE;
-    if (same) {
-        pinSave(keyBuf);
-    } else {
-        Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다 (시리얼 k 로 다시)");
+    if (strcmp(pinSetupFirst, keyBuf) != 0) {
+        Serial.println("[비밀번호 등록] 두 번 친 것이 달라 등록을 취소했습니다");
         lcdNote("PIN MISMATCH");
         notifyFail();
+    } else if (pinTarget == 0 && strcmp(keyBuf, PIN_FACTORY) == 0) {
+        Serial.println("[비밀번호 등록] 관리자 비번은 출고 비번과 달라야 합니다 — 취소했습니다");
+        lcdNote("NOT 0000");
+        notifyFail();
+    } else {
+        int dup = pinMatch(keyBuf, NULL);
+        if (dup >= 0 && dup != pinTarget) {
+            Serial.printf("[비밀번호 등록] %d번 계정이 이미 쓰는 비번이라 취소했습니다 (같은 비번이 두 계정에 있으면 누가 열었는지 갈리지 않는다)\n", dup);
+            lcdNote("PIN IN USE");
+            notifyFail();
+        } else {
+            pinSaveNew(pinTarget, keyBuf);
+        }
     }
-    keyBufClear();
-    memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
+    pinSetupEnd();
 }
 
 static void pinSubmit() {
-    unsigned long t0 = millis();
-    uint8_t h[PIN_HASH_LEN];
-    bool ok = keyLen >= PIN_MIN_LEN && pinDerive(keyBuf, pinSalt, pinRounds, h) && sameBytes(h, pinHash, PIN_HASH_LEN);
-    unsigned long ms = millis() - t0;
-    memset(h, 0, sizeof(h));
+    unsigned long ms = 0;
+    int who = keyLen >= PIN_MIN_LEN ? pinMatch(keyBuf, &ms) : -1;
     keyBufClear();
-    if (ok) {
-        Serial.printf("[키패드] 비밀번호 일치 (확인 %lu ms)\n", ms);
+    if (who >= 0 && pinAcc[who].factory) {
+        // 출고 비번(0000)은 누구나 아는 값이라 열지 않는다 — 틀린 횟수에도 넣지 않는다
+        Serial.printf("[키패드] 관리자 출고 비번이라 열지 않습니다 — 관리자 비번을 바꾼 뒤에 열 수 있습니다 (확인 %lu ms)\n", ms);
+        lcdNote("CHANGE ADMIN PIN");
+        notifyFail();
+    } else if (who >= 0) {
+        Serial.printf("[키패드] 비밀번호 일치 (%s · 확인 %lu ms)\n", who == 0 ? "관리자" : "사용자 비번", ms);
         lcdNote("PIN OK");
         notifyOk();
         changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
@@ -1234,7 +1384,7 @@ static void keypadOnKey(char k) {
     bool digit = (k >= '0' && k <= '9');
     if (k != '#') buzzClick();   // # 은 뒤따르는 맞음·틀림 소리가 대신한다
 
-    if (pinSetupStage != PIN_SETUP_IDLE) {          // 시리얼 k 로 시작한 등록 중
+    if (pinSetupStage != PIN_SETUP_IDLE) {          // 새 비번 치는 중
         if (digit && keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;
         else if (k == '*') keyBufClear();
         else if (k == '#') pinSetupSubmit();
@@ -1247,8 +1397,8 @@ static void keypadOnKey(char k) {
         Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
         return;
     }
-    if (!pinSet) {
-        if (keyLen == 0) Serial.println("[키패드] 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (USB 시리얼 k 로 등록)");
+    if (!pinCanOpen()) {
+        if (keyLen == 0) Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다");
         lcdNote("NO PIN SET");
         return;
     }
@@ -1293,10 +1443,8 @@ void keypadPoll() {
     }
 
     if (pinSetupStage != PIN_SETUP_IDLE && now - pinSetupAt >= PIN_SETUP_STEP_MS) {
-        pinSetupStage = PIN_SETUP_IDLE;
-        keyBufClear();
-        memset(pinSetupFirst, 0, sizeof(pinSetupFirst));
-        Serial.println("[비밀번호 등록] 시간이 지나 취소했습니다 (시리얼 k 로 다시)");
+        pinSetupEnd();
+        Serial.println("[비밀번호 등록] 시간이 지나 취소했습니다");
         lcdNote("PIN SETUP TIMEOUT");
     } else if (pinSetupStage == PIN_SETUP_IDLE && keyLen > 0 &&
                (currentState != STATE_LOCKED || now - keyLastAt >= PIN_ENTRY_IDLE_MS)) {
@@ -1611,8 +1759,8 @@ void setup() {
     Serial.println(" '1'~'5': 지문 센서 보안 단계 (낮을수록 너그러움)");
     Serial.println(" 't': 터치당 시도 횟수 바꾸기 (1→3→5)");
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
-    Serial.println(" 'k': 비밀번호 등록·바꾸기 (잠김 상태에서만 — 숫자는 키패드로 두 번)");
-    Serial.println(" 'K': 비밀번호 지우기 (대문자 — 키패드 열기 꺼짐)");
+    Serial.println(" 'k': 사용자 비밀번호 추가 (잠김 상태에서만 — 숫자는 키패드로 두 번 · 개발용)");
+    Serial.println(" 'K': 비밀번호 출고 상태로 (대문자 — 사용자 비번 전부 지움 · 관리자 0000 · 개발용)");
     Serial.println("==================================================\n");
 
     otStable = otRaw = digitalRead(PIN_OT);
@@ -2063,11 +2211,11 @@ void handleSerialMockInput() {
                 Serial.println("[FP] 통계를 지웠습니다");
                 break;
 
-            case 'k': // 비밀번호 등록·바꾸기 시작 (잠김 상태에서만 — 숫자는 키패드로)
+            case 'k': // 사용자 비밀번호 추가 (잠김 상태에서만 — 숫자는 키패드로 · 개발용)
                 pinSetupStartCommand();
                 break;
 
-            case 'K': // 비밀번호 지우기 (대문자만 — 실수 방지)
+            case 'K': // 비밀번호 출고 상태로 (대문자만 — 실수 방지 · 개발용)
                 pinClearCommand();
                 break;
 
