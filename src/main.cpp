@@ -11,6 +11,7 @@
 #include "esp_mac.h"          // ESP32 eFuse 고유 MAC 주소 API
 #include <Preferences.h>      // NVS 저장 (강제 개방 경보 유지)
 #include <Adafruit_Fingerprint.h> // AS608 지문 센서 (UART2)
+#include <Wire.h>               // I2C LCD (라이브러리 없이 PCF8574 에 직접 쓴다)
 
 // ==========================================
 // 1. 하드웨어 핀 배정 (실물 배선 기준)
@@ -344,6 +345,160 @@ void startNetworkServices(bool atBoot);
 const char* stateCode(SafeState s);
 
 // ==========================================
+// 5-1. LCD 상태 표시 (I2C 1602 · PCF8574 뒷판 · 라이브러리 없이)
+// ==========================================
+// 시험 스케치 v2.8 과 같은 방식이다 — PCF8574 P0 = RS · P2 = EN · P3 = 백라이트 · P4~P7 = 데이터 4비트. 실물 주소는 0x27 (2026-11-24 확인).
+// HD44780 글자 ROM 이라 한글을 못 띄운다 — 영문·숫자만 쓴다.
+// 1줄 = 금고 상태 · 2줄 = 잠깐 띄우는 안내(lcdNote), 없으면 통신 상태. 바뀐 줄만 다시 쓴다.
+// LCD 가 없거나 I2C 선이 붙잡혀 있으면 표시만 끄고 금고는 그대로 돈다.
+const uint8_t LCD_ADDR_FIRST = 0x27;              // 실물 주소 — 먼저 본다. 없으면 PCF8574(0x20~0x27)·PCF8574A(0x38~0x3F) 자리를 훑는다
+const unsigned long LCD_REFRESH_MS = 250;         // 남은 초·통신 상태를 다시 보는 간격 (바뀐 줄만 쓴다)
+const uint8_t LCD_RS = 0x01, LCD_EN = 0x04, LCD_BL = 0x08;
+uint8_t lcdAddr = 0;
+bool lcdOk = false;
+uint8_t lcdBlBit = LCD_BL;                        // 백라이트 비트 (0 = 끔)
+char lcdShown[2][17];
+char lcdNoteText[17] = "";
+unsigned long lcdNoteUntil = 0;
+unsigned long lcdLastRefresh = 0;
+
+static void lcdPulse(uint8_t d) {
+    Wire.beginTransmission(lcdAddr);
+    Wire.write(d | LCD_EN);
+    Wire.write(d & ~LCD_EN);
+    Wire.endTransmission();
+    delayMicroseconds(60);
+}
+
+static void lcdSend(uint8_t v, uint8_t rs) {
+    lcdPulse((v & 0xF0) | lcdBlBit | rs);
+    lcdPulse(((v << 4) & 0xF0) | lcdBlBit | rs);
+}
+
+static void lcdCmd(uint8_t c) {
+    lcdSend(c, 0);
+    if (c <= 0x02) delay(2);
+}
+
+// 한 줄을 16칸으로 채워 쓴다 — 지난번과 같으면 버스에 아무것도 안 보낸다
+void lcdLine(uint8_t row, const char* text) {
+    if (!lcdOk) return;
+    char pad[17];
+    snprintf(pad, sizeof(pad), "%-16s", text);
+    if (strcmp(pad, lcdShown[row]) == 0) return;
+    strcpy(lcdShown[row], pad);
+    lcdCmd(0x80 | (row ? 0x40 : 0x00));
+    for (int i = 0; i < 16; i++) lcdSend((uint8_t)pad[i], LCD_RS);
+}
+
+void lcdRefresh();
+
+// 2줄에 잠깐 띄우는 안내 (지문 일치·등록 단계 등) — ms 가 지나면 통신 상태로 돌아간다
+void lcdNote(const char* text, unsigned long ms = 3000) {
+    snprintf(lcdNoteText, sizeof(lcdNoteText), "%s", text);
+    lcdNoteUntil = millis() + ms;
+    lcdRefresh();
+}
+
+static const char* lcdStateText(char* buf, size_t len) {
+    switch (currentState) {
+        case STATE_LOCKED:          return "LOCKED";
+        case STATE_OPENING_WINDOW: {
+            unsigned long elapsed = millis() - stateTimer;
+            unsigned long left = elapsed >= WINDOW_TIMEOUT_MS ? 0 : (WINDOW_TIMEOUT_MS - elapsed + 999) / 1000;
+            snprintf(buf, len, "UNLOCKED %2lus", left);
+            return buf;
+        }
+        case STATE_SOLENOID_ACTIVE: return "UNLATCHING";
+        case STATE_OPEN:            return "OPEN";
+        case STATE_CLOSING:         return "CLOSING";
+        case STATE_AJAR_WARNING:    return "LID NOT CLOSED";
+        case STATE_FORCED_ENTRY:    return "!! ALARM !!";
+    }
+    return "?";
+}
+
+static const char* lcdLinkText() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return wifiManager.getConfigPortalActive() ? "WIFI SETUP AP" : "OFFLINE (LOCAL)";
+    }
+    return mqttConnected ? "ONLINE" : "WIFI OK NO SRV";
+}
+
+// 상태가 바뀔 때(changeState)와 loop() 의 LCD_REFRESH_MS 마다 부른다
+void lcdRefresh() {
+    if (!lcdOk) return;
+    lcdLastRefresh = millis();
+    char buf[17];
+    lcdLine(0, lcdStateText(buf, sizeof(buf)));
+    if (lcdNoteUntil != 0 && (long)(millis() - lcdNoteUntil) < 0) {
+        lcdLine(1, lcdNoteText);
+    } else {
+        lcdNoteUntil = 0;
+        lcdLine(1, lcdLinkText());
+    }
+}
+
+void lcdTick() {
+    if (lcdOk && millis() - lcdLastRefresh >= LCD_REFRESH_MS) lcdRefresh();
+}
+
+// 부팅 때 한 번 — 선 높낮이를 먼저 보고(붙잡혀 있으면 훑지 않는다), 주소 하나가 0.2초를 넘기면 버스가 멈춘 것으로 보고 그만둔다
+// (시험 스케치 v2·v2.1 에서 3.3V 마디가 끊긴 채로 주소마다 1초씩 멈춰 부팅이 126초 걸렸던 것을 막는 장치 그대로)
+void lcdInit() {
+    pinMode(PIN_LCD_SDA, INPUT);
+    pinMode(PIN_LCD_SCL, INPUT);
+    delay(2);
+    int sda = digitalRead(PIN_LCD_SDA), scl = digitalRead(PIN_LCD_SCL);
+    if (!sda || !scl) {
+        Serial.printf("[LCD] I2C 선이 LOW 로 붙잡힘 (SDA IO21=%d · SCL IO22=%d) — LCD 를 끄고 계속합니다 (레벨 변환기 3.3V·5V 전원 확인)\n", sda, scl);
+        return;
+    }
+    Wire.begin(PIN_LCD_SDA, PIN_LCD_SCL, 100000);
+    Wire.setTimeOut(30);
+
+    uint8_t candidates[17];
+    int n = 0;
+    candidates[n++] = LCD_ADDR_FIRST;
+    for (uint8_t a = 0x20; a <= 0x27; a++) if (a != LCD_ADDR_FIRST) candidates[n++] = a;
+    for (uint8_t a = 0x38; a <= 0x3F; a++) if (a != LCD_ADDR_FIRST) candidates[n++] = a;
+    for (int i = 0; i < n; i++) {
+        unsigned long t0 = millis();
+        Wire.beginTransmission(candidates[i]);
+        uint8_t rc = Wire.endTransmission();
+        if (millis() - t0 > 200) {
+            Serial.printf("[LCD] I2C 버스 멈춤 — 0x%02X 한 번에 %lu ms 걸려 찾기를 그만둠 (LCD 끔)\n", candidates[i], millis() - t0);
+            return;
+        }
+        if (rc == 0) {
+            lcdAddr = candidates[i];
+            break;
+        }
+    }
+    if (lcdAddr == 0) {
+        Serial.println("[LCD] LCD 주소(0x20~0x27·0x38~0x3F)를 못 찾음 — LCD 없이 계속합니다");
+        return;
+    }
+
+    delay(50);
+    lcdPulse(0x30 | lcdBlBit);
+    delay(5);
+    lcdPulse(0x30 | lcdBlBit);
+    delayMicroseconds(200);
+    lcdPulse(0x30 | lcdBlBit);
+    lcdPulse(0x20 | lcdBlBit);
+    lcdCmd(0x28);  // 4비트 · 2줄
+    lcdCmd(0x0C);  // 화면 켬 · 커서 끔
+    lcdCmd(0x01);  // 지움
+    lcdCmd(0x06);  // 글자마다 오른쪽으로
+    memset(lcdShown, 0, sizeof(lcdShown));
+    lcdOk = true;
+    Serial.printf("[LCD] 0x%02X 로 켬%s\n", lcdAddr, lcdAddr == LCD_ADDR_FIRST ? "" : " (실물 주소 0x27 이 아님 — 다른 LCD 인지 확인)");
+    lcdLine(0, "SMART SAFE");
+    lcdLine(1, "BOOTING...");
+}
+
+// ==========================================
 // 6. 지문 인식 (AS608) — 등록·인식·잠금 해제
 // ==========================================
 // 배선: 센서 TX → IO16(RX2) · 센서 RX → IO17(TX2) · 전원 3V3 (5V 금지) · GND.
@@ -430,9 +585,15 @@ void fpEnrollFinish(const char* failReason) {
         char detail[24];
         snprintf(detail, sizeof(detail), "id=%u", fpEnrollId);
         Serial.printf("[FP 등록] 완료 id=%u\n", fpEnrollId);
+        char note[17];
+        snprintf(note, sizeof(note), "FP SAVED #%u", fpEnrollId);
+        lcdNote(note);
         publishEvent("FP_ENROLLED", detail);
     } else {
         Serial.printf("[FP 등록] 실패: %s\n", failReason);
+        char note[17];
+        snprintf(note, sizeof(note), "FP FAIL %s", failReason);
+        lcdNote(note);
         publishEvent("FP_ENROLL_FAIL", failReason);
     }
     fpEnrollStage = FP_ENROLL_IDLE;
@@ -458,6 +619,7 @@ void fpEnrollStart() {
     fpStageStart = millis();
     fpEnrollLastPoll = 0;
     Serial.printf("[FP 등록] 손가락을 올려 주세요 (id=%u)\n", fpEnrollId);
+    lcdNote("FP: PUT FINGER", FP_STEP_TIMEOUT_MS);
 }
 
 // loop() 에서 부른다 — 등록 중일 때만 단계를 한 걸음씩 진행한다 (FP_POLL_MS 간격으로 센서를 한 번만 불러 loop 를 막지 않는다)
@@ -477,6 +639,7 @@ void fpEnrollStep() {
         case FP_ENROLL_WAIT1:   // 첫 번째 촬영 → 특징 1번 칸
             if (p == FINGERPRINT_OK && finger.image2Tz(1) == FINGERPRINT_OK) {
                 Serial.println("[FP 등록] 손가락을 떼 주세요");
+                lcdNote("FP: LIFT FINGER", FP_STEP_TIMEOUT_MS);
                 fpEnrollStage = FP_ENROLL_LIFT;
                 fpStageStart = now;
             }
@@ -485,6 +648,7 @@ void fpEnrollStep() {
         case FP_ENROLL_LIFT:    // 손가락이 떨어졌는지
             if (p == FINGERPRINT_NOFINGER) {
                 Serial.println("[FP 등록] 같은 손가락을 다시 올려 주세요");
+                lcdNote("FP: SAME AGAIN", FP_STEP_TIMEOUT_MS);
                 fpEnrollStage = FP_ENROLL_WAIT2;
                 fpStageStart = now;
             }
@@ -518,6 +682,7 @@ void fpTouchFinish(bool fingerStillOn) {
         fpFailCount++;
         snprintf(detail, sizeof(detail), "fail=%u/%u", fpFailCount, FP_MAX_FAIL);
         Serial.printf("[FP] 불일치 (%u/%u)\n", fpFailCount, FP_MAX_FAIL);
+        lcdNote("FINGER NO MATCH");
         publishEvent("FP_NOMATCH", detail);
         if (fpFailCount >= FP_MAX_FAIL) {
             fpFailCount = 0;
@@ -525,6 +690,9 @@ void fpTouchFinish(bool fingerStillOn) {
             fpLockoutUntil = millis() + FP_LOCKOUT_MS;
             snprintf(detail, sizeof(detail), "%lus", FP_LOCKOUT_MS / 1000);
             Serial.printf("[FP] 연속 %u회 불일치 — %lu초 동안 지문 읽기 중지\n", FP_MAX_FAIL, FP_LOCKOUT_MS / 1000);
+            char note[17];
+            snprintf(note, sizeof(note), "FP LOCKED %lus", FP_LOCKOUT_MS / 1000);
+            lcdNote(note, FP_LOCKOUT_MS);
             publishEvent("FP_LOCKOUT", detail);
         }
     } else if (fpSawSearchErr) {
@@ -591,6 +759,9 @@ void fpPoll() {
         fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다
         snprintf(detail, sizeof(detail), "id=%u,conf=%u", finger.fingerID, finger.confidence);
         Serial.printf("[FP] 일치 id=%u 신뢰도=%u\n", finger.fingerID, finger.confidence);
+        char note[17];
+        snprintf(note, sizeof(note), "FINGER OK #%u", finger.fingerID);
+        lcdNote(note);
         publishEvent("FP_MATCH", detail);
         changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
     } else if (p == FINGERPRINT_NOTFOUND) {
@@ -792,6 +963,9 @@ void setup() {
     otRawSince = millis();
     Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
 
+    // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
+    lcdInit();
+
     // [경보 유지] 재부팅(전원 끊김) 전에 강제 개방 경보가 풀리지 않았으면 경보 상태로 다시 시작한다
     // — 전원을 끊었다 켜는 것만으로 경보가 지워지지 않게 하려는 것. 잠김(LOCKED)으로 돌아가면 풀린다.
     alarmStore.begin("safe", false);
@@ -805,6 +979,8 @@ void setup() {
     // [지문] 센서 확인 — 응답이 없어도 부팅은 그대로 가고 지문 기능만 꺼진다
     fpInit();
 
+    lcdLine(1, "WIFI CONNECT...");   // 저장된 Wi-Fi 시도는 최대 10초 — 그동안 멈춰 보이지 않게
+
     // 1. WiFiManager 로 Wi-Fi 연결 — 실패해도 재부팅하지 않는다 (금고는 통신과 무관하게 동작해야 한다)
     //    붙지 않으면 설정 포털을 뒤에서 열어 두고, loop() 가 저장된 Wi-Fi 를 주기적으로 다시 시도한다
     setupWiFiManager();
@@ -813,6 +989,8 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) {
         startNetworkServices(true);
     }
+
+    lcdRefresh();   // 부팅 안내를 지우고 지금 상태로
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
     while (Serial.available() > 0) {
@@ -863,6 +1041,9 @@ void loop() {
     // 3-1. 걸쇠 신호(OT) 읽기 · 솔레노이드 안전 상한
     otPoll();
     solenoidGuard();
+
+    // 3-2. LCD — 남은 초·통신 상태 (바뀐 줄만 쓴다)
+    lcdTick();
 
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
@@ -957,6 +1138,7 @@ void setupOTA() {
             // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
             solenoidOff("OTA 시작");
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
+            lcdNote("OTA UPDATING...", 120000);
         })
         .onEnd([]() {
             Serial.println("\n[OTA] 업로드 완료! 보드를 재부팅합니다.");
@@ -1119,6 +1301,7 @@ void changeState(SafeState newState, const char* reason) {
     }
 
     Serial.printf("[FSM 전이] -> %s (이유: %s)\n", stateLabel(newState), reason);
+    lcdRefresh();
     publishEvent(stateCode(newState), reason);
 }
 
