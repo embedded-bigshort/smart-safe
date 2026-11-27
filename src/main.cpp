@@ -507,31 +507,62 @@ void lcdInit() {
 // ==========================================
 // 5-2. 부저 · RGB 상태 알림
 // ==========================================
-// 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임), 9055 공진점 2.7kHz.
-// 색·소리 배정은 구조안에 정해진 것이 «덜 닫힘 = 띠 띠 띠 띠» 뿐이라 나머지는 모두 임시값이다 (결정 필요):
-//   RGB — 잠김 꺼짐 · 열림 유예 초록 · 통전·열림 파랑 · 닫는 중 노랑 · 덜 닫힘 노랑 깜빡임 · 경보 빨강 깜빡임 · 틀림 빨강 잠깐
-//   부저 — 키 누름 «틱» · 맞음 짧게 둘 · 틀림 길게 하나 · 제한·봉인 짧게 셋 · 덜 닫힘 짧게 넷 · 경보 0.5초 간격 반복(ALARM_BEEP_MS 동안)
-// 부저는 막고 기다리지 않는다(키 «틱» 25ms 만 예외) — loop() 의 notifyTick() 이 차례대로 켜고 끈다.
+// 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임).
+// 부저(9055)는 소리판을 PWM 으로 흔드는 수동 부저라 ledcWriteTone(채널, Hz) 한 줄로 음 높이를 바꾼다 (코어 3.20017 은 부를 때마다
+// 6번 채널의 타이머 3 을 그 주파수·50% 로 다시 잡는다). 같은 회로에서 시험 스케치 v2.4 가 1047~2093Hz 음계를 냈고(2026-11-24),
+// 가장 크게 들린 것은 공진점 2.7kHz 다 — 그래서 알려야 하는 소리는 공진점 근처, «낮은 음» 만 1kHz 로 둔다.
+//
+// 색·소리 체계 — 사용자 2026-11-27 «프로덕션 레벨로 올리고 실측은 나중에 종합테스트 할떄 하는걸로». 상용 도어락·금고 관례(초록 = 허용 ·
+// 빨강 = 거부·경보 · 노랑 = 주의 · 파랑 = 설정 모드 · 평소 끔)를 따른 에이전트 판단 값이다. 밝기·크기·길이가 실물에서 알아보기 좋은지는 종합 시험 때 잰다.
+//   상태·사건                         | RGB                         | 부저                                  | 길이
+//   잠김(평소)·열림·닫는 중           | 끔 (전력)                   | —                                     | —
+//   키 누름                           | —                           | 아주 짧은 틱 2.7kHz                   | 15ms
+//   성공 (비번·지문 맞음·저장·지움)   | 초록 잠깐                   | 짧은 두 음 오름 2.0 → 2.7kHz          | 70 · 쉼 40 · 90ms / 초록 1초
+//   열림 유예·통전 (당기면 열린다)    | 초록 켜짐                   | —                                     | 유예 동안
+//   실패 (틀림·등록 실패·거절)        | 빨강 잠깐                   | 낮은 긴 음 1.0kHz                     | 500ms / 빨강 1초
+//   입력 제한·봉인·지문 잠금          | 빨강 깜빡임 250ms           | 짧은 세 음 2.7kHz                     | 90ms × 3 (쉼 90) / 깜빡임 3초
+//   관리자 메뉴·등록 중 (설정 모드)   | 파랑 켜짐                   | 들어갈 때 짧은 한 음 2.7kHz           | 60ms
+//   덜 닫힘                           | 노랑 깜빡임 500ms           | 띠 띠 띠 띠 2.7kHz (구조안 «닫힘 판정») | 120ms × 4
+//   경보 (강제 개방)                  | 빨강 빠른 깜빡임 125ms      | 사이렌 2.0 ↔ 2.9kHz 번갈아            | 250ms씩 · ALARM_BEEP_MS 동안, 그 뒤 깜빡임만
+//   비상 전원 (9V · 6-2)              | 빨강 잠깐 (깨어날 때마다)   | 짧은 한 음 2.7kHz                     | EMERGENCY_* 값
+// 부저는 막고 기다리지 않는다(키 «틱» 만 예외) — loop() 의 notifyTick() 이 칸마다 음 높이를 바꾸고 끈다. 실측은 종합 시험 때.
 const uint8_t  LEDC_CH_R = 0, LEDC_CH_G = 1, LEDC_CH_B = 2;
 const uint8_t  LEDC_CH_BUZZER = 6;               // 6번 = 타이머 3 — RGB(타이머 0·1)와 따로
 const uint16_t BUZZER_HZ = 2700;                 // 9055 공진점 (시험 스케치에서 가장 크게 들린 값)
+const uint16_t KEY_TICK_HZ = BUZZER_HZ;
+const unsigned long KEY_TICK_MS = 15;            // 임시값 — 키 «틱» (이 동안만 loop 를 막는다)
 const unsigned long ALARM_BEEP_MS = 30000;       // 임시값 — 경보음을 울리는 시간 (그 뒤엔 빨강 깜빡임만)
-const unsigned long RGB_BLINK_MS  = 500;         // 임시값 — 깜빡임 반 주기
+const unsigned long RGB_BLINK_MS  = 500;         // 임시값 — 덜 닫힘 깜빡임 반 주기
+const unsigned long RGB_FAST_MS   = 125;         // 임시값 — 경보 깜빡임 반 주기
+const unsigned long RGB_LOCK_MS   = 250;         // 임시값 — 제한·봉인 깜빡임 반 주기
+const unsigned long RGB_OK_MS     = 1000;        // 임시값 — 성공 초록 · 실패 빨강을 켜 두는 시간
+const unsigned long RGB_LOCKSHOW_MS = 3000;      // 임시값 — 제한·봉인 깜빡임을 보이는 시간
 
-static const uint16_t BEEP_OK[]   = {80, 60, 80};             // 켬·끔·켬… (ms)
-static const uint16_t BEEP_FAIL[] = {400};
-static const uint16_t BEEP_LOCK[] = {150, 100, 150, 100, 150};
-static const uint16_t BEEP_AJAR[] = {120, 120, 120, 120, 120, 120, 120};   // 띠 띠 띠 띠 (구조안 «닫힘 판정»)
-static const uint16_t BEEP_ALARM[] = {500, 500};               // 경보 — 되풀이
+struct BuzzStep { uint16_t hz; uint16_t ms; };   // hz 0 = 쉼
+static const BuzzStep SND_OK[]    = {{2000, 70}, {0, 40}, {2700, 90}};
+static const BuzzStep SND_FAIL[]  = {{1000, 500}};
+static const BuzzStep SND_LOCK[]  = {{2700, 90}, {0, 90}, {2700, 90}, {0, 90}, {2700, 90}};
+static const BuzzStep SND_MODE[]  = {{2700, 60}};
+static const BuzzStep SND_AJAR[]  = {{2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}};   // 띠 띠 띠 띠
+static const BuzzStep SND_ALARM[] = {{2000, 250}, {2900, 250}};   // 사이렌 — 되풀이
+#define SND_LEN(a) ((uint8_t)(sizeof(a) / sizeof((a)[0])))
 
-const uint16_t* buzzSeq = NULL;
+static const uint8_t RGB_OFF[3]   = {0, 0, 0};
+static const uint8_t RGB_GREEN[3] = {0, 255, 0};
+static const uint8_t RGB_RED[3]   = {255, 0, 0};
+static const uint8_t RGB_BLUE[3]  = {0, 0, 255};
+static const uint8_t RGB_AMBER[3] = {255, 140, 0};   // 임시값 — 모듈에서 노랑으로 보이는 비율은 종합 시험 때
+
+const BuzzStep* buzzSeq = NULL;
 uint8_t buzzLen = 0, buzzIdx = 0;
 bool buzzRepeat = false;
 unsigned long buzzStepAt = 0, buzzRepeatUntil = 0;
 
 uint8_t rgbShown[3] = {1, 1, 1};                 // 마지막으로 쓴 값 (바뀔 때만 다시 쓴다)
-uint8_t rgbFlashColor[3] = {0, 0, 0};
-unsigned long rgbFlashUntil = 0;
+const uint8_t* rgbFlashColor = RGB_OFF;
+unsigned long rgbFlashAt = 0, rgbFlashUntil = 0, rgbFlashBlink = 0;
+
+bool keypadSetupMode();   // 6-1 — 관리자 메뉴·새 비번·지문 등록 중이면 true (파랑)
 
 static void rgbWrite(uint8_t r, uint8_t g, uint8_t b) {
     if (rgbShown[0] == r && rgbShown[1] == g && rgbShown[2] == b) return;
@@ -543,9 +574,19 @@ static void rgbWrite(uint8_t r, uint8_t g, uint8_t b) {
     ledcWrite(LEDC_CH_B, b);
 }
 
+static void rgbSet(const uint8_t* c, bool on = true) {
+    if (on) rgbWrite(c[0], c[1], c[2]);
+    else rgbWrite(0, 0, 0);
+}
+
 static void buzzOff() {
     ledcWriteTone(LEDC_CH_BUZZER, 0);
     ledcWrite(LEDC_CH_BUZZER, 0);
+}
+
+static void buzzTone(uint16_t hz) {
+    if (hz == 0) buzzOff();
+    else ledcWriteTone(LEDC_CH_BUZZER, hz);
 }
 
 void notifyInit() {
@@ -562,14 +603,14 @@ void notifyInit() {
 }
 
 // 소리 하나를 처음부터 (울리던 것은 끊는다). repeatMs > 0 이면 그 시간 동안 되풀이
-void buzzPlay(const uint16_t* seq, uint8_t len, unsigned long repeatMs = 0) {
+void buzzPlay(const BuzzStep* seq, uint8_t len, unsigned long repeatMs = 0) {
     buzzSeq = seq;
     buzzLen = len;
     buzzIdx = 0;
     buzzRepeat = repeatMs > 0;
     buzzRepeatUntil = millis() + repeatMs;
     buzzStepAt = millis();
-    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+    buzzTone(seq[0].hz);
 }
 
 void buzzStop() {
@@ -578,32 +619,34 @@ void buzzStop() {
     buzzOff();
 }
 
-// 키를 누를 때마다 — 25ms 만 막고 바로 끈다 (울리던 패턴이 있으면 그대로 둔다)
+// 키를 누를 때마다 — KEY_TICK_MS 만 막고 바로 끈다 (울리던 소리가 있으면 그대로 둔다)
 void buzzClick() {
     if (buzzSeq != NULL) return;
-    ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
-    delay(25);
+    ledcWriteTone(LEDC_CH_BUZZER, KEY_TICK_HZ);
+    delay(KEY_TICK_MS);
     buzzOff();
 }
 
-void rgbFlash(uint8_t r, uint8_t g, uint8_t b, unsigned long ms) {
-    rgbFlashColor[0] = r;
-    rgbFlashColor[1] = g;
-    rgbFlashColor[2] = b;
-    rgbFlashUntil = millis() + ms;
+// 상태 색 위에 잠깐 덮어 보이는 색 — blinkMs > 0 이면 그 반 주기로 깜빡인다
+void rgbFlash(const uint8_t* c, unsigned long ms, unsigned long blinkMs = 0) {
+    rgbFlashColor = c;
+    rgbFlashAt = millis();
+    rgbFlashUntil = rgbFlashAt + ms;
     if (rgbFlashUntil == 0) rgbFlashUntil = 1;
+    rgbFlashBlink = blinkMs;
 }
 
-void notifyOk()   { buzzPlay(BEEP_OK, sizeof(BEEP_OK) / sizeof(BEEP_OK[0])); }
-void notifyFail() { buzzPlay(BEEP_FAIL, 1); rgbFlash(255, 0, 0, 600); }
-void notifyLock() { buzzPlay(BEEP_LOCK, sizeof(BEEP_LOCK) / sizeof(BEEP_LOCK[0])); rgbFlash(255, 0, 0, 1000); }
+void notifyOk()   { buzzPlay(SND_OK, SND_LEN(SND_OK));     rgbFlash(RGB_GREEN, RGB_OK_MS); }
+void notifyFail() { buzzPlay(SND_FAIL, SND_LEN(SND_FAIL)); rgbFlash(RGB_RED, RGB_OK_MS); }
+void notifyLock() { buzzPlay(SND_LOCK, SND_LEN(SND_LOCK)); rgbFlash(RGB_RED, RGB_LOCKSHOW_MS, RGB_LOCK_MS); }
+void notifyMode() { buzzPlay(SND_MODE, SND_LEN(SND_MODE)); }   // 관리자 메뉴 들어감 — 색은 notifyTick 이 파랑으로
 
 // changeState 에서 부른다 — 경보·덜 닫힘 소리만 상태가 정하고, 색은 notifyTick 이 상태를 보고 고른다
 void notifyState(SafeState s) {
     if (s == STATE_FORCED_ENTRY) {
-        buzzPlay(BEEP_ALARM, 2, ALARM_BEEP_MS);
+        buzzPlay(SND_ALARM, SND_LEN(SND_ALARM), ALARM_BEEP_MS);
     } else if (s == STATE_AJAR_WARNING) {
-        buzzPlay(BEEP_AJAR, sizeof(BEEP_AJAR) / sizeof(BEEP_AJAR[0]));
+        buzzPlay(SND_AJAR, SND_LEN(SND_AJAR));
     } else if (buzzRepeat) {
         buzzStop();   // 경보에서 벗어나면 경보음을 끊는다
     }
@@ -612,7 +655,7 @@ void notifyState(SafeState s) {
 // loop() 에서 부른다 — 부저 다음 칸 · 상태 색 (바뀔 때만 쓴다)
 void notifyTick() {
     unsigned long now = millis();
-    if (buzzSeq != NULL && now - buzzStepAt >= buzzSeq[buzzIdx]) {
+    if (buzzSeq != NULL && now - buzzStepAt >= buzzSeq[buzzIdx].ms) {
         buzzStepAt = now;
         buzzIdx++;
         if (buzzIdx >= buzzLen) {
@@ -622,23 +665,22 @@ void notifyTick() {
                 buzzStop();
             }
         }
-        if (buzzSeq != NULL) ledcWriteTone(LEDC_CH_BUZZER, (buzzIdx % 2 == 0) ? BUZZER_HZ : 0);   // 짝수 칸 = 켬
+        if (buzzSeq != NULL) buzzTone(buzzSeq[buzzIdx].hz);
     }
 
     if (rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0) {
-        rgbWrite(rgbFlashColor[0], rgbFlashColor[1], rgbFlashColor[2]);
+        rgbSet(rgbFlashColor, rgbFlashBlink == 0 || ((now - rgbFlashAt) / rgbFlashBlink) % 2 == 0);
         return;
     }
     rgbFlashUntil = 0;
-    bool blinkOn = (now / RGB_BLINK_MS) % 2 == 0;
     switch (currentState) {
-        case STATE_LOCKED:          rgbWrite(0, 0, 0); break;
-        case STATE_OPENING_WINDOW:  rgbWrite(0, 255, 0); break;
-        case STATE_SOLENOID_ACTIVE:
-        case STATE_OPEN:            rgbWrite(0, 0, 255); break;
-        case STATE_CLOSING:         rgbWrite(255, 255, 0); break;
-        case STATE_AJAR_WARNING:    rgbWrite(blinkOn ? 255 : 0, blinkOn ? 255 : 0, 0); break;
-        case STATE_FORCED_ENTRY:    rgbWrite(blinkOn ? 255 : 0, 0, 0); break;
+        case STATE_LOCKED:          rgbSet(keypadSetupMode() ? RGB_BLUE : RGB_OFF); break;
+        case STATE_OPENING_WINDOW:
+        case STATE_SOLENOID_ACTIVE: rgbSet(RGB_GREEN); break;
+        case STATE_OPEN:
+        case STATE_CLOSING:         rgbSet(RGB_OFF); break;
+        case STATE_AJAR_WARNING:    rgbSet(RGB_AMBER, (now / RGB_BLINK_MS) % 2 == 0); break;
+        case STATE_FORCED_ENTRY:    rgbSet(RGB_RED, (now / RGB_FAST_MS) % 2 == 0); break;
     }
 }
 
@@ -1483,6 +1525,7 @@ static void adminLoginStart() {
         return;
     }
     keypadModeSet(KM_ADMIN_AUTH);
+    notifyMode();   // 짧은 한 음 — 손을 떼도 된다는 뜻 (파랑은 notifyTick 이)
     Serial.println("[관리자] * 길게 — 관리자 비번을 치고 # (* = 지움, 비었을 때 * = 나가기)");
 }
 
@@ -1748,6 +1791,11 @@ void pinOnSafeOpened(const char* reason) {
         }
     }
     fpFailCount = 0;   // 지문 연속 불일치 횟수도 0 (구조안 «입력 실패» — 어느 방법으로 열든)
+}
+
+// 5-2 의 RGB 가 본다 — 관리자 메뉴·새 비번·지문 등록(시리얼 e 포함) 중이면 «설정 모드»(파랑)
+bool keypadSetupMode() {
+    return keyMode != KM_NORMAL || fpEnrollStage != FP_ENROLL_IDLE;
 }
 
 // LCD 1줄 — 관리자 메뉴·새 비번 단계에서만 키패드가 쓴다 (아니면 금고 상태)
