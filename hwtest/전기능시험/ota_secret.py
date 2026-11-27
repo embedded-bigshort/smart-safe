@@ -6,8 +6,9 @@ import os
 
 Import("env")  # noqa: F821 (PlatformIO 가 넣어 주는 이름)
 
-path = os.environ.get("SMARTSAFE_ENV") or os.path.expanduser(
-    "~/Documents/github/강의관련/embedded-bigshort-smartsafe/src/.env")
+# 기본 자리 = 이 저장소의 src/.env (hwtest/전기능시험 에서 두 단계 위)
+path = os.environ.get("SMARTSAFE_ENV") or os.path.normpath(os.path.join(
+    env.subst("$PROJECT_DIR"), "..", "..", "src", ".env"))  # noqa: F821
 pw = ""
 if os.path.exists(path):
     with open(path, encoding="utf-8") as f:
