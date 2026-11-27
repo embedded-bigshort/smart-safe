@@ -302,9 +302,9 @@ int main() {
     EXPECT(countLog("[FP] 지문 봉인 중") == 2, "뗐다 대면 다시 «봉인 중»");
 
     title("G4. 봉인 중 키패드로 열면 봉인·횟수 풀림 (FP_UNSEALED)");
-    changeState(STATE_OPENING_WINDOW, "KEYPAD_PIN_VERIFIED");
+    changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
     EXPECT(!fpSealed && fpFailCount == 0 && !fpLockedOut, "봉인·횟수·제한 풀림");
-    EXPECT(countEvent("FP_UNSEALED", "KEYPAD_PIN_VERIFIED") == 1, "FP_UNSEALED 이벤트 (어느 방법으로 열었나)");
+    EXPECT(countEvent("FP_UNSEALED", "KEYPAD_VERIFIED") == 1, "FP_UNSEALED 이벤트 (어느 방법으로 열었나)");
     EXPECT(fpStore.kv["sealed"] == 0 && fpStore.kv["fails"] == 0 && fpStore.kv["lockms"] == 0, "NVS 도 지움");
 
     title("G5. 3번 틀린 뒤 지문으로 열면 횟수가 0 (NVS 포함) · 봉인 아니면 FP_UNSEALED 없음");
