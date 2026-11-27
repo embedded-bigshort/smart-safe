@@ -2053,6 +2053,13 @@ bool keypadLcdText(char* out, size_t len) {
 //   - 잠든 동안에도 LCD·지문 센서·레벨 변환기는 5V·3.3V 줄에서 전기를 먹는다 (끊을 부하 스위치가 없다 — 구조안 미해결 그대로).
 //   - 받는 쪽(서버·리스너)은 이 펌웨어 밖에서 POWER_LOST·POWER_RESTORED 두 이름·꼴로 만든다 (2026-11-27). 잠든 뒤에는 연결 유지 시간이 지나 OFFLINE(LWT)이 나간다.
 //   - 전원이 완전히 끊기면(9V 도 없음) RTC 메모리가 지워져 돌아와도 POWER_RESTORED 는 안 나간다 — 그때는 비상 중이었는지 알 길이 없다.
+//   - 전원이 처져서 재부팅됐는데(브라운아웃) 12V 가 없으면, Wi-Fi 를 다시 켜지 않고 바로 비상 모드로 잔다.
+//     계기 = 사용자 실측 2026-11-28 «9볼트로는 부팅이 안되는것같다? 부팅 와이파이 커넥트 에서 다시 리셋인지 부팅으로 다시 바뀌면서 무한 로딩되는데?».
+//     Wi-Fi 를 켜는 순간 전류가 크게 뛰는데, 9V 배터리 → 1N4007(약 0.8V 강하) → LM2596(입력 7V 이상) 길은 여유가 얇아 5V 가 처지는 것으로 본다
+//     (원인은 추정이다 — 부팅 코드에 스스로 재부팅하는 곳이 없다는 것까지만 확인했고, 처지는 전압은 아직 재지 않았다).
+//     막지 않으면 «부팅 → WIFI CONNECT → 재부팅» 을 끝없이 되풀이하며 배터리만 닳는다. 12V 가 돌아오면 POWER_RESTORED 에 cause=BROWNOUT 을 붙인다
+//     — 이 길로 잠들었으면 POWER_LOST 는 못 나갔을 수 있고, 서버는 60초 끊김 경고로 먼저 안다.
+//     USB 로 개발하다 이 판정에 걸려 잠들면 EN(리셋) 버튼을 누른다 — 전원 켬 재시작으로 잡혀 이 판정에 걸리지 않는다(기억값 — 보드에서 확인 안 함).
 // 배터리 누적 — 사용자 2026-11-28 «얼마나 썻고 얼마정도 남았고 … 교체를 필수 적으로 해달라는 요청의 문구로»:
 //   새 배터리를 넣은 뒤 비상 모드로 지낸 초를 NVS "power"/"batt_s" 에 더해 둔다. 12V 가 돌아와 POWER_RESTORED 를 보낼 때 한 번만 쓴다
 //   (깨어날 때마다 쓰면 30초마다 플래시를 쓴다). POWER_LOST·POWER_RESTORED detail 에 «batt_s=<누적 초>» 를 붙이고,
@@ -2074,6 +2081,7 @@ const unsigned long POWER_LOST_ACK_WAIT_MS  = 3000; // 임시값 — 보낸 뒤 
 RTC_DATA_ATTR uint32_t emergencyWakes = 0;          // 딥슬립을 지나도 남는다 — 비상 모드에서 몇 번 깨어났나 (돌아올 때 기록)
 RTC_DATA_ATTR bool     emergencyActive = false;     // 비상 모드로 잠들었다 — 12V 가 돌아와 정상 부팅할 때 POWER_RESTORED 를 한 번 보내고 지운다
 RTC_DATA_ATTR int64_t  emergencySinceS = 0;         // 비상 모드에 들어간 시스템 시각(초) — 딥슬립 동안에도 RTC 타이머로 이어진다 (내부 RC 라 몇 % 어긋날 수 있음)
+RTC_DATA_ATTR bool     emergencyViaBrownout = false; // 전원이 처져 재부팅된 뒤 비상 모드로 잠들었다 (POWER_LOST 를 못 보냈을 수 있음)
 bool v12Present = false;
 unsigned long v12LastPoll = 0, v12LowSince = 0;
 volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
@@ -2176,6 +2184,7 @@ void powerLostShutdown(int mv) {
     WiFi.mode(WIFI_OFF);
     emergencyWakes = 0;
     emergencyActive = true;
+    emergencyViaBrownout = false;
     emergencySinceS = (int64_t)time(nullptr);
     emergencyIndicate();
     enterEmergencySleep(mv);
@@ -2305,17 +2314,43 @@ void setup() {
         enterEmergencySleep(bootMv);
     }
 
+    // [9V 비상 모드] 전원이 처져 재부팅됐는데(브라운아웃) 12V 가 없다 — 배터리로는 Wi-Fi 를 못 켜는 것이다.
+    //   Wi-Fi 를 다시 켜면 또 처져 재부팅을 되풀이하므로 켜지 않고 비상 모드로 잔다 (6-2 절 «브라운아웃»).
+    //   이미 비상 모드였으면(RTC 메모리가 남아 있으면) 들어간 시각은 그대로 둔다
+    esp_reset_reason_t bootReset = esp_reset_reason();
+    if (bootReset == ESP_RST_BROWNOUT && bootMv < V12_PRESENT_MV) {
+        if (!emergencyActive) {
+            emergencyWakes = 0;
+            emergencySinceS = (int64_t)time(nullptr);
+        }
+        emergencyActive = true;
+        emergencyViaBrownout = true;
+        emergencyIndicate();
+        enterEmergencySleep(bootMv);
+    }
+
     // 비상 모드에서 12V 가 돌아왔다 — 지낸 시간은 RTC 가 이어 센 시스템 시각의 차 (모르면 0)
     bool powerRestored = wokeFromEmergency && emergencyActive;
+    bool restoredViaBrownout = powerRestored && emergencyViaBrownout;
     long sleptS = 0;
     if (powerRestored) {
         int64_t d = (int64_t)time(nullptr) - emergencySinceS;
         if (d > 0 && d < 400LL * 24 * 3600) sleptS = (long)d;
     }
     emergencyActive = false;
+    emergencyViaBrownout = false;
 
     Serial.begin(115200);
     delay(1000);
+    // 직전 재시작 이유 — 브라운아웃(전원 처짐)이 찍히면 전원 길을 먼저 본다
+    Serial.printf("\n[부팅] 재시작 이유 = %s (esp_reset_reason %d)\n",
+                  bootReset == ESP_RST_POWERON   ? "전원 켬·EN 버튼" :
+                  bootReset == ESP_RST_BROWNOUT  ? "브라운아웃 — 전원이 처짐" :
+                  bootReset == ESP_RST_DEEPSLEEP ? "딥슬립에서 깸" :
+                  bootReset == ESP_RST_SW        ? "펌웨어가 재부팅함" :
+                  bootReset == ESP_RST_PANIC     ? "오류로 멈춤(패닉)" :
+                  (bootReset == ESP_RST_INT_WDT || bootReset == ESP_RST_TASK_WDT || bootReset == ESP_RST_WDT) ? "워치독" : "그 밖",
+                  (int)bootReset);
     if (wokeFromEmergency) {
         Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s · 비상 모드 약 %ld초%s)\n",
                       (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머", sleptS,
@@ -2362,8 +2397,9 @@ void setup() {
     if (powerRestored) {
         uint32_t battS = battUsedS() + (uint32_t)sleptS;   // 이번 비상 시간을 배터리 누적에 더한다 (여기서 한 번만 쓴다)
         battStore(battS);
-        char detail[64];
-        snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%ld batt_s=%lu", bootMv, sleptS, (unsigned long)battS);
+        char detail[80];
+        snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%ld batt_s=%lu%s", bootMv, sleptS, (unsigned long)battS,
+                 restoredViaBrownout ? " cause=BROWNOUT" : "");   // 전원이 처져 재부팅된 뒤 잠들었었다 — POWER_LOST 는 못 나갔을 수 있다
         Serial.printf("[전원] «전원 돌아옴»(POWER_RESTORED) — %s (서버에 붙으면 보냅니다)\n", detail);
         publishEvent("POWER_RESTORED", detail);   // 아직 접속 전이라 보관 칸에 들어가고, 접속하면 순서대로 나간다
     }
