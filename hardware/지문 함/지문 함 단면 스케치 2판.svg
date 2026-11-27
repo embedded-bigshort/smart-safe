@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="720" viewBox="0 0 1100 720" font-family="Apple SD Gothic Neo, Noto Sans KR, sans-serif">
+  <rect width="1100" height="720" fill="#ffffff"/>
+  <defs><marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="#1f6fb2"/></marker></defs>
+  <text x="40" y="52" font-size="28" font-weight="800" fill="#1f2a33">지문 함 — 옆에서 자른 그림 2판 (고쳐 이해한 대로, 치수 아님)</text>
+  <text x="40" y="86" font-size="18" fill="#5b6770">위는 평평한 천장 · 센서 유리판은 입구(바깥)가 가장 낮고 안쪽으로 올라가는 사선 · 검지를 앞에서 밀어 넣는다</text>
+
+  <!-- 금고 안쪽 -->
+  <rect x="40" y="120" width="190" height="560" fill="#f3f5f7"/>
+  <text x="135" y="660" font-size="18" text-anchor="middle" fill="#7a868f">금고 안쪽</text>
+  <!-- 뚜껑 판 -->
+  <rect x="230" y="120" width="16" height="560" fill="#b9c3cd"/>
+  <text x="238" y="112" font-size="16" text-anchor="middle" fill="#5b6770">하이박스 뚜껑</text>
+  <!-- 안쪽에서 조이는 나사 -->
+  <g fill="#5e6b78">
+    <rect x="200" y="179" width="30" height="12" rx="3"/><rect x="230" y="182" width="60" height="6"/>
+    <rect x="200" y="574" width="30" height="12" rx="3"/><rect x="230" y="577" width="60" height="6"/>
+  </g>
+  <text x="52" y="250" font-size="16" fill="#1f2a33">안쪽에서 나사로 고정</text>
+  <text x="52" y="272" font-size="14" fill="#7a868f">밖에서 나사 머리가 안 보임</text>
+
+  <!-- 함 몸통: 사선 아래쪽과 안쪽 벽 -->
+  <path d="M246,200 L318,200 L318,292 L592,411 L650,411 L650,620 Q650,636 634,636 L246,636 Z" fill="#dfe6ec" stroke="#7d8994" stroke-width="3"/>
+  <!-- 천장 (평평한 지붕) -->
+  <path d="M246,166 L664,166 Q684,166 684,186 L684,200 L246,200 Z" fill="#c7d2dc" stroke="#7d8994" stroke-width="3"/>
+
+  <!-- 센서: 입구가 낮고 안쪽이 높은 사선 -->
+  <g transform="rotate(23.4 470 315)">
+    <rect x="320" y="315" width="300" height="40" rx="6" fill="#2f3b47"/>
+    <rect x="345" y="308" width="250" height="9" rx="3" fill="#8fa3b5"/>
+  </g>
+  <!-- 선: 센서 → 뚜껑 선 구멍 → 안쪽 -->
+  <rect x="230" y="330" width="16" height="22" fill="#ffffff" stroke="#e05a5a" stroke-width="2"/>
+  <path d="M380,330 C330,338 300,341 246,341 L120,341" fill="none" stroke="#e05a5a" stroke-width="4"/>
+  <text x="52" y="380" font-size="15" fill="#c03b3b">센서 선 → 선 구멍</text>
+
+  <!-- 손가락 (지문 면이 유리에 닿게 — 사선과 나란히) -->
+  <g transform="rotate(23.4 470 315)">
+    <rect x="380" y="245" width="520" height="62" rx="31" fill="#f2c9a8" stroke="#c99a76" stroke-width="2"/>
+    <rect x="388" y="249" width="40" height="54" rx="20" fill="#f7dcc6"/>
+  </g>
+  <path d="M1010,520 L870,460" stroke="#1f6fb2" stroke-width="5" fill="none" marker-end="url(#a)"/>
+  <text x="900" y="560" font-size="18" font-weight="700" fill="#1f6fb2">검지를 밀어 넣는다</text>
+
+  <!-- 설명 -->
+  <path d="M684,180 L770,150" stroke="#9aa6b2" stroke-width="1.5"/>
+  <text x="778" y="140" font-size="18" font-weight="700" fill="#1f2a33">천장 (평평한 지붕)</text>
+  <text x="778" y="164" font-size="15" fill="#5b6770">센서 위를 막고 빛을 가린다</text>
+  <path d="M500,330 L770,260" stroke="#9aa6b2" stroke-width="1.5"/>
+  <text x="778" y="248" font-size="18" font-weight="700" fill="#1f2a33">사선 유리판 = 센서 면 (AS608)</text>
+  <text x="778" y="272" font-size="15" fill="#5b6770">입구(바깥)가 가장 낮고 안쪽으로 올라간다</text>
+  <text x="778" y="294" font-size="15" fill="#5b6770">안쪽으로 갈수록 천장과의 틈이 좁아져</text><text x="778" y="314" font-size="15" fill="#5b6770">손가락이 눌리듯 유리에 닿는다</text>
+  <path d="M684,330 L770,360" stroke="#9aa6b2" stroke-width="1.5"/>
+  <text x="778" y="366" font-size="18" font-weight="700" fill="#1f2a33">입구 (앞이 열려 있다)</text>
+  <text x="778" y="390" font-size="15" fill="#5b6770">폭·높이·사선 각도는 모델링하며 정한다</text>
+  <path d="M650,600 L770,610" stroke="#9aa6b2" stroke-width="1.5"/>
+  <text x="778" y="606" font-size="18" font-weight="700" fill="#1f2a33">함 몸통 — 2번처럼 세로로 선 모양</text>
+  <text x="778" y="630" font-size="15" fill="#5b6770">센서·선을 감싸고 뚜껑 바깥면에 붙는다</text>
+  <text x="778" y="668" font-size="15" fill="#c03b3b">→ 뚜껑에 뚫을 것은 «선 구멍 + 고정 나사 구멍» 뿐</text>
+  <text x="778" y="690" font-size="15" fill="#c03b3b">   (자리·크기는 함을 모델링한 뒤 도면에 넣는다)</text>
+</svg>
