@@ -3,6 +3,7 @@
 스마트 금고 디스코드 슬래시 명령 등록 (한 번만 돌리면 된다 — 명령을 바꿀 때만 다시)
 
 - 등록하는 명령: /금고(조작 카드 다시 띄우기) · /열기 · /잠금 · /상태 («봉인» 은 2026-11-17 «잠금» 으로 바꿈)
+  · /권한(사람 하나 → 사용자 관리 화면, 작업 «역할 주기/빼기» — 디스코드 관리자에게만 보인다)
   서버(rpi/sspi_server.py · cloud/server/server.py)의 DISCORD_SLASH 표와 이름이 같아야 한다.
 - 값은 worker/.env 에서 읽는다: DISCORD_APP_ID · DISCORD_BOT_TOKEN (토큰은 출력하지 않는다)
 - 전체 덮어쓰기(PUT)라 여기 없는 옛 명령은 지워진다.
@@ -28,6 +29,11 @@ COMMANDS = [
     dict(_BASE, name="열기", description="원격 열기 · 15초 후 자동 잠금"),
     dict(_BASE, name="잠금", description="강제 잠금 · 즉시 잠금"),
     dict(_BASE, name="상태", description="금고 상태 확인 · 나에게만 보임"),
+    # default_member_permissions "8" = 디스코드 관리자 권한이 있는 사람에게만 보인다 (서버도 다시 확인한다)
+    dict(_BASE, name="권한", description="금고 사용자 관리 · 역할·지문 등록 (관리자만)", default_member_permissions="8",
+         options=[{"type": 6, "name": "대상", "description": "고를 사람", "required": True},
+                  {"type": 3, "name": "작업", "description": "바로 할 일 (비우면 그 사람 화면만)", "required": False,
+                   "choices": [{"name": "역할 주기", "value": "add"}, {"name": "역할 빼기", "value": "remove"}]}]),
 ]
 
 
