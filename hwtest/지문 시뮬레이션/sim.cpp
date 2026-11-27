@@ -85,6 +85,7 @@ struct Adafruit_Fingerprint {
     uint8_t createModel() { return createCode; }
     uint8_t storeModel(uint16_t) { return storeCode; }
     uint8_t emptyDatabase() { return 0; }
+    uint8_t deleteModel(uint16_t) { return 0; }   // 관리자 메뉴의 «지문 한 개 지우기» (fpDeleteOne) — 판정 대본엔 안 씀
     uint8_t setSecurityLevel(uint8_t l) { if (!ignoreSecWrite) security_level = l; return 0; }
 };
 
