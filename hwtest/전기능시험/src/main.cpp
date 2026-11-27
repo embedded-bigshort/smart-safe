@@ -1,4 +1,4 @@
-// 스마트 금고 — 전 기능 시험 스케치 v2.6 (2026-11-25 — v2.6: 직렬 k = 12V 가 있을 때만 솔레노이드 1초(사용자 지시) · 직렬 g = 12V 가 없을 때만 솔레노이드 게이트(IO33)를 최대 15초 켬(도통 시험용 — 12V 있으면 거부) · v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
+// 스마트 금고 — 전 기능 시험 스케치 v2.7 (2026-11-26 — v2.7: 직렬 G = 게이트(IO33)를 켜 둔 채 두고 G 를 다시 보내면 끔 — 솔레노이드를 뺀 채 드레인↔GND 도통을 오래 재기(사용자 지시), 30분 상한·통전 명령이 오면 먼저 끔 · v2.6: 직렬 k = 12V 가 있을 때만 솔레노이드 1초(사용자 지시) · 직렬 g = 12V 가 없을 때만 솔레노이드 게이트(IO33)를 최대 15초 켬(도통 시험용 — 12V 있으면 거부) · v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
 // 원래 펌웨어가 아니다. 판에 붙인 부품이 하나씩 다 도는지만 본다.
 // 핀 = 구조안 «핀 배정» 표 · 조립 배선도 ④ v7.
 // v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(ss-esp32.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
@@ -322,7 +322,31 @@ static void melodyLoop(uint32_t now) {
 
 // ---------- 솔레노이드 (IO33 → Q1) — 키패드 D 뒤 # 로만 ----------
 static uint32_t solArmedUntil = 0, solLast = 0;
+
+// ---------- 게이트 켜 두기 (직렬 G — 솔레노이드를 뺀 채 Q1 드레인↔GND 도통을 오래 재기, v2.7) ----------
+// 막고 기다리지 않는다 — 켜 둔 동안에도 웹·OTA·키 입력이 돈다. 끄는 길: 직렬 G 다시 · 30분 상한 · 솔레노이드 통전·g 명령.
+static bool gateHold = false;
+static uint32_t gateHoldT0 = 0;
+static const uint32_t GATE_HOLD_MAX_MS = 30UL * 60UL * 1000UL;  // 솔레노이드를 다시 꽂고 잊었을 때의 안전 상한(에이전트 판단)
+static void gateHoldOff(const char *why) {
+  if (!gateHold) return;
+  digitalWrite(PIN_SOL, LOW);
+  gateHold = false;
+  logf("게이트 켜 두기 끝 (%s) — IO33 을 %lu초 켬", why, (unsigned long)((millis() - gateHoldT0) / 1000));
+  lcdNote("GATE HOLD off", 1500);
+}
+static void gateHoldOn() {
+  int mv = read12mv();
+  digitalWrite(PIN_SOL, HIGH);
+  gateHold = true;
+  gateHoldT0 = millis();
+  logf("게이트 켜 두기 시작 — IO33=HIGH · IO36 %d mV(입력 약 %.1fV)%s · 끄기 = 직렬 G 다시(30분 지나면 저절로 끔)", mv,
+       mv * DIVIDER / 1000, mv >= 800 ? " · 12V 있음 — 솔레노이드가 빠져 있어야 한다(꽂으면 계속 통전)" : "");
+  lcdNote("GATE HOLD on", 3000);
+}
+
 static void solPulse(uint32_t ms = 1000) {  // 키패드·BOOT 는 기본 1초, 직렬 K 만 2초(12V 있을 때)
+  gateHoldOff("솔레노이드 통전 명령");
   if (solLast && millis() - solLast < 3000) {
     logf("솔레노이드 — 직전 통전 뒤 3초가 안 지나 건너뜀");
     return;
@@ -352,6 +376,7 @@ static void solPulse(uint32_t ms = 1000) {  // 키패드·BOOT 는 기본 1초, 
 // ---------- 솔레노이드 게이트 도통 시험 (직렬 g 만 — 12V 가 없을 때만) ----------
 // 솔레노이드 − 단자(Q1 드레인)↔GND 가 «켜진 동안만» 도통하는지 테스터로 재기 위한 것. 12V 가 없으면 코일에 전기가 못 가서 움직이지 않는다.
 static void solGateTest() {
+  gateHoldOff("g 명령");
   int mv = read12mv();
   if (mv >= 800 || v12Present) {
     logf("게이트 시험 거부 — 12V 가 있음(IO36 %d mV·입력 약 %.1fV). 어댑터를 뽑고 다시", mv, mv * DIVIDER / 1000);
@@ -562,11 +587,11 @@ static void printStatus() {
        (unsigned long)(millis() / 1000));
 }
 static void printHelp() {
-  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만) · g 솔레노이드 게이트 15초(직렬만·12V 없을 때만 — 도통 시험) · k 솔레노이드 1초 · K 2초 · L 5초(직렬만·12V 있을 때만)");
+  logf("명령(직렬 글자·웹 단추): s 상태 · i I2C · r RGB · b 부저 1초 · c 부저 계속 · h 부저 직류 2초 · m 음계 5초마다 · f 지문 찾기 · e 지문 등록 · x 시험 칸 지움 · w 와이파이 켜기 · l 송신 세기 낮춰 켜기(직렬만) · g 솔레노이드 게이트 15초(직렬만·12V 없을 때만 — 도통 시험) · G 게이트 켜 두기/끄기(직렬만·솔레노이드 뺀 채 도통 시험, 30분 상한) · k 솔레노이드 1초 · K 2초 · L 5초(직렬만·12V 있을 때만)");
   logf("키패드: A RGB · B 부저 · C 지문 찾기 · D 다음 # = 솔레노이드 1초 · BOOT 단추 = 솔레노이드 1초 (둘 다 사람 손으로만)");
 }
 static void runCmd(char ch, const char *from) {
-  if (!strchr("sirbchmfexwlgkKL?", ch)) return;
+  if (!strchr("sirbchmfexwlgGkKL?", ch)) return;
   logf("명령 '%c' (%s)", ch, from);
   if (strchr("bch", ch)) melodyOff("다른 부저 명령");
   switch (ch) {
@@ -591,6 +616,11 @@ static void runCmd(char ch, const char *from) {
     case 'g':
       if (strcmp(from, "직렬") == 0) solGateTest();
       else logf("게이트 시험은 직렬로만 됩니다");
+      break;
+    case 'G':
+      if (strcmp(from, "직렬") != 0) logf("게이트 켜 두기는 직렬로만 됩니다");
+      else if (gateHold) gateHoldOff("직렬 G 다시");
+      else gateHoldOn();
       break;
     case 'k':
     case 'K':
@@ -731,7 +761,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  logf("=== 스마트 금고 전 기능 시험 스케치 v2.6 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
+  logf("=== 스마트 금고 전 기능 시험 스케치 v2.7 — 리셋 원인: %s ===", resetName(esp_reset_reason()));
 
   // 와이파이는 먼저 걸어 두고(저장된 설정 — 소스에 이름·비밀번호 없음) 나머지를 준비하는 동안 붙게 한다.
   // 단, 바로 전 재부팅이 브라운아웃이면 켜지 않는다 — 와이파이를 켜는 순간의 전류로 재부팅을 되풀이하던 것(2026-11-21 실측)을 끊고
@@ -807,6 +837,7 @@ void loop() {
   }
 
   uint32_t now = millis();
+  if (gateHold && now - gateHoldT0 >= GATE_HOLD_MAX_MS) gateHoldOff("30분 상한");
   if (now - v12Last >= 200) {
     v12Last = now;
     int mv = read12mv();
