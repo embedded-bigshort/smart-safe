@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>         // 저장된 Wi-Fi 이름 읽기 (포털 중 훑기)
 #include <WiFiClientSecure.h> // TLS 클라이언트 진단용
 #include <ESPmDNS.h>          // 로컬 mDNS (ss-esp32.local)
 #include <WiFiManager.h>      // 캡티브 포털 웹 설정 (비밀번호 하드코딩 불필요)
@@ -257,7 +258,14 @@ Preferences alarmStore;
 WiFiManager wifiManager;
 bool networkStarted = false;              // OTA·NTP·MQTT 를 시작했는지 (Wi-Fi 가 처음 붙을 때 한 번)
 unsigned long lastWifiRetryMs = 0;
-const unsigned long WIFI_RETRY_MS = 30000; // Wi-Fi 가 끊겨 있을 때 저장된 네트워크 재시도 간격
+const unsigned long WIFI_RETRY_MS = 15000; // Wi-Fi 가 끊겨 있을 때 저장된 네트워크 재시도 간격 (2026-11-28 30초 → 15초 — 핫스팟을 켜고 붙기까지 기다리는 시간을 줄이려고, 에이전트 판단)
+const unsigned long WIFI_PORTAL_SCAN_MS = 15000; // 설정 포털이 열린 동안 저장된 Wi-Fi 가 보이는지 훑는 간격 (wifiPortalScanStep)
+const unsigned long WIFI_PORTAL_SEC = 180;       // 설정 포털을 열어 두는 시간
+String wifiSavedSsid;                     // 부팅 때 읽어 둔 저장된 Wi-Fi 이름 (없으면 포털 중 훑기를 안 한다)
+unsigned long lastWifiScanMs = 0;
+bool wifiScanRunning = false;
+bool wifiPortalWas = false;               // 지난 loop 에 포털이 열려 있었나 (닫힌 순간 한 번 로그를 남기려고)
+void wifiPortalScanStep();
 
 struct MqttCommandMsg {
     char payload[512];
@@ -372,6 +380,10 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   - 시리얼 o·c 흉내는 그대로 쓴다 — 'c' 는 «눌린 것으로 친다»(lidClosedSince), 'o' 는 그 표시를 지운다. 스위치 없이 FSM 을 볼 때.
 // 아직 안 한 것: 9V 비상 잠 중 뚜껑 열림으로 깨우기(열림이 1 이라 12V 돌아옴 IO36 과 함께 ext1 ANY_HIGH 로 묶을 수 있다 — ext0 는 하나뿐) ·
 //   «걸쇠가 걸렸다» 를 OT 로 보는 것(구조안 «닫힘 판정» 의 체결 감지) — 둘 다 실물 확인 뒤.
+// ⚠ 임시 — 뚜껑 스위치가 닫힌 뚜껑에 눌리지 않아 «달려 있지 않은 것» 으로 치는 동안 true (설명은 6-1 «임시 잠금» 절).
+//   여기서 정의하는 것은 뚜껑 처리(lidPoll)가 그 절보다 앞에 있어서다. 스위치를 제자리에 달면 false 로 바꾼다.
+const bool TEMP_LOCK_NO_LID = true;
+void tempPullNow(const char* via);            // 6-1 — 인증되면 곧바로 당긴 것으로 친다 (TEMP_LOCK_NO_LID 일 때만)
 const unsigned long LID_DEBOUNCE_MS = 30;     // 임시값 — 시험 스케치·OT 와 같은 흔들림 거르기 (실측 전)
 const unsigned long AJAR_AFTER_MS   = 15000;  // 구조안 «15초의 역할» (사용자 2026-11-14 결정)
 int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
@@ -405,7 +417,13 @@ void lidPoll() {
             solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
         } else if (currentState == STATE_LOCKED) {
-            changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
+            if (TEMP_LOCK_NO_LID) {
+                // ⚠ 임시 ④ — 스위치가 제자리에 없어 손이 스치기만 해도 경보가 걸렸다
+                //   (사용자 2026-11-28 «지금 스위치를 건들었는데 부저는 뺴놔서 다행인데 무단접근 처리 되어버렸다»)
+                Serial.println("[뚜껑] ⚠ 임시 — 잠김 중 스위치가 풀렸지만 강제 개방으로 보지 않습니다 (TEMP_LOCK_NO_LID)");
+            } else {
+                changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
+            }
         }
     } else {        // 열림 → 닫힘
         lidClosedSince = now ? now : 1;
@@ -631,6 +649,7 @@ const uint8_t* rgbFlashColor = RGB_OFF;
 unsigned long rgbFlashAt = 0, rgbFlashUntil = 0, rgbFlashBlink = 0;
 
 bool keypadSetupMode();   // 6-1 — 관리자 메뉴·새 비번·지문 등록 중이면 true (파랑)
+bool keypadIdleFor(unsigned long ms);   // 6-1 — 키패드를 ms 동안 안 만졌는가 (지문 센서 다시 부르기처럼 loop 를 잠깐 막는 일을 이때만)
 
 static void rgbWrite(uint8_t r, uint8_t g, uint8_t b) {
     if (rgbShown[0] == r && rgbShown[1] == g && rgbShown[2] == b) return;
@@ -795,6 +814,13 @@ uint8_t fpRetryFrames = FP_RETRY_FRAMES;  // 지금 쓰는 값 — 시리얼 t �
 uint8_t fpTries = 0;                    // 이번 터치에서 처리한 사진 수
 bool fpSawNoMatch = false;              // 이번 터치에서 «못 찾음» 이 있었다
 bool fpSawSearchErr = false;            // 이번 터치에서 검색 통신 오류가 있었다
+// 센서 답이 끊겼을 때 — getImage 는 답이 없으면 1초(라이브러리 DEFAULTTIMEOUT)를 기다리고 돌아온다. 200ms 마다 부르니 loop 가
+//   1초씩 막혀 키패드가 짧게 누른 키를 놓친다 (사용자 2026-11-28 «또 키보드가 안먹는데?» 를 보고 코드에서 찾은 길 — 에이전트 판단, 그날 원인인지는 미확인)
+const uint8_t       FP_LOST_AFTER = 3;        // 연달아 이만큼 답이 없으면 끊긴 것으로 보고 읽기를 끈다
+const unsigned long FP_REPROBE_MS = 15000;    // 끊긴 뒤 다시 붙었는지 보는 간격 — 키를 3초 넘게 안 만졌을 때만 (답이 없으면 1초 막힌다)
+uint8_t fpNoReply = 0;                  // 연달아 답이 없던 횟수
+bool fpLost = false;                    // 부팅 때는 있었는데 도중에 답이 끊겼다
+unsigned long fpLostCheckAt = 0;
 
 // 측정용 통계 — 보드 앞에서 «몇 번 대서 몇 번 맞았나» 를 바로 보려는 것 (시리얼 p 로 보고 P 로 지운다)
 struct FpStats {
@@ -1011,7 +1037,20 @@ void fpTouchFinish(bool fingerStillOn) {
 // loop() 에서 부른다 — 조건이 하나라도 안 맞으면 바로 돌아간다. 센서는 FP_POLL_MS 간격으로만 부른다.
 // 한 번 대는 동안 최대 fpRetryFrames 장까지 다시 찍어 검색한다 (1 이면 첫 사진에서 끝 = 마진 없음)
 void fpPoll() {
-    if (!fpAvailable) return;
+    if (!fpAvailable) {
+        // 도중에 끊긴 센서만 가끔 다시 불러 본다 (부팅 때부터 없던 센서는 예전처럼 재부팅해야 켜진다)
+        if (fpLost && currentState == STATE_LOCKED && keypadIdleFor(3000) && millis() - fpLostCheckAt >= FP_REPROBE_MS) {
+            fpLostCheckAt = millis();
+            if (finger.verifyPassword()) {
+                fpAvailable = true;
+                fpLost = false;
+                fpNoReply = 0;
+                Serial.println("[FP] 센서 답이 돌아왔습니다 — 지문 읽기를 다시 켭니다");
+                lcdNote("FP SENSOR OK");
+            }
+        }
+        return;
+    }
     if (fpEnrollStage != FP_ENROLL_IDLE || currentState != STATE_LOCKED) {   // 읽을 때가 아니면 터치 도중 상태도 비운다
         fpTries = 0;
         fpSawNoMatch = false;
@@ -1031,6 +1070,22 @@ void fpPoll() {
     fpLastPoll = now;
 
     uint8_t p = finger.getImage();
+    if (p == FINGERPRINT_PACKETRECIEVEERR) {   // 답이 없거나 깨짐 — 라이브러리가 1초 기다리고 돌아온 것
+        if (++fpNoReply >= FP_LOST_AFTER) {
+            fpAvailable = false;
+            fpLost = true;
+            fpLostCheckAt = millis();
+            fpNoReply = 0;
+            fpTries = 0;
+            fpSawNoMatch = false;
+            fpSawSearchErr = false;
+            Serial.printf("[FP] 센서가 %u번 연달아 답하지 않습니다 (선 빠짐·흔들림?) — 키패드가 막히지 않게 지문 읽기를 끕니다. "
+                          "키를 안 만지는 동안 %lu초마다 다시 불러 봅니다\n", FP_LOST_AFTER, FP_REPROBE_MS / 1000);
+            lcdNote("FP SENSOR LOST");
+        }
+        return;
+    }
+    fpNoReply = 0;
     if (fpSealed) {                        // 봉인 중 — 판정하지 않고, 손가락을 대면 «봉인» 만 보여 준다 (횟수에도 안 넣는다)
         if (p == FINGERPRINT_NOFINGER) {
             fpWaitLift = false;
@@ -1083,6 +1138,7 @@ void fpPoll() {
         notifyOk();
         publishEvent("FP_MATCH", detail);
         changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
+        tempPullNow("지문");   // ⚠ 임시 ③ — 뚜껑 스위치 없이 바로 솔레노이드 (TEMP_LOCK_NO_LID 일 때만)
     } else if (p == FINGERPRINT_NOTFOUND) {
         fpSawNoMatch = true;
         if (fpTries >= fpRetryFrames) fpTouchFinish(true);
@@ -1638,10 +1694,29 @@ const bool TEMP_PIN_1234 = true;
 //   ② 열림에서 걸쇠 신호(OT)가 «나옴 → 들어감 → 나옴» 으로 바뀌면 잠김 — 뚜껑을 닫을 때 걸쇠 혀가 받침에 밀려 들어갔다 튀어나오는 것.
 //      열림이 된 직후 TEMP_OT_SETTLE_MS 동안은 보지 않는다 (솔레노이드를 끈 직후 걸쇠가 튀어나오는 것을 닫힘으로 잘못 보지 않게 — 에이전트 판단).
 //      뚜껑을 연 채 손으로 혀를 밀었다 놓아도 잠김이 된다 — 임시라 받아들인다.
-//   ⚠ 뚜껑 스위치를 제자리에 달면 TEMP_LOCK_NO_LID 를 false 로 바꾼다. 둘 다 보드에서 아직 시험하지 않았다.
-const bool TEMP_LOCK_NO_LID = true;
+//   ⚠ 뚜껑 스위치를 제자리에 달면 TEMP_LOCK_NO_LID 를 false 로 바꾼다 (정의는 5 «뚜껑» 절 맨 위 — 뚜껑 처리가 이 절보다 앞에 있어서).
+//   ② 는 보드에서 두 번 잠김을 확인했다(2026-11-28 04:54). ① 은 아직 시험하지 않았다.
+//   ③ (2026-11-28, 사용자 «야 하면서 디코로 원격열기도 동작하게 만들어라 이거 키패드는 자꾸 안되는게 … 여는데에 너무 시간을 쓰게 된다»)
+//      디스코드 원격·지문·사용자 비번으로 인증되면 1234# 처럼 곧바로 당긴 것으로 쳐서 솔레노이드를 켠다 (tempPullNow).
+//      스위치가 «눌림 → 풀림» 을 못 내서 15초 열림 대기가 그냥 지나가 다시 잠기던 것을 막는다.
+//   ④ (같은 날, 사용자 «지금 스위치를 건들었는데 … 무단접근 처리 되어버렸다») 잠김 중 스위치가 풀려도 강제 개방 경보로 보지 않는다 (lidPoll).
+//   ⑤ (같은 날, 사용자 «완전히 하이박스 걸쇠까지 걸리면 다시 솔레노이드가 살짝눌릴가능성이 있는데 …») ② 에서 걸쇠가 «들어감» 인 채
+//      TEMP_OT_HELD_MS 넘게 그대로면 닫혀 눌린 것으로 보고 잠근다 (사유 TEMP_LATCH_HELD — ② 의 TEMP_LATCH_CLOSED 와 가르려고).
+//   ⚠ 남는 빈틈: 열고 나서 뚜껑을 아예 안 열었으면 걸쇠가 계속 «나옴» 이라 열림에 머문다 (뚜껑 스위치 없이는 «안 열었음» 과
+//      «열어 둔 채» 를 가를 수 없다). 그때는 # 2초(①)나 디스코드 강제 잠금(경보 카드 아닌 때는 열림 동안 버튼이 없음)으로 잠근다.
 const unsigned long TEMP_LOCK_HOLD_MS  = 2000;   // # 누르고 있는 시간 (관리자 * 길게와 같은 값)
 const unsigned long TEMP_OT_SETTLE_MS  = 1500;   // 열림이 된 뒤 OT 를 안 보는 시간 (임시값 — 에이전트 판단)
+const unsigned long TEMP_OT_HELD_MS    = 2000;   // ⑤ 걸쇠가 «들어감» 인 채 이만큼 그대로면 닫혀 눌린 것으로 본다 (임시값 — 에이전트 판단:
+                                                 //   닫을 때 혀가 받이를 타고 넘는 순간은 이보다 훨씬 짧다)
+
+// ⚠ 임시 ③ — 열림 대기(OPENING_WINDOW)에 막 들어왔으면 곧바로 당긴 것으로 쳐서 솔레노이드 2.5초 → 열림
+void tempPullNow(const char* via) {
+    if (!TEMP_LOCK_NO_LID || currentState != STATE_OPENING_WINDOW) return;
+    Serial.printf("[임시] ⚠ %s 인증 — 뚜껑 스위치 없이 곧바로 당긴 것으로 쳐서 솔레노이드를 켭니다 (TEMP_LOCK_NO_LID)\n", via);
+    lidClosedSince = 0;
+    solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+    changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+}
 
 static bool tempPin1234Typed() {
     return TEMP_PIN_1234 && keyLen == 4 && memcmp(keyBuf, "1234", 4) == 0;
@@ -1679,6 +1754,7 @@ static void pinSubmit() {
         lcdNote("PIN OK");
         notifyOk();
         changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
+        tempPullNow("사용자 비번");   // ⚠ 임시 ③
     } else {
         pinFail();
     }
@@ -2000,6 +2076,10 @@ void pinOnSafeOpened(const char* reason) {
 // 5-2 의 RGB 가 본다 — 관리자 메뉴·새 비번·지문 등록(시리얼 e 포함) 중이면 «설정 모드»(파랑)
 bool keypadSetupMode() {
     return keyMode != KM_NORMAL || fpEnrollStage != FP_ENROLL_IDLE;
+}
+
+bool keypadIdleFor(unsigned long ms) {
+    return keyMode == KM_NORMAL && keyLen == 0 && keyStable < 0 && millis() - keyLastAt >= ms;
 }
 
 // LCD 1줄 — 관리자 메뉴·새 비번 단계에서만 키패드가 쓴다 (아니면 금고 상태)
@@ -2334,6 +2414,7 @@ void processIncomingCommand(const char* jsonStr) {
     if (strcmp(cmd, "UNLOCK") == 0) {
         if (currentState == STATE_LOCKED) {
             changeState(STATE_OPENING_WINDOW, "REMOTE_VERIFIED_UNLOCK");
+            tempPullNow("디스코드 원격");   // ⚠ 임시 ③ — 뚜껑 스위치 없이 바로 솔레노이드 (TEMP_LOCK_NO_LID 일 때만)
         } else {
             Serial.println("[안내] 이미 열림 유예 또는 작업 진행 중 상태입니다.");
         }
@@ -2514,14 +2595,23 @@ void loop() {
         flushPendingAndSync();
     }
 
-    // 0-2. Wi-Fi: 설정 포털 처리, 끊겨 있으면 30초마다 저장된 Wi-Fi 재시도, 처음 붙는 순간 네트워크 기능 시작
+    // 0-2. Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
+    //      처음 붙는 순간 네트워크 기능 시작
     wifiManager.process();
+    bool portalNow = wifiManager.getConfigPortalActive();
+    if (wifiPortalWas && !portalNow && WiFi.status() != WL_CONNECTED) {
+        Serial.printf("[WiFi] 설정 포털이 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
+                      WIFI_PORTAL_SEC, WIFI_RETRY_MS / 1000);
+    }
+    wifiPortalWas = portalNow;
     if (WiFi.status() == WL_CONNECTED) {
         if (!networkStarted) {
-            Serial.printf("[WiFi] 연결됨 (IP %s) — 네트워크 기능을 시작합니다\n", WiFi.localIP().toString().c_str());
+            Serial.printf("[WiFi] 연결됨 (IP %s · 켜진 지 %lu초) — 네트워크 기능을 시작합니다\n", WiFi.localIP().toString().c_str(), millis() / 1000);
             startNetworkServices(false);
         }
-    } else if (!wifiManager.getConfigPortalActive() && millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
+    } else if (portalNow) {
+        wifiPortalScanStep();
+    } else if (millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
         lastWifiRetryMs = millis();
         Serial.println("[WiFi] 연결 안 됨 — 저장된 Wi-Fi 로 다시 시도합니다 (금고 로컬 동작은 계속)");
         WiFi.begin();
@@ -2582,16 +2672,26 @@ void loop() {
             if (TEMP_LOCK_NO_LID) {
                 static unsigned long tempOtOpenAt = 0;   // 이번 열림이 시작된 시각 — 바뀌면 단계를 처음부터
                 static uint8_t tempOtStage = 0;          // 0 = 나옴을 기다림 · 1 = 나옴 봄, 들어감을 기다림 · 2 = 들어감 봄, 나옴을 기다림
+                static unsigned long tempOtInAt = 0;     // 2 단계(들어감)에 들어선 시각
                 if (tempOtOpenAt != stateTimer) {
                     tempOtOpenAt = stateTimer;
                     tempOtStage = 0;
                 }
                 if (now - stateTimer >= TEMP_OT_SETTLE_MS) {
                     if (tempOtStage == 0 && otStable == 0) tempOtStage = 1;
-                    else if (tempOtStage == 1 && otStable == 1) tempOtStage = 2;
-                    else if (tempOtStage == 2 && otStable == 0) {
+                    else if (tempOtStage == 1 && otStable == 1) {
+                        tempOtStage = 2;
+                        tempOtInAt = now;
+                    } else if (tempOtStage == 2 && otStable == 0) {
                         Serial.println("[OT] ⚠ 임시 — 열림에서 걸쇠가 들어갔다 나옴 = 뚜껑이 닫혀 걸린 것으로 보고 잠급니다 (TEMP_LOCK_NO_LID)");
                         changeState(STATE_LOCKED, "TEMP_LATCH_CLOSED");
+                    } else if (tempOtStage == 2 && now - tempOtInAt >= TEMP_OT_HELD_MS) {
+                        // ⑤ 하이박스 잠금고리까지 꽉 걸면 혀가 받이에 눌린 채 «들어감» 에 머물러 마지막 «나옴» 이 안 온다
+                        //   (사용자 2026-11-28 «완전히 하이박스 걸쇠까지 걸리면 다시 솔레노이드가 살짝눌릴가능성이 있는데 그것 때문에
+                        //    뭔가 현상태 판정에 오류가 있는것 같은데?» — 그날 13:33 열림 뒤 잠김이 안 옴, 서버 기록)
+                        Serial.printf("[OT] ⚠ 임시 — 걸쇠가 %lu초 넘게 들어간 채 그대로 = 닫혀 눌린 것으로 보고 잠급니다 (TEMP_LOCK_NO_LID)\n",
+                                      TEMP_OT_HELD_MS / 1000);
+                        changeState(STATE_LOCKED, "TEMP_LATCH_HELD");
                     }
                 }
             }
@@ -2620,16 +2720,81 @@ void setupWiFiManager() {
     // 포털을 «막지 않는» 방식으로 연다 — 예전에는 붙을 때까지 180초 동안 멈췄다가 실패하면 재부팅해서,
     // Wi-Fi 가 없으면 금고가 아무 동작도 못 하고 재부팅만 되풀이했다 (구조안 «통신과 무관한 동작»과 어긋남)
     wifiManager.setConfigPortalBlocking(false);
-    wifiManager.setConfigPortalTimeout(180);
+    wifiManager.setConfigPortalTimeout(WIFI_PORTAL_SEC);
     wifiManager.setConnectTimeout(10);   // 저장된 Wi-Fi 시도는 10초까지만 기다린다 (부팅이 오래 멈추지 않게)
 
-    Serial.println("[WiFi] 저장된 네트워크에 연결 시도 중...");
+    // 저장된 Wi-Fi 이름을 먼저 읽어 둔다 — 포털이 열린 동안 그 이름이 보이는지 훑는 데 쓴다 (wifiPortalScanStep).
+    // Wi-Fi 를 켜야 저장값을 읽을 수 있다. autoConnect 도 STA 로 켜고 시작하므로 동작은 같다.
+    WiFi.mode(WIFI_STA);
+    wifi_config_t saved = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK) {
+        char ssid[33] = {0};
+        memcpy(ssid, saved.sta.ssid, 32);
+        wifiSavedSsid = ssid;
+    }
+
+    Serial.printf("[WiFi] 저장된 네트워크 '%s' 에 연결 시도 중...\n", wifiSavedSsid.length() ? wifiSavedSsid.c_str() : "(없음)");
     if (wifiManager.autoConnect("SSPI-SmartSafe-AP")) {
         Serial.println("\n[WiFi] 연결 성공!");
         Serial.printf("[WiFi] 할당된 IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
-        Serial.println("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 포털 SSPI-SmartSafe-AP 180초 열림, 이후 30초마다 저장된 Wi-Fi 재시도)");
+        Serial.printf("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 포털 SSPI-SmartSafe-AP %lu초 열림 · 그동안 %lu초마다 "
+                      "저장된 Wi-Fi 가 보이는지 훑어 보이면 바로 붙음 · 포털이 닫힌 뒤엔 %lu초마다 재시도)\n",
+                      WIFI_PORTAL_SEC, WIFI_PORTAL_SCAN_MS / 1000, WIFI_RETRY_MS / 1000);
     }
+    wifiPortalWas = wifiManager.getConfigPortalActive();
+}
+
+// 포털이 열린 동안에도 저장된 Wi-Fi 가 다시 보이는지 훑는다
+//   (사용자 2026-11-28 «와이파이연결 -> AP 모드 전환 유지 가 아니라 적절히 와이파이가 잡히는지 확인 하는로직은 들어가야 할 것 같은데?»)
+//   WiFiManager 2.0.17 은 Wi-Fi 에 안 붙은 채 포털을 열면 접속 기능(STA)을 끄고(_disableSTAConn 기본값), 포털이 열린 동안엔 다시 붙어 보지 않는다.
+//   그래서 핫스팟을 늦게 켜면 포털 180초에 재시도 간격까지 기다렸다 (2026-11-28 13:09 — 켜진 지 269초 만에 서버에 붙음).
+//   WIFI_PORTAL_SCAN_MS 마다 저장된 이름만 골라 비동기로 훑고(loop 를 막지 않는다), 보이면 포털을 닫고 붙는다.
+//   폰이 포털에 붙어 설정하는 중이면 훑지 않는다 — 훑는 동안 채널이 바뀌어 폰이 끊긴다.
+//   로그는 «보였다» 와 «훑기 실패» 만 남긴다 (안 보인 차례는 적지 않는다).
+void wifiPortalScanStep() {
+    if (wifiSavedSsid.length() == 0) return;   // 저장된 Wi-Fi 가 없으면 포털로 새로 넣는 수밖에 없다
+    unsigned long now = millis();
+    if (!wifiScanRunning) {
+        if (now - lastWifiScanMs < WIFI_PORTAL_SCAN_MS) return;
+        lastWifiScanMs = now;
+        if (WiFi.softAPgetStationNum() > 0) return;
+        WiFi.enableSTA(true);
+        if (WiFi.scanNetworks(true, false, false, 120, 0, wifiSavedSsid.c_str()) == WIFI_SCAN_FAILED) {
+            Serial.println("[WiFi] 포털 중 주변 훑기를 시작하지 못했습니다 — 다음 차례에 다시 합니다");
+            WiFi.enableSTA(false);
+            return;
+        }
+        wifiScanRunning = true;
+        return;
+    }
+    int16_t n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) {
+        if (now - lastWifiScanMs < 10000) return;   // 10초가 넘도록 안 끝나면 이번 차례는 버린다
+        Serial.println("[WiFi] 포털 중 주변 훑기가 10초 안에 안 끝났습니다 — 버리고 다음 차례에 다시 합니다");
+        n = 0;
+    }
+    wifiScanRunning = false;
+    int32_t rssi = 0;
+    bool seen = false;
+    for (int16_t i = 0; i < n; i++) {
+        if (WiFi.SSID(i) == wifiSavedSsid) {
+            seen = true;
+            rssi = WiFi.RSSI(i);
+            break;
+        }
+    }
+    WiFi.scanDelete();
+    if (!seen) {
+        WiFi.enableSTA(false);   // 포털을 열 때 WiFiManager 가 둔 상태(AP 만)로 되돌린다
+        return;
+    }
+    Serial.printf("[WiFi] 포털이 열린 중에 저장된 '%s' 가 보입니다 (신호 %ld dBm · 켜진 지 %lu초) — 포털을 닫고 붙습니다\n",
+                  wifiSavedSsid.c_str(), (long)rssi, now / 1000);
+    wifiManager.stopConfigPortal();   // 라이브러리가 1초 기다린 뒤 AP 를 끄고 STA 로 돌린다
+    wifiPortalWas = false;
+    WiFi.begin();
+    lastWifiRetryMs = millis();
 }
 
 // Wi-Fi 가 처음 붙었을 때 한 번만: mDNS·OTA·NTP·MQTT 를 시작한다
