@@ -240,6 +240,23 @@ struct PendingEvent {
 PendingEvent pendingEvents[PENDING_EVENT_MAX];
 int pendingHead = 0;   // 가장 오래된 칸
 int pendingCount = 0;
+uint32_t pendingSeqHead = 0;   // 가장 오래된 칸의 일련번호 — 보내는 사이 칸이 넘쳐 밀렸는지 알려고 (통신 태스크)
+SemaphoreHandle_t pendingLock = NULL;   // 보관 칸 잠금 — 금고 태스크가 넣고 통신 태스크가 꺼낸다 (docs/tasks.md 규칙 3)
+
+// ---------- 통신 태스크 (docs/tasks.md — 2026-11-29 사용자 결정 «2개로 하고») ----------
+// Wi-Fi·설정 화면·OTA·시간 맞추기·MQTT 시작·밀린 사건·시리얼 기록 보내기를 코어 0 에서 따로 돌린다. 금고 태스크(loop)는 이걸 기다리지 않는다.
+// 전에는 부팅 때 Wi-Fi 최대 10초 + 시간 맞추기 최대 15초, 무선 업로드 중 내내 loop 전체(키패드·지문·뚜껑 감시)가 멈췄다.
+const uint32_t    NET_TASK_STACK = 10240; // 원래 loopTask(8KB) 하나가 하던 몫 + 여유
+const UBaseType_t NET_TASK_PRIO  = 1;     // 금고 태스크(loopTask)와 같은 우선순위 — 같은 코어에서 1ms 마다 번갈아 돈다
+// 코어 1 — Espressif 는 통신 태스크를 보통 코어 0 에 두지만, 이 아두이노 코어 설정은 코어 0 의 IDLE 을 감시하다 5초 넘게 못 돌면
+//   리셋한다(sdkconfig CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y · TIMEOUT_S=5 · PANIC=y — 2026-11-29 실측). 무선 업로드 중 ArduinoOTA 가
+//   쉬지 않고 받으면 업로드가 리셋으로 막힐 수 있고, 그러면 USB 없이는 펌웨어를 못 바꾼다. 업로드는 코어 1 의 loopTask 에서 검증된 길이다.
+//   Wi-Fi 시스템 태스크는 원래대로 코어 0 에서 돈다.
+const BaseType_t  NET_TASK_CORE  = 1;
+TaskHandle_t netTaskHandle = NULL;
+volatile bool otaActive  = false;   // 통신 태스크가 OTA 시작 때 세운다 → 금고 태스크가 출력을 끄고 LCD 안내 (규칙 4 — 부품은 금고 태스크만)
+volatile bool netStopped = false;   // 금고 태스크가 12V 끊김으로 Wi-Fi 를 끄기 전에 세운다 → 통신 태스크가 Wi-Fi 를 안 만진다 (규칙 5)
+void netTask(void* arg);
 int pendingDropped = 0; // 칸이 넘쳐 버린 개수 (다음 접속 때 알린다)
 
 // 강제 개방 경보를 재부팅(전원 끊김) 뒤에도 유지하기 위한 NVS 저장소
@@ -2570,6 +2587,8 @@ void powerLostShutdown(int mv) {
     }
     Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 12V 를 보고, %lu초마다 빨강 %lu ms·소리 %lu ms 로 알립니다\n",
                   result, EMERGENCY_CHECK_MS / 1000, EMERGENCY_INDICATE_MS / 1000, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
+    netStopped = true;            // 통신 태스크가 Wi-Fi 를 더 만지지 않게 (docs/tasks.md 규칙 5)
+    vTaskDelay(pdMS_TO_TICKS(30)); // 하던 한 차례를 끝낼 틈
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     emergencyWakes = 0;
@@ -2693,6 +2712,7 @@ void setup() {
     pinMode(PIN_SOLENOID, OUTPUT);
     digitalWrite(PIN_SOLENOID, LOW);
     logInit();   // 시리얼 줄을 서버로 보낼 칸 — 이 뒤로 찍는 줄부터 담긴다
+    if (pendingLock == NULL) pendingLock = xSemaphoreCreateMutex();   // 사건 보관 칸 잠금 (통신 태스크와 나눠 씀)
     pinMode(PIN_BUZZER, OUTPUT);
     digitalWrite(PIN_BUZZER, LOW);
     pinMode(PIN_OT, INPUT);   // 외부 10kΩ 풀업
@@ -2840,16 +2860,10 @@ void setup() {
     // [키패드] 핀 설정 · 저장된 비밀번호와 틀린 횟수 읽기
     keypadInit();
 
-    lcdLine(1, "WIFI CONNECT...");   // 저장된 Wi-Fi 시도는 최대 10초 — 그동안 멈춰 보이지 않게
-
-    // 1. WiFiManager 로 Wi-Fi 연결 — 실패해도 재부팅하지 않는다 (금고는 통신과 무관하게 동작해야 한다)
-    //    붙지 않으면 설정 포털을 뒤에서 열어 두고, loop() 가 저장된 Wi-Fi 를 주기적으로 다시 시도한다
-    setupWiFiManager();
-
-    // 2. Wi-Fi 가 붙었으면 네트워크 기능(OTA·NTP·MQTT) 시작 — 안 붙었으면 loop() 에서 붙는 순간 시작
-    if (WiFi.status() == WL_CONNECTED) {
-        startNetworkServices(true);
-    }
+    // 통신(Wi-Fi·OTA·시간 맞추기·MQTT)은 통신 태스크가 맡는다 — setup 은 Wi-Fi 를 기다리지 않고 곧바로 금고 동작으로 들어간다 (docs/tasks.md)
+    BaseType_t netOk = xTaskCreatePinnedToCore(netTask, "net", NET_TASK_STACK, NULL, NET_TASK_PRIO, &netTaskHandle, NET_TASK_CORE);
+    Serial.printf("[태스크] 통신 태스크 %s (코어 %d · 우선순위 %u · 스택 %lu) — 금고 태스크(loop)는 코어 %d\n",
+                  netOk == pdPASS ? "시작" : "못 만듦", (int)NET_TASK_CORE, (unsigned)NET_TASK_PRIO, (unsigned long)NET_TASK_STACK, xPortGetCoreID());
 
     lcdRefresh();   // 부팅 안내를 지우고 지금 상태로
     if (powerRestored) lcdNote("12V RESTORED", 5000);   // 비상 모드에서 12V 가 돌아와 켜졌다 (디스코드에는 «금고 전원 돌아옴» 카드가 따로 간다)
@@ -2869,38 +2883,23 @@ void loop() {
         }
     }
 
-    // 0-1. (재)접속 직후: 밀린 이벤트를 순서대로 보내고 현재 상태를 한 번 다시 알린다
-    if (mqttConnected && mqttNeedSync) {
-        mqttNeedSync = false;
-        flushPendingAndSync();
-    }
-    logPump();   // 0-2. 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
-
-    // 0-2. Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
-    //      처음 붙는 순간 네트워크 기능 시작
-    wifiManager.process();
-    bool portalNow = wifiManager.getConfigPortalActive();
-    if (wifiPortalWas && !portalNow && WiFi.status() != WL_CONNECTED) {
-        Serial.printf("[WiFi] 설정 포털이 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
-                      WIFI_PORTAL_SEC, WIFI_RETRY_MS / 1000);
-    }
-    wifiPortalWas = portalNow;
-    if (WiFi.status() == WL_CONNECTED) {
-        if (!networkStarted) {
-            Serial.printf("[WiFi] 연결됨 (IP %s · 켜진 지 %lu초) — 네트워크 기능을 시작합니다\n", WiFi.localIP().toString().c_str(), millis() / 1000);
-            startNetworkServices(false);
+    // 0-1. 무선 업로드가 시작됐으면(통신 태스크가 otaActive 를 세움) 출력을 끄고 LCD 에 안내한 뒤, 끝날 때까지 금고 동작을 멈춘다
+    //      — 전에 loop 하나일 때도 업로드 중에는 아무것도 안 돌았다(같은 동작). 부품은 금고 태스크만 만진다 (docs/tasks.md 규칙 4)
+    static bool otaShown = false;
+    if (otaActive) {
+        if (!otaShown) {
+            otaShown = true;
+            solenoidOff("OTA 시작");
+            notifyAllOff();
+            lcdNote("OTA UPDATING...", 120000);
         }
-    } else if (portalNow) {
-        wifiPortalScanStep();
-    } else if (millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
-        lastWifiRetryMs = millis();
-        Serial.println("[WiFi] 연결 안 됨 — 저장된 Wi-Fi 로 다시 시도합니다 (금고 로컬 동작은 계속)");
-        WiFi.begin();
+        delay(10);
+        return;
     }
-
-    // 1. ArduinoOTA 무선 업로드 핸들러 (네트워크 기능이 시작된 뒤에만)
-    if (networkStarted) {
-        ArduinoOTA.handle();
+    if (otaShown) {   // 업로드가 실패해 돌아왔다 — 안내를 내리고 평소대로
+        otaShown = false;
+        lcdNoteUntil = 0;
+        lcdRefresh();
     }
 
     // 2. 시리얼 가상 테스트 명령어 입력 처리
@@ -3046,6 +3045,55 @@ void loop() {
 // ==========================================
 // 9. 부속 모듈 구현 (WiFi, OTA, NTP, MQTT)
 // ==========================================
+// 통신 태스크 — 옛 loop() 의 0-1·0-2·1 을 그대로 옮겼다 (밀린 사건·시리얼 기록 보내기 · Wi-Fi 포털·재시도 · OTA)
+static void netStep() {
+    // (재)접속 직후: 밀린 이벤트를 순서대로 보내고 현재 상태를 한 번 다시 알린다
+    if (mqttConnected && mqttNeedSync) {
+        mqttNeedSync = false;
+        flushPendingAndSync();
+    }
+    logPump();   // 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
+
+    // Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
+    //        처음 붙는 순간 네트워크 기능 시작
+    wifiManager.process();
+    bool portalNow = wifiManager.getConfigPortalActive();
+    if (wifiPortalWas && !portalNow && WiFi.status() != WL_CONNECTED) {
+        Serial.printf("[WiFi] 설정 포털이 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
+                      WIFI_PORTAL_SEC, WIFI_RETRY_MS / 1000);
+    }
+    wifiPortalWas = portalNow;
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!networkStarted) {
+            Serial.printf("[WiFi] 연결됨 (IP %s · 켜진 지 %lu초) — 네트워크 기능을 시작합니다\n", WiFi.localIP().toString().c_str(), millis() / 1000);
+            startNetworkServices(false);
+        }
+    } else if (portalNow) {
+        wifiPortalScanStep();
+    } else if (millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
+        lastWifiRetryMs = millis();
+        Serial.println("[WiFi] 연결 안 됨 — 저장된 Wi-Fi 로 다시 시도합니다 (금고 로컬 동작은 계속)");
+        WiFi.begin();
+    }
+
+    // ArduinoOTA 무선 업로드 (네트워크 기능이 시작된 뒤에만) — 업로드 중에는 이 안에서 끝날 때까지 머문다
+    if (networkStarted) {
+        ArduinoOTA.handle();
+    }
+}
+
+void netTask(void* arg) {
+    // 처음 한 번: 저장된 Wi-Fi 로 붙어 보기(최대 10초) · 붙었으면 OTA·시간 맞추기(최대 15초)·MQTT — 이 기다림은 통신 태스크만 한다
+    setupWiFiManager();
+    if (WiFi.status() == WL_CONNECTED) {
+        startNetworkServices(true);
+    }
+    for (;;) {
+        if (!netStopped) netStep();   // 12V 끊김으로 금고 태스크가 Wi-Fi 를 끄는 중이면 손대지 않는다
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
 void setupWiFiManager() {
     // 포털을 «막지 않는» 방식으로 연다 — 예전에는 붙을 때까지 180초 동안 멈췄다가 실패하면 재부팅해서,
     // Wi-Fi 가 없으면 금고가 아무 동작도 못 하고 재부팅만 되풀이했다 (구조안 «통신과 무관한 동작»과 어긋남)
@@ -3170,11 +3218,10 @@ void setupOTA() {
     ArduinoOTA
         .onStart([]() {
             // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
-            solenoidOff("OTA 시작");
-            notifyAllOff();
-            Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
+            // 통신 태스크에서 불린다 — 부품(솔레노이드·부저·LCD)은 금고 태스크만 만지므로 깃발만 세운다 (docs/tasks.md 규칙 4)
+            otaActive = true;
+            Serial.println("\n[OTA] 무선 펌웨어 업로드 시작 — 금고 태스크가 출력을 끄고 기다립니다");
             logSetPaused(true);   // 진행률 줄은 서버로 안 보낸다 (실패하면 onError 가 푼다)
-            lcdNote("OTA UPDATING...", 120000);
         })
         .onEnd([]() {
             Serial.println("\n[OTA] 업로드 완료! 보드를 재부팅합니다.");
@@ -3184,6 +3231,7 @@ void setupOTA() {
         })
         .onError([](ota_error_t error) {
             logSetPaused(false);
+            otaActive = false;   // 금고 태스크가 안내를 내리고 평소대로 돈다
             Serial.printf("[OTA] 오류 발생[%u]\n", error);
         });
 
@@ -3469,9 +3517,11 @@ static bool sendEventJson(const char* json) {
 
 // 브로커에 안 붙어 있으면 칸에 모아 둔다 (예전에는 여기서 그냥 버렸다 — 2026-11-15 실측 T5)
 static void queuePendingEvent(const char* json) {
+    if (pendingLock) xSemaphoreTake(pendingLock, portMAX_DELAY);   // 칸을 만지는 짧은 동안만 (보내는 동안은 안 잡는다)
     if (pendingCount == PENDING_EVENT_MAX) {
         // 칸이 차면 가장 오래된 것을 버린다 (지금 상태는 재접속 때 다시 보내므로)
         pendingHead = (pendingHead + 1) % PENDING_EVENT_MAX;
+        pendingSeqHead++;
         pendingCount--;
         pendingDropped++;
     }
@@ -3479,7 +3529,9 @@ static void queuePendingEvent(const char* json) {
     strncpy(pendingEvents[idx].json, json, sizeof(pendingEvents[idx].json) - 1);
     pendingEvents[idx].json[sizeof(pendingEvents[idx].json) - 1] = '\0';
     pendingCount++;
-    Serial.printf("[이벤트 보관] 브로커 미접속 — 접속되면 보냅니다 (보관 %d건)\n", pendingCount);
+    int count = pendingCount;
+    if (pendingLock) xSemaphoreGive(pendingLock);
+    Serial.printf("[이벤트 보관] 브로커 미접속 — 접속되면 보냅니다 (보관 %d건)\n", count);
 }
 
 void publishEvent(const char* eventType, const char* detail) {
@@ -3523,21 +3575,39 @@ void logPump() {
 // (재)접속 직후 loop() 에서 한 번: 밀린 이벤트를 순서대로 보내고, 현재 상태를 한 번 더 알린다
 // — 서버가 놓친 전이가 있어도 «지금 상태»는 맞춰지게 하려는 것 (2026-11-15 실측 T5·T6)
 void flushPendingAndSync() {
+    // 통신 태스크에서 돈다. 칸은 짧게만 잡고(맨 앞 복사·꺼내기), 보내는 동안은 놓는다 — 네트워크가 느려도 금고 태스크가 안 막히게.
+    // 보내는 사이 칸이 넘쳐 맨 앞이 밀려났으면(pendingSeqHead 가 바뀜) 꺼내지 않는다.
     int sent = 0;
-    while (pendingCount > 0) {
+    for (;;) {
+        char raw[sizeof(pendingEvents[0].json)];
+        uint32_t seq;
+        if (pendingLock) xSemaphoreTake(pendingLock, portMAX_DELAY);
+        bool have = pendingCount > 0;
+        if (have) {
+            strncpy(raw, pendingEvents[pendingHead].json, sizeof(raw) - 1);
+            raw[sizeof(raw) - 1] = '\0';
+            seq = pendingSeqHead;
+        }
+        if (pendingLock) xSemaphoreGive(pendingLock);
+        if (!have) break;
         // 보관했던 이벤트에는 "queued":true 를 붙여, 받는 쪽이 늦게 도착한 것임을 알게 한다
         JsonDocument doc;
         char buffer[288];
-        if (deserializeJson(doc, pendingEvents[pendingHead].json) == DeserializationError::Ok) {
+        if (deserializeJson(doc, raw) == DeserializationError::Ok) {
             doc["queued"] = true;
             serializeJson(doc, buffer, sizeof(buffer));
         } else {
-            strncpy(buffer, pendingEvents[pendingHead].json, sizeof(buffer) - 1);
+            strncpy(buffer, raw, sizeof(buffer) - 1);
             buffer[sizeof(buffer) - 1] = '\0';
         }
         if (!sendEventJson(buffer)) break; // 또 끊겼으면 다음 접속 때 이어서
-        pendingHead = (pendingHead + 1) % PENDING_EVENT_MAX;
-        pendingCount--;
+        if (pendingLock) xSemaphoreTake(pendingLock, portMAX_DELAY);
+        if (pendingCount > 0 && pendingSeqHead == seq) {
+            pendingHead = (pendingHead + 1) % PENDING_EVENT_MAX;
+            pendingSeqHead++;
+            pendingCount--;
+        }
+        if (pendingLock) xSemaphoreGive(pendingLock);
         sent++;
     }
     if (sent > 0 || pendingDropped > 0) {
