@@ -2676,6 +2676,17 @@ void loop() {
 
     switch (currentState) {
         case STATE_OPENING_WINDOW:
+            // 열림 대기 중 뚜껑 스위치가 «풀려 있기만 하면» 당긴 것으로 본다 (2026-11-28 — 사용자 «스위치가 풀렸는데 그래도 그 4초의
+            //   구간으로 넘어가지 못했다는거지 문구 구분 이 문제가 아니라는거야»). lidPoll 은 «눌림 → 풀림» 으로 바뀌는 순간만 보므로,
+            //   인증 전에 이미 풀려 있으면(잠금고리를 풀자 패킹이 뚜껑을 띄움 · 뚜껑이 뜬 채 재부팅) 아무리 당겨도 넘어가지 않았다
+            //   (17:02~17:04 네 번 — 서버 기록). 구조안 «잠금고리만 풀어도 스위치가 풀리는 경우» 와 같은 처리: 곧바로 솔레노이드.
+            if (lidStable == 1) {
+                Serial.println("[뚜껑] 열림 대기 중 스위치가 풀려 있음 — 당긴 것으로 보고 솔레노이드를 켭니다");
+                lidClosedSince = 0;
+                solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 아래 SOLENOID_ACTIVE · 안전 상한)
+                changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+                break;
+            }
             if (now - stateTimer >= WINDOW_TIMEOUT_MS) {
                 changeState(STATE_LOCKED, "TIMEOUT_EXPIRED_AUTO_LOCK");
             }
