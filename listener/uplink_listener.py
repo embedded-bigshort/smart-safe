@@ -95,6 +95,14 @@ MQTT_PASS = require_env("MQTT_PASS")
 EVENT_LOG = os.environ.get("EVENT_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sspi-events.jsonl"))
 OFFLINE_GRACE_SEC = int(os.environ.get("OFFLINE_GRACE_SEC", "60"))
 ALERT_COOLDOWN_SEC = int(os.environ.get("ALERT_COOLDOWN_SEC", "30"))
+# 상대 노드가 살아 있는지 보는 증인 주소 — 금고가 붙어 있던 «상대» 브로커와 끊긴 채 유예가 지났을 때만 부른다.
+#   200 이면 상대가 살아 있으니 그쪽이 알린다. 아니면(상대 서버가 죽었거나 인터넷이 끊김) 이 노드가 대신 알린다
+#   (2026-11-28 — 핫스팟을 끄자 라즈베리파이와 금고가 함께 끊겨 아무도 «연결 끊김» 을 못 알렸다, 사용자 «페일오버가 되어야 …»)
+REMOTE_HEALTH_URL = os.environ.get("REMOTE_HEALTH_URL", "").strip() or f"https://{REMOTE_BROKER_NAME}.hwaserbit.kr/health"
+NOTE_MAX_AGE_SEC = 3600          # 상대가 보낸 «끊김을 알렸다» 메모가 이보다 오래됐으면 버린다 (브로커가 쌓아 둔 옛 메모)
+PEER_NOTE_WAIT_SEC = 20          # 끊김을 알릴 차례가 상대일 때, 상대의 «알렸다» 메모를 기다리는 시간 — 안 오면 증인을 본다
+WITNESS_EVERY_SEC = 30           # 상대가 살아 있다고 나온 뒤 다시 보는 간격 (그사이 상대도 끊길 수 있다)
+AWAIT_PEER_MAX_SEC = 600         # 이만큼 기다려도 상대 메모도 금고도 없고 상대가 계속 살아 있으면 그만 본다
 # 경보를 보낼 디스코드 웹훅 (비밀값 — .env 에만). 없으면 지금처럼 기록만 한다
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_UA = "DiscordBot (https://safe.hwaserbit.kr, 1.0)"
@@ -216,6 +224,16 @@ class DeviceState:
         self.power_lost_at = None     # POWER_LOST 가 일어난 시각 (epoch) — 있는 동안 이어지는 끊김은 «예상된 끊김»
         self.power_lost_mv = None     # 그때 IO36 mV
         self.power_back_mono = None   # 전원 끊김 뒤 금고가 다시 실시간 신호를 보낸 시각 (monotonic) — POWER_RESTORED 기다림
+        # 금고가 붙어 있던 브로커와의 연결이 끊겼다 — 그 브로커가 낼 유언(OFFLINE)을 못 받을 수 있다
+        self.broker_lost_since = None  # 끊긴 시각 (monotonic) — 유예가 지나도 금고가 안 보이면 알린다
+        self.broker_lost_epoch = None
+        self.broker_lost_name = None
+        self.peer_alert_since = None   # 상대 노드가 디스코드로 알린 끊김의 시작 시각 (epoch, 메모로 받음) — 복구는 금고가 붙은 노드가 알린다
+        self.took_over = False         # 상대 노드가 응답이 없어 이 노드가 대신 알렸다
+        self.await_peer_since = None   # 끊김을 알릴 차례가 상대 노드다 — 상대의 메모를 기다리기 시작한 시각 (monotonic)
+        self.last_witness_at = None    # 상대 노드 증인을 마지막으로 본 시각 (monotonic)
+        self.last_witness_ok = None    # 그 결과 (바뀔 때만 기록)
+        self.recovered_at = None       # 이 노드가 «다시 연결됨» 을 알린 시각 (epoch) — 늦게 온 메모로 두 번 알리지 않게
 
 
 _lock = threading.Lock()
@@ -407,12 +425,23 @@ def _mark_live(d, device, broker):
         d.power_back_mono = time.monotonic()
         record("INFO", device, f"전원 끊김 뒤 금고가 다시 붙음 — POWER_RESTORED 를 {POWER_BACK_WAIT_SEC}초 기다림",
                broker=broker, power_lost_sec=int(time.time() - d.power_lost_at))
-    if d.offline_warned:
-        recovered_gap = int(time.monotonic() - d.offline_since) if d.offline_since else None
+    if d.broker_lost_since:
+        record("INFO", device, f"{d.broker_lost_name} 브로커와 끊긴 뒤 금고가 다시 보임 — 대신 알리기 취소", broker=broker,
+               lost_sec=int(time.monotonic() - d.broker_lost_since))
+    d.broker_lost_since, d.broker_lost_epoch, d.broker_lost_name = None, None, None
+    if d.offline_warned or d.peer_alert_since is not None:
+        recovered_gap = (int(time.monotonic() - d.offline_since) if d.offline_since
+                         else int(time.time() - d.peer_alert_since) if d.peer_alert_since else None)
+        # 누군가(이 노드 또는 상대 노드 — 메모로 앎) 끊김을 알렸으면, 금고가 지금 붙은 노드가 해소를 알린다.
+        # (2026-11-28 까지는 «끊김을 보낸 노드가 해소도» 였다 — 상대가 대신 알린 뒤 금고가 이쪽으로 돌아오면 아무도 안 알리거나
+        #  둘 다 알리게 된다. 해소를 안 알리면 닫힌 것을 모른다)
+        announce = (d.offline_alert_sent or d.peer_alert_since is not None) and broker == LOCAL_BROKER_NAME
         record("INFO", device, f"연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=recovered_gap,
-               expected="전원 끊김으로 잠들었던 끊김" if d.power_lost_at else None)
-        # 끊김 경보를 이 노드가 보냈으면 해소도 이 노드가 알린다 (해소를 안 알리면 닫힌 것을 모른다)
-        announce = d.offline_alert_sent
+               expected="전원 끊김으로 잠들었던 끊김" if d.power_lost_at else None,
+               announce=("이 노드가 알림" if announce else "알리지 않음 — " + (
+                   "금고가 상대 브로커에 붙음, 그쪽이 알림" if broker != LOCAL_BROKER_NAME else "아무도 끊김을 알리지 않았음")),
+               alerted=("이 노드" if d.offline_alert_sent else "") + ("·상대 노드" if d.peer_alert_since else ""),
+               took_over=str(d.took_over))
     elif d.active_broker and d.active_broker != broker:
         record("INFO", device, f"브로커 전환 {d.active_broker} → {broker}", broker=broker)
         switched_from = d.active_broker
@@ -424,16 +453,14 @@ def _mark_live(d, device, broker):
     d.offline_epoch = None
     d.offline_warned = False
     d.offline_alert_sent = False
+    d.peer_alert_since = None
+    d.took_over = False
+    d.await_peer_since, d.last_witness_at, d.last_witness_ok = None, None, None
     if switched_from and PANEL is not None and broker == LOCAL_BROKER_NAME:
         # 시연용 — 금고가 다른 브로커로 옮겨 붙었다 (새 브로커 쪽 노드 리스너가 카드를 낸다)
         PANEL.submit("브로커 전환", _flow_failover, "브로커", switched_from, broker, _control_args(d))
     if announce:
-        if PANEL is not None:
-            PANEL.submit("연결 회복", _flow_recovered, recovered_gap, dp.BROKER_KO.get(broker, broker), _control_args(d))
-        elif DISCORD_WEBHOOK_URL:
-            threading.Thread(target=_post_webhook, daemon=True,
-                             args=(build_card("RECOVERED", device, broker, gap_sec=recovered_gap), device,
-                                   "RECOVERED")).start()
+        _announce_recovered(device, d, broker, recovered_gap)
 
 
 # ---------------------------------------------------------------------------
@@ -823,9 +850,12 @@ def _panel_alert(d, kind, detail):
         args = ("⚠️ 금고 문이 덜 닫혔어요. 잠금고리를 걸어 주세요.", "⚠️ 덜 닫힘",
                 f"{dp.ts_short(now)} · 잠금고리 확인", dp.YELLOW, _ping("warn"))
     else:  # OFFLINE
-        where = dp.BROKER_KO.get(d.active_broker, d.active_broker or "?")
+        last = d.offline_broker or d.active_broker
+        where = dp.BROKER_KO.get(last, last or "?")
+        # 상대 노드가 응답이 없어 이 노드가 대신 알리는 경우 — 그쪽 서버도 끊겼다는 것을 같이 적는다 (원인이 금고 하나가 아님)
+        also = f" · {where} 서버도 응답 없음" if d.took_over else ""
         args = ("📡 금고 연결이 끊겼어요. 전원이나 와이파이를 봐 주세요.", "📡 연결 끊김",
-                f"{dp.ts_short(d.offline_epoch or now)}부터 · 마지막 경로 {where}", dp.YELLOW, _ping("warn"))
+                f"{dp.ts_short(d.offline_epoch or now)}부터 · 마지막 경로 {where}{also}", dp.YELLOW, _ping("warn"))
     PANEL.submit(f"경보 {kind}", _flow_alert, *args, _control_args(d))
 
 
@@ -857,6 +887,9 @@ def on_panel_note(broker, payload):
             return
         _seen_notes.append(key)
         kind, who, uid = payload.get("type"), payload.get("who") or "?", payload.get("user_id")
+        if kind == "OFFLINE_ALERT":      # 리스너끼리 — «금고 끊김을 알렸다» (서버 전환 판단과 무관)
+            _on_offline_note(broker, payload)
+            return
         _server_switch(payload.get("node"))
         if kind == "ACTOR":
             _actors[payload.get("action")] = (who, uid, time.time())
@@ -912,6 +945,9 @@ def on_status(broker, payload, retained):
             d.offline_broker = broker
             d.offline_warned = False
             d.power_back_mono = None      # 전원 끊김 뒤 POWER_RESTORED 기다림은 다음 ONLINE 부터 다시 센다
+            # 유언을 받았으니 «브로커를 잃어 소식 없음» 세기는 이 끊김으로 바뀐다 (대신 알리기 기다림도 새로)
+            d.broker_lost_since, d.broker_lost_epoch, d.broker_lost_name = None, None, None
+            d.await_peer_since, d.last_witness_at, d.last_witness_ok = None, None, None
             record("INFO", device, f"OFFLINE 수신 — {OFFLINE_GRACE_SEC}초 동안 다시 붙는지 지켜봄", broker=broker,
                    expected="전원 끊김(POWER_LOST) 뒤 — 끊김 경고는 묶음" if d.power_lost_at else None)
         else:
@@ -1106,32 +1142,193 @@ def on_event(broker, payload, raw, retained):
                 _panel_event(d, prev, state, detail)
 
 
+def _publish_offline_note(device, d):
+    """«이 노드가 금고 끊김을 디스코드로 알렸다» 를 두 브로커에 메모로 남긴다 (_lock 안에서 부른다).
+    상대 노드는 이걸 보고, 금고가 자기 쪽으로 돌아오면 해소(다시 연결됨)를 알린다. 상대가 꺼져 있던 동안의 메모는
+    브로커가 들고 있다가(QoS 1 · 지속 세션) 상대가 다시 붙으면 건넨다."""
+    body = json.dumps({"type": "OFFLINE_ALERT", "from_node": NODE_NAME, "device": device,
+                       "at": int(time.time() * 1000), "since": int(d.offline_epoch or time.time()),
+                       "took_over": d.took_over}, ensure_ascii=False)
+    sent = {}
+    for name, c in CLIENTS.items():
+        try:
+            sent[name] = c.publish(TOPIC_PANEL_NOTE, body, qos=1).rc
+        except Exception as e:
+            sent[name] = f"{type(e).__name__}"
+    record("INFO", device, "상대 노드에 «끊김을 알렸다» 메모", publish=",".join(f"{k}:{v}" for k, v in sent.items()),
+           took_over=str(d.took_over))
+
+
+def _announce_recovered(device, d, broker, gap):
+    """«다시 연결됨» 을 이 노드가 알린다 (_lock 안에서 부른다)."""
+    d.recovered_at = time.time()
+    if PANEL is not None:
+        PANEL.submit("연결 회복", _flow_recovered, gap, dp.BROKER_KO.get(broker, broker), _control_args(d))
+    elif DISCORD_WEBHOOK_URL:
+        threading.Thread(target=_post_webhook, daemon=True,
+                         args=(build_card("RECOVERED", device, broker, gap_sec=gap), device, "RECOVERED")).start()
+
+
+def _on_offline_note(broker, payload):
+    """상대 노드가 보낸 «금고 끊김을 디스코드로 알렸다» 메모 (_lock 안에서 부른다)."""
+    src, device = payload.get("from_node"), payload.get("device") or DEFAULT_TARGET_DSN
+    if src == NODE_NAME:
+        return                                    # 내가 보낸 메모가 두 브로커를 돌아 다시 온 것
+    at, since = payload.get("at"), payload.get("since")
+    if not isinstance(at, (int, float)) or time.time() - at / 1000.0 > NOTE_MAX_AGE_SEC:
+        record("INFO", device, f"상대 노드({src})의 끊김 메모가 오래돼 버림", via=broker, at=at)
+        return
+    since = since if isinstance(since, (int, float)) else time.time()
+    d = _dev(device)
+    if d.online is True and d.last_seen and d.last_seen > since:
+        # 그 끊김 뒤 금고가 이미 다시 보였다 — 금고가 이 노드에 붙어 있고 아직 아무도 해소를 안 알렸으면 지금 알린다
+        if d.active_broker == LOCAL_BROKER_NAME and not (d.recovered_at and d.recovered_at >= since):
+            gap = int(d.last_seen - since)
+            record("INFO", device, f"상대 노드({src})가 알린 끊김이 이미 해소됨 — 금고가 이 노드에 붙어 있어 해소를 알림",
+                   via=broker, gap_sec=gap, took_over=str(payload.get("took_over")))
+            _announce_recovered(device, d, LOCAL_BROKER_NAME, gap)
+        else:
+            record("INFO", device, f"상대 노드({src})가 알린 끊김은 이미 해소됨 — 알리지 않음", via=broker,
+                   active=d.active_broker, recovered_at=d.recovered_at)
+        return
+    d.peer_alert_since = since
+    waited = int(time.monotonic() - d.await_peer_since) if d.await_peer_since else None
+    d.await_peer_since = None                     # 상대가 알렸다 — 대신 알릴 필요 없음
+    record("INFO", device, f"상대 노드({src})가 끊김을 알렸음 — 금고가 이 노드에 붙으면 해소를 이 노드가 알림",
+           via=broker, took_over=str(payload.get("took_over")), waited_sec=waited)
+
+
+def on_broker_lost(broker_name):
+    """브로커 연결이 끊겼다. 금고가 그 브로커에 붙어 있었으면 그 브로커가 낼 유언(OFFLINE)을 못 받을 수 있으니
+    따로 센다 — 유예 안에 금고가 어디서든 다시 보이면 취소, 아니면 offline_tick 이 알린다."""
+    with _lock:
+        for device, d in _devices.items():
+            if d.online and d.active_broker == broker_name and d.broker_lost_since is None:
+                d.broker_lost_since, d.broker_lost_epoch, d.broker_lost_name = time.monotonic(), time.time(), broker_name
+                who = ("이 노드가 알림" if broker_name == LOCAL_BROKER_NAME
+                       else f"{broker_name} 노드 생존을 확인해 죽었으면 이 노드가 대신 알림")
+                record("INFO", device, f"금고가 붙어 있던 {broker_name} 브로커와 끊김 — {OFFLINE_GRACE_SEC}초 안에 "
+                       f"금고가 다시 안 보이면 {who}", broker=broker_name)
+
+
+def _peer_alive():
+    """상대 노드 증인 — health 가 200 이면 산 것. (살았나, 사유) 를 돌려준다. _lock 밖에서 부른다."""
+    try:
+        req = urllib.request.Request(REMOTE_HEALTH_URL, headers={"User-Agent": DISCORD_UA})
+        with urllib.request.urlopen(req, timeout=5) as res:
+            return res.status == 200, f"http={res.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"http={e.code}"
+    except Exception as e:
+        return False, f"{type(e).__name__}"
+
+
+def _alert_offline_here(device, d, why, lost):
+    """이 노드가 «연결 끊김» 을 디스코드로 알린다 (_lock 안에서 부른다). lost = 금고가 마지막에 붙어 있던 브로커."""
+    if d.power_lost_at:
+        d.offline_alert_sent = False
+        record("INFO", device, f"끊김 경고 안 울림 — 전원 끊김(POWER_LOST)으로 잠듦, 예상된 끊김 · {why}", broker=lost)
+        return
+    d.active_broker = LOCAL_BROKER_NAME          # 카드를 이 노드가 맡는다 (_panel_mine · 경보 담당)
+    record("WARN", device, f"금고 연결 끊김 — {why} → 이 노드가 알림", broker=lost,
+           offline_sec=int(time.monotonic() - d.offline_since) if d.offline_since else None, took_over=str(d.took_over))
+    d.offline_alert_sent = trigger_emergency_alert(
+        device, "OFFLINE", why, level="WARN", broker=LOCAL_BROKER_NAME,
+        panel_kind="OFFLINE", card=build_card("OFFLINE", device, lost))
+    if d.offline_alert_sent:
+        _publish_offline_note(device, d)
+
+
+def _broker_lost_due(device, d):
+    """금고가 붙어 있던 브로커와 끊긴 채 유예가 지났다 (_lock 안에서 부른다) — 금고를 «끊김» 으로 본다.
+    내 브로커였으면 이 노드가 바로 알린다. 상대 브로커였으면 상대 노드의 «알렸다» 메모를 기다린다(안 오면 증인을 본다)."""
+    lost, held = d.broker_lost_name, int(time.monotonic() - d.broker_lost_since)
+    d.online = False
+    d.offline_since, d.offline_epoch, d.offline_broker = d.broker_lost_since, d.broker_lost_epoch, lost
+    d.broker_lost_since, d.broker_lost_epoch, d.broker_lost_name = None, None, None
+    d.offline_warned = True
+    if lost == LOCAL_BROKER_NAME:
+        _alert_offline_here(device, d, f"이 노드의 {lost} 브로커와 끊긴 뒤 {held}초 동안 금고 소식 없음", lost)
+        return
+    d.await_peer_since = time.monotonic()
+    record("INFO", device, f"{lost} 브로커와 끊긴 뒤 {held}초 동안 금고 소식 없음 — 알릴 차례는 {lost} 노드, "
+           f"{PEER_NOTE_WAIT_SEC}초 동안 그 노드의 메모를 기다리고 안 오면 생존을 확인해 대신 알림", broker=lost)
+
+
+def _await_peer_due(device, d, witness):
+    """상대 노드 메모를 기다리다 증인을 봤다 (_lock 안에서 부른다)."""
+    ok, why = witness
+    d.last_witness_at = time.monotonic()
+    waited = int(time.monotonic() - d.await_peer_since)
+    if ok:
+        if d.last_witness_ok is not True:
+            record("INFO", device, f"상대 노드는 살아 있음 — 그쪽이 알릴 것으로 보고 기다림 ({waited}초째, "
+                   f"{WITNESS_EVERY_SEC}초마다 다시 봄)", witness=f"{REMOTE_HEALTH_URL} {why}")
+        d.last_witness_ok = True
+        if waited >= AWAIT_PEER_MAX_SEC:
+            record("WARN", device, f"{waited}초 동안 상대 메모도 금고도 없고 상대는 살아 있음 — 대신 알리기 그만 봄",
+                   witness=f"{REMOTE_HEALTH_URL} {why}")
+            d.await_peer_since = None
+        return
+    d.last_witness_ok = False
+    d.await_peer_since = None
+    d.took_over = True
+    last = d.offline_broker or d.active_broker
+    _alert_offline_here(device, d, f"금고 소식이 없고 {last} 노드도 응답 없음 (증인 {REMOTE_HEALTH_URL} {why}, "
+                        f"상대 메모 {waited}초 기다림)", last)
+
+
+def offline_tick():
+    """offline_watch 의 한 번 (시험에서 바로 부른다)."""
+    now = time.monotonic()
+    witness_due = []
+    with _lock:
+        for device, d in _devices.items():
+            if d.online is True and d.power_back_mono and now - d.power_back_mono >= POWER_BACK_WAIT_SEC:
+                _power_back_timeout(device, d)
+            if d.online is False and d.offline_since and not d.offline_warned \
+                    and now - d.offline_since >= OFFLINE_GRACE_SEC:
+                d.offline_warned = True
+                if d.power_lost_at:
+                    # 전원 끊김 카드가 이 사건의 한 장이다 — 끊김 경고를 따로 울리지 않는다 (해소는 POWER_RESTORED 카드)
+                    d.offline_alert_sent = False
+                    record("INFO", device, f"끊김 경고 안 울림 — 전원 끊김(POWER_LOST)으로 잠듦, 예상된 끊김 "
+                           f"({OFFLINE_GRACE_SEC}초 넘김)", broker=d.active_broker,
+                           offline_sec=int(now - d.offline_since),
+                           power_lost_sec=int(time.time() - d.power_lost_at), mv=d.power_lost_mv)
+                    continue
+                owner = d.active_broker or d.offline_broker or "sspi"   # 모르면 1순위가 맡는다 (_panel_mine 과 같은 규칙)
+                if owner == LOCAL_BROKER_NAME:
+                    _alert_offline_here(device, d, f"{OFFLINE_GRACE_SEC}초 동안 어느 브로커에서도 ONLINE 없음",
+                                        d.offline_broker or owner)
+                elif d.peer_alert_since is None:
+                    # 금고가 상대 브로커에 붙어 있었다 — 상대 노드가 알릴 차례. 메모가 안 오면 상대도 끊긴 것일 수 있다
+                    d.await_peer_since = now
+                    record("INFO", device, f"금고 연결 끊김 — {OFFLINE_GRACE_SEC}초 동안 어느 브로커에서도 ONLINE 없음 · "
+                           f"알릴 차례는 {owner} 노드, {PEER_NOTE_WAIT_SEC}초 동안 메모를 기다림", broker=owner)
+            if d.online is True and d.broker_lost_since and now - d.broker_lost_since >= OFFLINE_GRACE_SEC:
+                _broker_lost_due(device, d)
+            if d.online is False and d.await_peer_since and d.peer_alert_since is None \
+                    and now - d.await_peer_since >= PEER_NOTE_WAIT_SEC \
+                    and (d.last_witness_at is None or now - d.last_witness_at >= WITNESS_EVERY_SEC):
+                witness_due.append(device)
+    for device in witness_due:
+        witness = _peer_alive()           # 네트워크 호출이라 _lock 밖에서
+        with _lock:
+            d = _devices.get(device)
+            if d and d.online is False and d.await_peer_since and d.peer_alert_since is None:
+                _await_peer_due(device, d, witness)
+
+
 def offline_watch():
     """OFFLINE 유예가 지났는지 1초마다 본다 (넘었을 때만 기록 — 평소에는 아무것도 안 남긴다).
-    전원 끊김 뒤 다시 붙고 POWER_RESTORED 를 기다리는 것도 여기서 본다."""
+    전원 끊김 뒤 다시 붙고 POWER_RESTORED 를 기다리는 것과, 금고가 붙어 있던 브로커를 잃은 뒤의 대신 알리기도 여기서 본다."""
     while True:
         time.sleep(1)
-        with _lock:
-            for device, d in _devices.items():
-                if d.online is True and d.power_back_mono \
-                        and time.monotonic() - d.power_back_mono >= POWER_BACK_WAIT_SEC:
-                    _power_back_timeout(device, d)
-                if d.online is False and d.offline_since and not d.offline_warned \
-                        and time.monotonic() - d.offline_since >= OFFLINE_GRACE_SEC:
-                    d.offline_warned = True
-                    if d.power_lost_at:
-                        # 전원 끊김 카드가 이 사건의 한 장이다 — 끊김 경고를 따로 울리지 않는다 (해소는 POWER_RESTORED 카드)
-                        d.offline_alert_sent = False
-                        record("INFO", device, f"끊김 경고 안 울림 — 전원 끊김(POWER_LOST)으로 잠듦, 예상된 끊김 "
-                               f"({OFFLINE_GRACE_SEC}초 넘김)", broker=d.active_broker,
-                               offline_sec=int(time.monotonic() - d.offline_since),
-                               power_lost_sec=int(time.time() - d.power_lost_at), mv=d.power_lost_mv)
-                        continue
-                    record("WARN", device, f"금고 연결 끊김 — {OFFLINE_GRACE_SEC}초 동안 어느 브로커에서도 ONLINE 없음",
-                           broker=d.active_broker, offline_sec=int(time.monotonic() - d.offline_since))
-                    d.offline_alert_sent = trigger_emergency_alert(
-                        device, "OFFLINE", "no ONLINE within grace", level="WARN", broker=d.active_broker,
-                        panel_kind="OFFLINE", card=build_card("OFFLINE", device, d.active_broker))
+        try:
+            offline_tick()
+        except Exception as e:      # 한 번 실패로 감시가 멈추지 않게
+            record("WARN", "-", "끊김 감시 한 번 실패", reason=f"{type(e).__name__}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -1159,6 +1356,7 @@ def make_client(broker_name, host, port, transport):
 
     def on_disconnect(c, userdata, flags, rc, props=None):
         record("WARN", "-", f"브로커 연결 끊김 {broker_name} — 자동 재접속", host=host, reason=str(rc))
+        on_broker_lost(broker_name)
 
     def on_message(c, userdata, msg):
         raw = msg.payload.decode("utf-8", "replace")
