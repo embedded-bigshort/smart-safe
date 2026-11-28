@@ -17,99 +17,16 @@
 #include <Wire.h>               // I2C LCD (라이브러리 없이 PCF8574 에 직접 쓴다)
 #include "esp_sleep.h"         // 9V 비상 모드 딥슬립 (타이머·IO36 깨움)
 
-// ---------- 시리얼 기록을 서버로 (2026-11-28 — 사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐 usb는 이제 못꼽아
-//   진짜 최후의 수단이야») ----------
-// 이 파일의 Serial.print·printf·println 을 모두 TeeSerial 로 바꿔 끼운다(아래 #define). 하드웨어 시리얼에는 그대로 쓰고, 같은 글을 줄 단위로
-// 모아 logQueue 에 담는다. loop() 의 logPump() 가 서버(MQTT)에 붙어 있을 때 safe/01/event 에 state "LOG" 로 보낸다 — QoS 0, 진짜 사건의
-// 보관 칸(pendingEvents)은 쓰지 않는다(기록 줄이 사건을 밀어내지 않게). 끊겨 있으면 LOG_QUEUE_DEPTH 줄까지 담아 두었다 붙으면 보낸다(부팅 직후 기록이
-// 그래서 남는다). 칸이 차면 새 줄을 버리고 그 수를 다음에 한 줄로 알린다. 리스너는 LOG 를 금고 상태로 읽지 않고 따로 회전하는 파일에만 적는다.
-// 라이브러리 안의 출력(ESP_LOG 등)은 이 파일이 아니라서 안 걸린다. 비번 숫자는 원래 시리얼에 찍지 않는다(키패드 기록은 «숫자» 로만).
-const size_t       LOG_LINE_MAX    = 300;   // 한 줄 최대 바이트 (한글 한 글자 = 3바이트 — 넘치면 자른다)
-const UBaseType_t  LOG_QUEUE_DEPTH = 64;    // 담아 두는 줄 수 (300B × 64 ≈ 19KB) — 40 이면 부팅 뒤 서버에 붙기 전 9줄이 넘쳤다 (2026-11-28 23:17 실측)
-const int          LOG_PUMP_BATCH  = 4;     // loop 한 번에 보내는 줄 수
-struct LogLine { char s[LOG_LINE_MAX]; };
-static QueueHandle_t     logQueue = NULL;
-static SemaphoreHandle_t logLock  = NULL;   // 여러 태스크(loop·MQTT)가 찍어도 줄이 섞이지 않게
-static char   logAcc[LOG_LINE_MAX];
-static size_t logAccLen = 0;
-static volatile uint32_t logDropped = 0;
-static volatile bool     logPaused  = false;   // 무선 업로드 중 — 진행률 줄이 패킷마다 찍혀 칸을 채우므로 안 담는다 (2026-11-29 00:12 실측: 958줄 넘침)
-
-// setup() 맨 앞에서 한 번
-static void logInit() {
-    if (logQueue == NULL) logQueue = xQueueCreate(LOG_QUEUE_DEPTH, sizeof(LogLine));
-    if (logLock == NULL) logLock = xSemaphoreCreateMutex();
-}
-
-// 글을 줄 단위로 모은다 — \r 이나 \n 에서 한 줄을 끝낸다(무선 업로드 진행률은 \r 만 쓴다)
-static void logFeed(const char* p, size_t n) {
-    if (logQueue == NULL || logLock == NULL || logPaused) return;
-    if (xSemaphoreTake(logLock, pdMS_TO_TICKS(20)) != pdTRUE) {
-        logDropped++;
-        return;
-    }
-    for (size_t i = 0; i < n; i++) {
-        char c = p[i];
-        if (c == '\r' || c == '\n') {
-            if (logAccLen > 0) {
-                LogLine ln;
-                memcpy(ln.s, logAcc, logAccLen);
-                ln.s[logAccLen] = '\0';
-                if (xQueueSend(logQueue, &ln, 0) != pdTRUE) logDropped++;
-                logAccLen = 0;
-            }
-            continue;
-        }
-        if (logAccLen < LOG_LINE_MAX - 1) logAcc[logAccLen++] = c;
-    }
-    xSemaphoreGive(logLock);
-}
-
-class TeeSerial : public Print {
-public:
-    explicit TeeSerial(HardwareSerial& hw) : hw_(hw) {}
-    void begin(unsigned long baud) { hw_.begin(baud); }
-    int available() { return hw_.available(); }
-    int read() { return hw_.read(); }
-    void flush() { hw_.flush(); }
-    size_t write(uint8_t c) override {
-        hw_.write(c);
-        logFeed((const char*)&c, 1);
-        return 1;
-    }
-    size_t write(const uint8_t* b, size_t n) override {
-        hw_.write(b, n);
-        logFeed((const char*)b, n);
-        return n;
-    }
-    using Print::write;
-private:
-    HardwareSerial& hw_;
-};
-static TeeSerial logSerial(Serial);
-#define Serial logSerial
+#include "log_serial.h"   // 시리얼 기록을 서버로 — Serial 을 바꿔 끼운다 (⚠ 라이브러리 include 뒤에 둘 것)
+#include "pins.h"
+#include "config.h"
+#include "fsm.h"
 void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
 
 // ==========================================
 // 1. 하드웨어 핀 배정 (실물 배선 기준)
 // ==========================================
-// 원본 = 볼트 구조안 «핀 배정» 표. 핀마다 전 기능 시험 스케치(v2.8)로 실물에서 확인한 값이다 (뚜껑 스위치 IO34 는 2026-11-28 풀업을 바로잡고 다시 시험해 통과).
-// 솔레노이드·부저 게이트에는 10kΩ 풀다운이 있어 부팅 중에도 꺼져 있다 — setup() 맨 앞에서 한 번 더 LOW 로 잡는다.
-const uint8_t PIN_SOLENOID  = 33;  // 솔레노이드 Q1(IRLZ44N) 게이트 — HIGH = 통전(걸쇠 들어감). 코일은 12V 줄에만 이어져 있다
-const uint8_t PIN_OT        = 35;  // 솔레노이드 걸쇠 신호(OT) — 입력 전용·외부 10kΩ 풀업. 0 = 걸쇠 나옴(잠김 위치) · 1 = 걸쇠 들어감
-const uint8_t PIN_LID       = 34;  // 뚜껑 마이크로스위치 — 입력 전용·외부 10kΩ 풀업 · 결선 COM·NO: 0 = 닫힘(레버 눌림) · 1 = 열림 (⚠ 실측 전 코드 — 5 절 «뚜껑 스위치»)
-//   ⚠ 그래서 지금 펌웨어로는 실물 금고가 열리지 않는다 — 비번·지문·원격 인증이 맞아도 열림 유예(15초)만 되고, 솔레노이드를 켜는 «뚜껑 당김» 이 시리얼 o 뿐이다.
-//   스위치를 고친 뒤 붙이는 자리·방법 = 아래 «5. 금고 상태 머신» 의 «뚜껑 스위치» 주석 (팀장 담당 — 사용자 2026-11-27 «이거 팀장님 할 범위 아닌가 그럼 설명만 적절히 추가해 넣어»)
-const uint8_t PIN_LCD_SDA   = 21;  // I2C 1602 LCD (PCF8574 뒷판 · 레벨 변환기 경유)
-const uint8_t PIN_LCD_SCL   = 22;
-// 지문 AS608 = UART2 (센서 TX → IO16 · 센서 RX → IO17) — 아래 «6. 지문» 의 Serial2 기본 핀
-const uint8_t KEYPAD_ROW_PINS[4] = {4, 13, 14, 18};  // 키패드 1~4번 선(행) — 입력 풀업
-const uint8_t KEYPAD_COL_PINS[4] = {19, 23, 5, 15};  // 키패드 5~8번 선(열) — 한 줄씩 LOW 로 내려 훑는다 (5·15 는 스트래핑 핀이라 훑을 때만 출력)
-const uint8_t PIN_RGB_R     = 26;  // RGB 모듈 (저항 내장 · 공통 GND) — PWM
-const uint8_t PIN_RGB_G     = 27;
-const uint8_t PIN_RGB_B     = 32;
-const uint8_t PIN_BUZZER    = 25;  // 부저 Q2(IRLZ44N) 게이트 — PWM
-const uint8_t PIN_12V_SENSE = 36;  // 12V 끊김 감지 — 10k/2.2k 분압 (입력 전용 · ADC1 · RTC 핀)
+// 핀 번호 = include/pins.h (원본은 볼트 구조안 «핀 배정» 표)
 
 // ---------- 솔레노이드 구동 (Q1) ----------
 // 상태 머신이 SOLENOID_PULSE_MS 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
@@ -402,25 +319,11 @@ bool verifyHmacSha256(const char* cmd, long timestamp, const char* nonce, const 
 // ==========================================
 // 5. 금고 상태 머신 (FSM) 정의
 // ==========================================
-enum SafeState {
-    STATE_LOCKED,            // 닫힘/잠김 (기본)
-    STATE_OPENING_WINDOW,    // 인증 성공 후 15초 열림 유예 상태 (솔레노이드 미통전)
-    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 순간 통전(SOLENOID_PULSE_MS) (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
-    STATE_OPEN,              // 열림 상태
-    STATE_CLOSING,           // 닫는 중 — 걸쇠가 체결된 뒤(혀 눌림 → 펴짐) 스위치 3초 연속 눌림 대기 · 15초 안에 안 되면 덜 닫힘
-    STATE_AJAR_WARNING,      // 덜 닫힘 경고 — CLOSING 에서 15초 안에 «3초 이어서 눌림» 이 안 되면 (lidPoll·loop — 실측 전 코드)
-    STATE_FORCED_ENTRY       // 강제 개방 (경보)
-};
+// 상태 이름(SafeState)·공용 선언 = include/fsm.h
 
 SafeState currentState = STATE_LOCKED;
 unsigned long stateTimer = 0;
-const unsigned long WINDOW_TIMEOUT_MS = 15000;    // 열기 유예 15초
-// 솔레노이드 통전 — 2026-11-28 2.5초 → 4초 (사용자 «통전시간을 4초로 하고 타이밍 맞춰서 밀어라 라는 영어단어로 적히고 옆의 초가 뜨게 하는거어떰?»).
-//   하이박스가 뚜껑을 밀어내는 힘 때문에 혀가 걸쇠받이에 눌려(선부하) 마찰이 솔레노이드 힘보다 크다. 뚜껑을 닫는 쪽으로 살짝 밀면
-//   마찰이 풀려 혀가 들어가는데, 2.5초로는 그 타이밍을 맞추기 빠듯했다. 통전 중 LCD 는 «PUSH LID IN 3s» → 혀가 들어가면 «PULL NOW 2s».
-//   안전 상한 SOLENOID_MAX_ON_MS(5초) 안쪽이다.
-const unsigned long SOLENOID_PULSE_MS = 4000;
-const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
+// 열림 유예·통전·닫힘 확인 시간 = include/config.h (WINDOW_TIMEOUT_MS · SOLENOID_PULSE_MS · CLOSE_HOLD_MS)
 
 // ---------- 뚜껑 스위치 (IO34) — 코드는 아래 «5. 뚜껑 스위치» 바로 위 lidInit()·lidPoll() ----------
 
@@ -3270,7 +3173,7 @@ void setupOTA() {
             solenoidOff("OTA 시작");
             notifyAllOff();
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
-            logPaused = true;   // 진행률 줄은 서버로 안 보낸다 (실패하면 onError 가 푼다)
+            logSetPaused(true);   // 진행률 줄은 서버로 안 보낸다 (실패하면 onError 가 푼다)
             lcdNote("OTA UPDATING...", 120000);
         })
         .onEnd([]() {
@@ -3280,7 +3183,7 @@ void setupOTA() {
             Serial.printf("[OTA] 진행률: %u%%\r", (progress / (total / 100)));
         })
         .onError([](ota_error_t error) {
-            logPaused = false;
+            logSetPaused(false);
             Serial.printf("[OTA] 오류 발생[%u]\n", error);
         });
 
@@ -3603,9 +3506,10 @@ static void logSend(const char* line) {
 
 // loop() 에서 — 서버에 붙어 있을 때만, 한 번에 LOG_PUMP_BATCH 줄까지. 이 함수는 시리얼에 아무것도 찍지 않는다(찍으면 다시 담긴다)
 static uint32_t logDropReported = 0;
+static const int LOG_PUMP_BATCH = 4;   // loop 한 번에 보내는 줄 수
 void logPump() {
-    if (logQueue == NULL || !mqttConnected || mqttClient == NULL) return;
-    uint32_t dropped = logDropped;
+    if (!mqttConnected || mqttClient == NULL) return;
+    uint32_t dropped = logDroppedTotal();
     if (dropped != logDropReported) {
         char m[80];
         snprintf(m, sizeof(m), "[기록] 담는 칸이 차서 시리얼 줄 %lu개를 못 보냈습니다", (unsigned long)(dropped - logDropReported));
@@ -3613,7 +3517,7 @@ void logPump() {
         logDropReported = dropped;
     }
     LogLine ln;
-    for (int i = 0; i < LOG_PUMP_BATCH && xQueueReceive(logQueue, &ln, 0) == pdTRUE; i++) logSend(ln.s);
+    for (int i = 0; i < LOG_PUMP_BATCH && logTake(&ln); i++) logSend(ln.s);
 }
 
 // (재)접속 직후 loop() 에서 한 번: 밀린 이벤트를 순서대로 보내고, 현재 상태를 한 번 더 알린다
