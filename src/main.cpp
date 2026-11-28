@@ -2480,7 +2480,11 @@ void setup() {
         }
         emergencyActive = true;
         emergencyViaBrownout = true;
-        emergencyIndicate();
+        // 여기서는 빨강·삑을 내지 않고 곧바로 잔다 (2026-11-28 — 사용자 «굉음 내길래 부저 뽑고 12v 전원 꼽음»).
+        //   약해진 배터리에서는 삑·빨강이 먹는 전류로 다시 처져 «재부팅 → 삑 → 재부팅» 이 1초에 몇 번씩 되풀이돼 굉음이 났고,
+        //   비상 잠에도 못 들어 12V 가 돌아와도 POWER_RESTORED 가 안 나갔다(16:20~16:24 서버 기록). 표시는 30초 뒤
+        //   깨어날 때(위 wokeFromEmergency 길)에 한다 — 그때 또 처지면 이 길로 와서 소리 없이 다시 잔다(에이전트 판단).
+        Serial.println("[전원] 처져서 재부팅됨 — 표시 없이 바로 비상 잠 (표시는 다음 깨어날 때)");
         enterEmergencySleep(bootMv);
     }
 
