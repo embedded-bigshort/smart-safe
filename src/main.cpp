@@ -331,7 +331,7 @@ bool verifyHmacSha256(const char* cmd, long timestamp, const char* nonce, const 
 enum SafeState {
     STATE_LOCKED,            // 닫힘/잠김 (기본)
     STATE_OPENING_WINDOW,    // 인증 성공 후 15초 열림 유예 상태 (솔레노이드 미통전)
-    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 2.5초 순간 통전 (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
+    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 순간 통전(SOLENOID_PULSE_MS) (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
     STATE_OPEN,              // 열림 상태
     STATE_CLOSING,           // 닫는 중 (3초 연속 스위치 눌림 대기 — 지금은 시리얼 c 뒤 3초, 그 사이 다시 열림은 못 본다)
     STATE_AJAR_WARNING,      // 덜 닫힘 경고 — CLOSING 에서 15초 안에 «3초 이어서 눌림» 이 안 되면 (lidPoll·loop — 실측 전 코드)
@@ -341,7 +341,11 @@ enum SafeState {
 SafeState currentState = STATE_LOCKED;
 unsigned long stateTimer = 0;
 const unsigned long WINDOW_TIMEOUT_MS = 15000;    // 열기 유예 15초
-const unsigned long SOLENOID_PULSE_MS = 2500;     // 솔레노이드 통전 2.5초
+// 솔레노이드 통전 — 2026-11-28 2.5초 → 4초 (사용자 «통전시간을 4초로 하고 타이밍 맞춰서 밀어라 라는 영어단어로 적히고 옆의 초가 뜨게 하는거어떰?»).
+//   하이박스가 뚜껑을 밀어내는 힘 때문에 혀가 걸쇠받이에 눌려(선부하) 마찰이 솔레노이드 힘보다 크다. 뚜껑을 닫는 쪽으로 살짝 밀면
+//   마찰이 풀려 혀가 들어가는데, 2.5초로는 그 타이밍을 맞추기 빠듯했다. 통전 중 LCD 는 «PUSH LID IN 3s» → 혀가 들어가면 «PULL NOW 2s».
+//   안전 상한 SOLENOID_MAX_ON_MS(5초) 안쪽이다.
+const unsigned long SOLENOID_PULSE_MS = 4000;
 const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
 
 // ---------- 뚜껑 스위치 (IO34) — 코드는 아래 «5. 뚜껑 스위치» 바로 위 lidInit()·lidPoll() ----------
@@ -373,7 +377,7 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   - 열림 대기(OPENING_WINDOW) 중 닫힘→열림 = 사용자가 뚜껑을 당김 → 솔레노이드 + SOLENOID_ACTIVE("DOOR_PULLED") (시리얼 'o' 와 같다)
 //   - 잠김(LOCKED) 중 닫힘→열림 = 강제 개방 → FORCED_ENTRY("ILLEGAL_OPEN_ATTEMPT")
 //   - 열림·경보·덜 닫힘 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다). 열림(OPEN)으로 왔을 때 이미 닫혀 있어도 CLOSING
-//     (솔레노이드가 켜진 2.5초 사이에 다시 닫히면 그 바뀜을 못 보므로)
+//     (솔레노이드가 켜진 사이에 다시 닫히면 그 바뀜을 못 보므로)
 //   - CLOSING 에서 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED"). 15초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
 //     — 구조안 «15초의 역할»: 닫힘이 끝내 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
 //   - 부팅 때는 읽기만 하고 동작하지 않는다(바뀔 때만 동작). 스위치를 안 단 보드는 늘 1 이라 아무 일도 안 일어난다.
@@ -420,7 +424,7 @@ void lidPoll() {
     if (v == 1) {   // 닫힘 → 열림
         lidClosedSince = 0;
         if (currentState == STATE_OPENING_WINDOW) {
-            solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+            solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
         } else if (currentState == STATE_LOCKED) {
             if (TEMP_LOCK_NO_LID) {
@@ -506,7 +510,13 @@ static const char* lcdStateText(char* buf, size_t len) {
             snprintf(buf, len, "UNLOCKED %2lus", left);
             return buf;
         }
-        case STATE_SOLENOID_ACTIVE: return "UNLATCHING";
+        case STATE_SOLENOID_ACTIVE: {
+            // 통전 중 — 혀가 아직 나와 있으면(OT 0) 뚜껑을 밀어 마찰을 풀라고, 들어갔으면(OT 1) 지금 당기라고 남은 초와 함께 띄운다
+            unsigned long elapsed = millis() - stateTimer;
+            unsigned long left = elapsed >= SOLENOID_PULSE_MS ? 0 : (SOLENOID_PULSE_MS - elapsed + 999) / 1000;
+            snprintf(buf, len, otStable == 1 ? "PULL NOW    %2lus" : "PUSH LID IN %2lus", left);
+            return buf;
+        }
         case STATE_OPEN:            return "OPEN";
         case STATE_CLOSING:         return "CLOSING";
         case STATE_AJAR_WARNING:    return "LID NOT CLOSED";
@@ -1720,12 +1730,12 @@ const unsigned long TEMP_OT_SETTLE_MS  = 300;    // 열림이 된 뒤 OT 를 안
 const unsigned long TEMP_OT_HELD_MS    = 2000;   // ⑤ 걸쇠가 «들어감» 인 채 이만큼 그대로면 닫혀 눌린 것으로 본다 (임시값 — 에이전트 판단:
                                                  //   닫을 때 혀가 받이를 타고 넘는 순간은 이보다 훨씬 짧다)
 
-// ⚠ 임시 ③ — 열림 대기(OPENING_WINDOW)에 막 들어왔으면 곧바로 당긴 것으로 쳐서 솔레노이드 2.5초 → 열림
+// ⚠ 임시 ③ — 열림 대기(OPENING_WINDOW)에 막 들어왔으면 곧바로 당긴 것으로 쳐서 솔레노이드 → 열림
 void tempPullNow(const char* via) {
     if (!TEMP_LOCK_NO_LID || currentState != STATE_OPENING_WINDOW) return;
     Serial.printf("[임시] ⚠ %s 인증 — 뚜껑 스위치 없이 곧바로 당긴 것으로 쳐서 솔레노이드를 켭니다 (TEMP_LOCK_NO_LID)\n", via);
     lidClosedSince = 0;
-    solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+    solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
 }
 
@@ -2512,7 +2522,7 @@ void setup() {
     Serial.println("==================================================");
     Serial.println("[시리얼 가상 테스트 명령어]");
     Serial.println(" 'u': 인증 성공 (15초 열림 유예 시작)");
-    Serial.println(" 'o': 뚜껑 당김 (솔레노이드 2.5초 순간 통전)");
+    Serial.println(" 'o': 뚜껑 당김 (솔레노이드 4초 순간 통전)");
     Serial.println(" 'c': 뚜껑 닫음 (3초 연속 눌림 시 잠김 확정)");
     Serial.println(" 'f': 무단 개방 (강제 개방 경보)");
     Serial.println(" 'r': 리셋 (초기 잠김 상태)");
@@ -3042,7 +3052,7 @@ void handleSerialMockInput() {
             case 'o': // Open (뚜껑 당김 흉내) — lidPoll() 이 실제 들림을 볼 때와 같다 (5 절 «뚜껑 스위치»)
                 lidClosedSince = 0;
                 if (currentState == STATE_OPENING_WINDOW) {
-                    solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+                    solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
                     changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
