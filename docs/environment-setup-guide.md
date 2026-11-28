@@ -58,6 +58,7 @@
 | `rpi/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
 | `rpi/.env.example` | `DISCORD_SILENT` | 비우거나 0 이면 알림을 켠다(기본). 1 이면 무음 시험으로, 모든 카드를 알림 없이 보내고 아무도 부르지 않는다 |
 | `rpi/.env.example` | `BATT_AVG_MA` | 9V 비상 배터리 추정 (선택). 비우면 리스너 기본값을 쓴다: 알카라인 600mAh, 쓸 수 있는 몫 0.7, 평균 15mA, 기준 24시간. 보드 시험에서 잰, 잠든 동안의 평균 전류(mA)를 BATT_AVG_MA 에 넣는다 |
+| `rpi/.env.example` | `BATT_RESERVE_H` | 배터리 교체를 요청하는 기준 — 남은 시간이 이 시간(시간 단위)보다 적으면 요청한다. 비우면 24 |
 | `cloud/.env.example` | `TUNNEL_TOKEN` | Cloudflare Zero Trust 대시보드에서 받은 터널 연결 토큰. 읽는 곳: cloud/docker-compose.yml |
 | `cloud/.env.example` | `GATEWAY_SECRET` | 게이트웨이가 붙여 보내는 비밀 헤더 값. worker/.env 와 같은 값이어야 한다. 읽는 코드: cloud/server/server.py |
 | `cloud/.env.example` | `HMAC_MASTER_KEY` | 기기별 명령 서명 키를 계산하는 마스터 키. 금고(src/.env)와 같은 값이어야 한다. 읽는 코드: cloud/server/server.py |
@@ -73,6 +74,7 @@
 | `cloud/.env.example` | `DISCORD_PANEL_CHANNEL_ID` | 조작 카드를 띄울 채널 ID (허용 채널과 같은 값) |
 | `cloud/.env.example` | `DISCORD_SILENT` | 비우거나 0 이면 알림을 켠다(기본). 1 이면 무음 시험으로, 모든 카드를 알림 없이 보내고 아무도 부르지 않는다 |
 | `cloud/.env.example` | `BATT_AVG_MA` | 9V 비상 배터리 추정 (선택). 비우면 리스너 기본값을 쓴다: 알카라인 600mAh, 쓸 수 있는 몫 0.7, 평균 15mA, 기준 24시간. 보드 시험에서 잰, 잠든 동안의 평균 전류(mA)를 BATT_AVG_MA 에 넣는다 |
+| `cloud/.env.example` | `BATT_RESERVE_H` | 배터리 교체를 요청하는 기준 — 남은 시간이 이 시간(시간 단위)보다 적으면 요청한다. 비우면 24 |
 | `src/.env.example` | `DEVICE_MAC` | 참고용(빌드가 읽지 않음). 공장에서 칩(eFuse)에 새겨진 고유 MAC 주소. 펌웨어가 실행 중에 읽으며, esptool read_mac 으로 확인할 수 있다 |
 | `src/.env.example` | `DEVICE_DSN` | 참고용(빌드가 읽지 않음). 펌웨어가 실행 중에 MAC 뒤 3바이트로 만드는 기기 일련번호(DSN) |
 | `src/.env.example` | `HMAC_MASTER_KEY` | 기기별 명령 서명 키를 계산하는 마스터 키. rpi/.env, cloud/.env 와 같은 값이어야 한다 (빌드 때 펌웨어에 들어감) |
