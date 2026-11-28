@@ -17,6 +17,79 @@
 #include <Wire.h>               // I2C LCD (라이브러리 없이 PCF8574 에 직접 쓴다)
 #include "esp_sleep.h"         // 9V 비상 모드 딥슬립 (타이머·IO36 깨움)
 
+// ---------- 시리얼 기록을 서버로 (2026-11-28 — 사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐 usb는 이제 못꼽아
+//   진짜 최후의 수단이야») ----------
+// 이 파일의 Serial.print·printf·println 을 모두 TeeSerial 로 바꿔 끼운다(아래 #define). 하드웨어 시리얼에는 그대로 쓰고, 같은 글을 줄 단위로
+// 모아 logQueue 에 담는다. loop() 의 logPump() 가 서버(MQTT)에 붙어 있을 때 safe/01/event 에 state "LOG" 로 보낸다 — QoS 0, 진짜 사건의
+// 보관 칸(pendingEvents)은 쓰지 않는다(기록 줄이 사건을 밀어내지 않게). 끊겨 있으면 LOG_QUEUE_DEPTH 줄까지 담아 두었다 붙으면 보낸다(부팅 직후 기록이
+// 그래서 남는다). 칸이 차면 새 줄을 버리고 그 수를 다음에 한 줄로 알린다. 리스너는 LOG 를 금고 상태로 읽지 않고 따로 회전하는 파일에만 적는다.
+// 라이브러리 안의 출력(ESP_LOG 등)은 이 파일이 아니라서 안 걸린다. 비번 숫자는 원래 시리얼에 찍지 않는다(키패드 기록은 «숫자» 로만).
+const size_t       LOG_LINE_MAX    = 300;   // 한 줄 최대 바이트 (한글 한 글자 = 3바이트 — 넘치면 자른다)
+const UBaseType_t  LOG_QUEUE_DEPTH = 64;    // 담아 두는 줄 수 (300B × 64 ≈ 19KB) — 40 이면 부팅 뒤 서버에 붙기 전 9줄이 넘쳤다 (2026-11-28 23:17 실측)
+const int          LOG_PUMP_BATCH  = 4;     // loop 한 번에 보내는 줄 수
+struct LogLine { char s[LOG_LINE_MAX]; };
+static QueueHandle_t     logQueue = NULL;
+static SemaphoreHandle_t logLock  = NULL;   // 여러 태스크(loop·MQTT)가 찍어도 줄이 섞이지 않게
+static char   logAcc[LOG_LINE_MAX];
+static size_t logAccLen = 0;
+static volatile uint32_t logDropped = 0;
+static volatile bool     logPaused  = false;   // 무선 업로드 중 — 진행률 줄이 패킷마다 찍혀 칸을 채우므로 안 담는다 (2026-11-29 00:12 실측: 958줄 넘침)
+
+// setup() 맨 앞에서 한 번
+static void logInit() {
+    if (logQueue == NULL) logQueue = xQueueCreate(LOG_QUEUE_DEPTH, sizeof(LogLine));
+    if (logLock == NULL) logLock = xSemaphoreCreateMutex();
+}
+
+// 글을 줄 단위로 모은다 — \r 이나 \n 에서 한 줄을 끝낸다(무선 업로드 진행률은 \r 만 쓴다)
+static void logFeed(const char* p, size_t n) {
+    if (logQueue == NULL || logLock == NULL || logPaused) return;
+    if (xSemaphoreTake(logLock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        logDropped++;
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = p[i];
+        if (c == '\r' || c == '\n') {
+            if (logAccLen > 0) {
+                LogLine ln;
+                memcpy(ln.s, logAcc, logAccLen);
+                ln.s[logAccLen] = '\0';
+                if (xQueueSend(logQueue, &ln, 0) != pdTRUE) logDropped++;
+                logAccLen = 0;
+            }
+            continue;
+        }
+        if (logAccLen < LOG_LINE_MAX - 1) logAcc[logAccLen++] = c;
+    }
+    xSemaphoreGive(logLock);
+}
+
+class TeeSerial : public Print {
+public:
+    explicit TeeSerial(HardwareSerial& hw) : hw_(hw) {}
+    void begin(unsigned long baud) { hw_.begin(baud); }
+    int available() { return hw_.available(); }
+    int read() { return hw_.read(); }
+    void flush() { hw_.flush(); }
+    size_t write(uint8_t c) override {
+        hw_.write(c);
+        logFeed((const char*)&c, 1);
+        return 1;
+    }
+    size_t write(const uint8_t* b, size_t n) override {
+        hw_.write(b, n);
+        logFeed((const char*)b, n);
+        return n;
+    }
+    using Print::write;
+private:
+    HardwareSerial& hw_;
+};
+static TeeSerial logSerial(Serial);
+#define Serial logSerial
+void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
+
 // ==========================================
 // 1. 하드웨어 핀 배정 (실물 배선 기준)
 // ==========================================
@@ -157,7 +230,8 @@ void initDeviceIdentity() {
     Serial.printf(" - eFuse Base MAC : %s\n", macStr);
     Serial.printf(" - 동적 DSN / ID  : %s\n", DEVICE_DSN);
     // 서명키는 비밀값이라 시리얼(로그)에는 앞 8자만 남긴다
-    Serial.printf(" - 파생 고유서명키: %.8s… (앞 8자만 표시)\n", DERIVED_HMAC_KEY);
+    // 키는 앞자리도 찍지 않는다 — 2026-11-28 부터 시리얼 줄이 서버 기록 파일에도 남는다 (위 «시리얼 기록을 서버로»)
+    Serial.printf(" - 파생 고유서명키: 만듦 (%u자 · 값은 찍지 않음)\n", (unsigned)strlen(DERIVED_HMAC_KEY));
 }
 
 // Cloudflare safe.hwaserbit.kr 신뢰 체인 (GTS Root R4 + ISRG Root X1 + GlobalSign Root CA)
@@ -333,7 +407,7 @@ enum SafeState {
     STATE_OPENING_WINDOW,    // 인증 성공 후 15초 열림 유예 상태 (솔레노이드 미통전)
     STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 순간 통전(SOLENOID_PULSE_MS) (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
     STATE_OPEN,              // 열림 상태
-    STATE_CLOSING,           // 닫는 중 (3초 연속 스위치 눌림 대기 — 지금은 시리얼 c 뒤 3초, 그 사이 다시 열림은 못 본다)
+    STATE_CLOSING,           // 닫는 중 — 걸쇠가 체결된 뒤(혀 눌림 → 펴짐) 스위치 3초 연속 눌림 대기 · 15초 안에 안 되면 덜 닫힘
     STATE_AJAR_WARNING,      // 덜 닫힘 경고 — CLOSING 에서 15초 안에 «3초 이어서 눌림» 이 안 되면 (lidPoll·loop — 실측 전 코드)
     STATE_FORCED_ENTRY       // 강제 개방 (경보)
 };
@@ -376,26 +450,38 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 // 동작 (구조안 «해제 방식»·«닫힘 판정»):
 //   - 열림 대기(OPENING_WINDOW) 중 닫힘→열림 = 사용자가 뚜껑을 당김 → 솔레노이드 + SOLENOID_ACTIVE("DOOR_PULLED") (시리얼 'o' 와 같다)
 //   - 잠김(LOCKED) 중 닫힘→열림 = 강제 개방 → FORCED_ENTRY("ILLEGAL_OPEN_ATTEMPT")
-//   - 열림·경보·덜 닫힘 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다). 열림(OPEN)으로 왔을 때 이미 닫혀 있어도 CLOSING
-//     (솔레노이드가 켜진 사이에 다시 닫히면 그 바뀜을 못 보므로)
+//   - 열림(OPEN) → 닫는 중(CLOSING)은 스위치가 아니라 «걸쇠 체결» 로만 간다 — 혀가 눌렸다 펴짐 (loop STATE_OPEN · 구조안 «닫힘 판정» ①,
+//     사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에 스위치가 눌림이 일정 시간 되면 잠김처리»). 스위치만 눌려서는 닫는 중으로 안 간다.
+//   - 경보·덜 닫힘 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제·덜 닫힘 복귀는 지금까지와 같다)
 //   - CLOSING 에서 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED"). 15초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
 //     — 구조안 «15초의 역할»: 닫힘이 끝내 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
 //   - 부팅 때는 읽기만 하고 동작하지 않는다(바뀔 때만 동작). 스위치를 안 단 보드는 늘 1 이라 아무 일도 안 일어난다.
 //   - 시리얼 o·c 흉내는 그대로 쓴다 — 'c' 는 «눌린 것으로 친다»(lidClosedSince), 'o' 는 그 표시를 지운다. 스위치 없이 FSM 을 볼 때.
-// 아직 안 한 것: 9V 비상 잠 중 뚜껑 열림으로 깨우기(열림이 1 이라 12V 돌아옴 IO36 과 함께 ext1 ANY_HIGH 로 묶을 수 있다 — ext0 는 하나뿐) ·
-//   «걸쇠가 걸렸다» 를 OT 로 보는 것(구조안 «닫힘 판정» 의 체결 감지) — 둘 다 실물 확인 뒤.
+// 아직 안 한 것: 9V 비상 잠 중 뚜껑 열림으로 깨우기(열림이 1 이라 12V 돌아옴 IO36 과 함께 ext1 ANY_HIGH 로 묶을 수 있다 — ext0 는 하나뿐) — 실물 확인 뒤.
+//   («걸쇠가 걸렸다» 를 OT 로 보는 것은 2026-11-28 넣었다 — loop STATE_OPEN. 조립 전엔 실물 확인 뒤로 미뤘고, 임시 ②⑤ 로만 쓰다가
+//    14:53 임시를 끌 때 정식 길로 옮기지 않아 빠져 있었다)
 // ⚠ 임시 — 뚜껑 스위치가 닫힌 뚜껑에 눌리지 않아 «달려 있지 않은 것» 으로 치는 동안 true (설명은 6-1 «임시 잠금» 절).
 //   여기서 정의하는 것은 뚜껑 처리(lidPoll)가 그 절보다 앞에 있어서다. 스위치를 제자리에 달면 false 로 바꾼다.
 //   → false (2026-11-28 14:53, 사용자 «높이문제가 있긴 한데 덛대면 되는거 확인 했으니까 스위치가 해제 되고 나서 금고가 열리는 방식으로
 //     해야 할것 같아 … 계획대로 구성 한거대로 되게 해줘»). 스위치를 덧대 닫힌 뚜껑에 눌리는 것을 확인했다(14:44~14:48 원본 값 lid 0).
-//     이제 인증 → 15초 열림 대기 → 뚜껑을 당겨 스위치가 풀리면 솔레노이드 → 열림 → 스위치 3초 눌림이면 잠김, 잠김 중 풀리면 강제 개방.
+//     이제 인증 → 15초 열림 대기 → 뚜껑을 당겨 스위치가 풀리면 솔레노이드 → 열림 → 걸쇠 체결(혀 눌림 → 펴짐) → 스위치 3초 눌림이면 잠김,
+//     잠김 중 풀리면 강제 개방 (걸쇠 체결은 2026-11-28 저녁에 넣음 — loop STATE_OPEN).
+//   → 다시 true (2026-11-29 00:3x, 사용자 «잠겼는데 어떻게 열라고 ㅋㅋ 열어라도 주던가 로직을 전에 스위치 없던 시절로 수정해서 ? 문부터 열어야지»).
+//     뚜껑 스위치 핀 IO34 가 풀렸을 때 1 로 안 올라가고 떠 있는 것으로 보여(바깥 10kΩ 풀업이 헐거워졌다고 추정 — 구현진행상황 11-29 00:32)
+//     인증해도 «당김» 이 안 잡혀 잠긴 금고를 못 열었다. 인증되면 곧바로 솔레노이드(tempPullNow) · 잠김 중 풀림을 경보로 안 봄.
+//     풀업을 고치고 IO34 가 풀림 = 1 로 읽히는 것을 확인하면 다시 false.
+//   → 다시 false (2026-11-29 00:5x, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자»): IO34 는 비상 잠 뒤에도 정상이었고(00:48~00:49 실측),
+//     못 잡은 까닭을 당길 때 문턱 떨림으로 보고 열림 대기 동안만 당김 판정을 LID_PULL_DEBOUNCE_MS 로 줄였다(lidPoll 위 주석).
 const bool TEMP_LOCK_NO_LID = false;
 void tempPullNow(const char* via);            // 6-1 — 인증되면 곧바로 당긴 것으로 친다 (TEMP_LOCK_NO_LID 일 때만)
 // 흔들림 거르기 — 2026-11-28 30ms → 200ms (사용자 «지금 꽉닫혔고 지글링 떄문아님?» · «그렇게 하고 테스트 해볼꼐»).
 //   닫는 중 스위치가 한 번만 풀려도 3초를 다시 세는데, 잠금고리를 걸 때의 떨림이 30ms 로는 «풀림» 으로 잡혀 14:39·14:40 에
 //   «덜 닫힘» 이 났다(서버 기록 — 떨림 횟수는 못 셌다). 당김·강제 개방 감지가 0.2초 늦어지는 것은 쓰는 데 차이가 없다(에이전트 판단).
 const unsigned long LID_DEBOUNCE_MS = 200;
-const unsigned long AJAR_AFTER_MS   = 15000;  // 구조안 «15초의 역할» (사용자 2026-11-14 결정)
+const unsigned long AJAR_AFTER_MS   = 15000;  // 구조안 «15초의 역할» (사용자 2026-11-14 결정) — 걸쇠가 체결된 때(CLOSING 에 들어선 때)부터 센다
+// 걸쇠 체결 (loop STATE_OPEN) — 값은 임시 ⑤⑥ 에서 보드로 본 것 그대로 (에이전트 판단)
+const unsigned long LATCH_SETTLE_MS = 300;    // 열림이 된 뒤 걸쇠 신호를 안 보는 시간 — 솔레노이드를 끈 직후 혀가 튀어나오는 것을 «눌림 → 펴짐» 으로 잘못 보지 않게
+const unsigned long LATCH_HELD_MS   = 2000;   // 혀가 눌린 채 이만큼 그대로이고 스위치도 눌려 있으면 체결로 본다 (잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾 — 13:33)
 int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
 unsigned long lidRawSince = 0;
 unsigned long lidClosedSince = 0;             // 닫힘이 시작된 시각 (0 = 지금 닫혀 있지 않음) — 시리얼 'c' 도 이 값을 쓴다
@@ -409,16 +495,42 @@ void lidInit() {
     Serial.printf("[뚜껑] 처음 IO34=%d (%s) — 실측 전 코드\n", lidStable, lidStable == 0 ? "닫힘 · 레버 눌림" : "열림 · 레버 풀림 또는 스위치 없음");
 }
 
+// 열림 대기 동안의 «당김» 판정만 짧게 거른다 (2026-11-29, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자» — 안은 에이전트).
+//   걸쇠가 걸린 채 당기면 뚜껑이 유격만큼만 들려, 그 자리가 스위치 문턱이면 접점이 빠르게 붙었다 떨어진다(사용자가 들은 «딸깍딸깍»).
+//   0.2초 «계속 풀림» 이 안 생겨 당김을 못 잡았다고 본다(11-29 00:24~00:31 — `[뚜껑]` 줄 0, 추정). 닫을 때·잠김 중 강제 개방은
+//   LID_DEBOUNCE_MS(0.2초) 그대로 — 그 값은 닫을 때 잠금고리 떨림 때문에 넣은 것이다(11-28 14:39 덜 닫힘).
+//   열림 대기가 끝나면 그 15초 동안 날값이 몇 번 바뀌었는지 · 풀림이 가장 길게 이어진 시간을 한 줄 남긴다(문턱 추정을 확인하려는 것).
+const unsigned long LID_PULL_DEBOUNCE_MS = 30;
+unsigned long lidWinAt = 0;           // 지켜보는 열림 대기의 시작 시각(stateTimer) — 0 = 지켜보는 중 아님
+uint16_t lidWinFlips = 0;             // 그동안 날값이 바뀐 횟수
+unsigned long lidWinMaxOpenMs = 0;    // 날값 1(풀림)이 가장 길게 이어진 시간
+
 // loop() 에서 부른다 — 확정값이 바뀔 때만 동작하고 기록한다
 void lidPoll() {
     int v = digitalRead(PIN_LID);
     unsigned long now = millis();
+    bool window = currentState == STATE_OPENING_WINDOW;
+    if (window && lidWinAt != stateTimer) {          // 새 열림 대기 — 떨림 세기를 처음부터
+        lidWinAt = stateTimer;
+        lidWinFlips = 0;
+        lidWinMaxOpenMs = 0;
+    } else if (!window && lidWinAt != 0) {           // 열림 대기가 끝남 — 한 줄
+        Serial.printf("[뚜껑] 열림 대기 끝 (%s) — 접점 날값 바뀜 %u번 · 풀림이 가장 길게 이어진 시간 %lu ms (당김 판정 %lu ms · 다른 때 %lu ms)\n",
+                      stateCode(currentState), (unsigned)lidWinFlips, lidWinMaxOpenMs, LID_PULL_DEBOUNCE_MS, LID_DEBOUNCE_MS);
+        lidWinAt = 0;
+    }
     if (v != lidRaw) {
+        if (window) {
+            if (lidWinFlips < 0xFFFF) lidWinFlips++;
+            if (lidRaw == 1 && now - lidRawSince > lidWinMaxOpenMs) lidWinMaxOpenMs = now - lidRawSince;
+        }
         lidRaw = v;
         lidRawSince = now;
         return;
     }
-    if (v == lidStable || now - lidRawSince < LID_DEBOUNCE_MS) return;
+    if (window && lidRaw == 1 && now - lidRawSince > lidWinMaxOpenMs) lidWinMaxOpenMs = now - lidRawSince;
+    unsigned long need = (window && v == 1) ? LID_PULL_DEBOUNCE_MS : LID_DEBOUNCE_MS;
+    if (v == lidStable || now - lidRawSince < need) return;
     lidStable = v;
     Serial.printf("[뚜껑] %s (IO34=%d · 상태 %s)\n", v ? "열림" : "닫힘", v, stateCode(currentState));
     if (v == 1) {   // 닫힘 → 열림
@@ -437,7 +549,8 @@ void lidPoll() {
         }
     } else {        // 열림 → 닫힘
         lidClosedSince = now ? now : 1;
-        if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY || currentState == STATE_AJAR_WARNING) {
+        // 열림(OPEN)은 여기서 넘기지 않는다 — 걸쇠 체결이 먼저다 (loop STATE_OPEN)
+        if (currentState == STATE_FORCED_ENTRY || currentState == STATE_AJAR_WARNING) {
             changeState(STATE_CLOSING, "SWITCH_PRESSED");
         }
     }
@@ -457,6 +570,12 @@ uint8_t lcdAddr = 0;
 bool lcdOk = false;
 uint8_t lcdBlBit = LCD_BL;                        // 백라이트 비트 (0 = 끔)
 char lcdShown[2][17];
+// 비상전원 표시 (2026-11-28, 사용자 «위에 (비상전원!) 이라는 뜻으로 해서 들어가는게 좋을것같은데?» · 안 «그렇게 해» — 안은 에이전트):
+//   12V 가 없으면(배터리·USB 로 돎) 1줄 16번째 칸에 배터리 그림을 띄운다. 상태 문구는 가장 길어도 15칸(«PUSH LID IN  4s»)이라
+//   그 칸이 늘 빈다. 관례 — 경보 패널은 평소 표시에 «AC LOSS» 를 덧붙이고, UPS 는 상태 옆에 «On Battery» 표시등을 켠다.
+//   그림은 HD44780 사용자 정의 글자(CGRAM) 1번 칸 — 0번은 C 문자열 끝 글자(0x00)와 겹쳐 안 쓴다.
+const uint8_t LCD_CH_BATT = 1;
+static const uint8_t LCD_BATT_GLYPH[8] = {0b01110, 0b11111, 0b10001, 0b10001, 0b10001, 0b11111, 0b11111, 0b11111};
 char lcdNoteText[17] = "";
 unsigned long lcdNoteUntil = 0;
 unsigned long lcdLastRefresh = 0;
@@ -488,6 +607,19 @@ void lcdLine(uint8_t row, const char* text) {
     strcpy(lcdShown[row], pad);
     lcdCmd(0x80 | (row ? 0x40 : 0x00));
     for (int i = 0; i < 16; i++) lcdSend((uint8_t)pad[i], LCD_RS);
+}
+
+extern bool v12Present;   // 6-2 «비상 동작» — 12V 가 들어와 있나 (LCD 1줄 배터리 그림이 본다)
+
+// 1줄 = 금고 상태 — onBattery 면 16번째 칸에 배터리 그림 (상태 글자는 15칸까지)
+static void lcdTopLine(const char* text, bool onBattery) {
+    if (!onBattery) {
+        lcdLine(0, text);
+        return;
+    }
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%-15.15s%c", text, (char)LCD_CH_BATT);
+    lcdLine(0, buf);
 }
 
 void lcdRefresh();
@@ -537,7 +669,7 @@ void lcdRefresh() {
     if (!lcdOk) return;
     lcdLastRefresh = millis();
     char buf[17], title[17];
-    lcdLine(0, keypadLcdTitle(title, sizeof(title)) ? title : lcdStateText(buf, sizeof(buf)));
+    lcdTopLine(keypadLcdTitle(title, sizeof(title)) ? title : lcdStateText(buf, sizeof(buf)), !v12Present);
     if (lcdNoteUntil != 0 && (long)(millis() - lcdNoteUntil) < 0) {
         lcdLine(1, lcdNoteText);
     } else {
@@ -599,6 +731,8 @@ void lcdInit() {
     lcdCmd(0x0C);  // 화면 켬 · 커서 끔
     lcdCmd(0x01);  // 지움
     lcdCmd(0x06);  // 글자마다 오른쪽으로
+    lcdCmd(0x40 | (LCD_CH_BATT << 3));   // 사용자 정의 글자 1번 칸 = 배터리 그림 (전원이 끊기면 지워지므로 켤 때마다 쓴다)
+    for (int i = 0; i < 8; i++) lcdSend(LCD_BATT_GLYPH[i], LCD_RS);
     memset(lcdShown, 0, sizeof(lcdShown));
     lcdOk = true;
     Serial.printf("[LCD] 0x%02X 로 켬%s\n", lcdAddr, lcdAddr == LCD_ADDR_FIRST ? "" : " (실물 주소 0x27 이 아님 — 다른 LCD 인지 확인)");
@@ -626,7 +760,8 @@ void lcdInit() {
 //   관리자 메뉴·등록 중 (설정 모드)   | 파랑 켜짐                   | 들어갈 때 짧은 한 음 2.7kHz           | 60ms
 //   덜 닫힘                           | 노랑 깜빡임 500ms           | 띠 띠 띠 띠 2.7kHz (구조안 «닫힘 판정») | 120ms × 4
 //   경보 (강제 개방)                  | 빨강 빠른 깜빡임 125ms      | 사이렌 2.0 ↔ 2.9kHz 번갈아            | 250ms씩 · ALARM_BEEP_MS 동안, 그 뒤 깜빡임만
-//   비상 전원 (9V · 6-2)              | 빨강 잠깐 (깨어날 때마다)   | 짧은 한 음 2.7kHz                     | EMERGENCY_* 값
+//   비상 전원 (9V · 6-2)              | 빨강 잠깐 (5초마다)         | 짧은 한 음 2.7kHz                     | EMERGENCY_* 값 (12V 확인은 2초마다)
+//   네트워크 끊김 (서버 60초 넘게 못 붙음) | 노랑 짧게 두 번 (10초마다)  | 내림 두 음 2.7 → 2.0kHz (키 누르면 소리만 멈춤) | NET_* 값 — 원래 불이 꺼진 상태에서만
 // 부저는 막고 기다리지 않는다(키 «틱» 만 예외) — loop() 의 notifyTick() 이 칸마다 음 높이를 바꾸고 끈다. 실측은 종합 시험 때.
 const uint8_t  LEDC_CH_R = 0, LEDC_CH_G = 1, LEDC_CH_B = 2;
 const uint8_t  LEDC_CH_BUZZER = 6;               // 6번 = 타이머 3 — RGB(타이머 0·1)와 따로
@@ -647,6 +782,7 @@ static const BuzzStep SND_LOCK[]  = {{2700, 90}, {0, 90}, {2700, 90}, {0, 90}, {
 static const BuzzStep SND_MODE[]  = {{2700, 60}};
 static const BuzzStep SND_AJAR[]  = {{2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}};   // 띠 띠 띠 띠
 static const BuzzStep SND_ALARM[] = {{2000, 250}, {2900, 250}};   // 사이렌 — 되풀이
+static const BuzzStep SND_NET_LOST[] = {{2700, 90}, {0, 40}, {2000, 120}};   // 내림 두 음 — 성공음(오름 2.0 → 2.7)의 반대
 #define SND_LEN(a) ((uint8_t)(sizeof(a) / sizeof((a)[0])))
 
 static const uint8_t RGB_OFF[3]   = {0, 0, 0};
@@ -744,6 +880,64 @@ void notifyFail() { buzzPlay(SND_FAIL, SND_LEN(SND_FAIL)); rgbFlash(RGB_RED, RGB
 void notifyLock() { buzzPlay(SND_LOCK, SND_LEN(SND_LOCK)); rgbFlash(RGB_RED, RGB_LOCKSHOW_MS, RGB_LOCK_MS); }
 void notifyMode() { buzzPlay(SND_MODE, SND_LEN(SND_MODE)); }   // 관리자 메뉴 들어감 — 색은 notifyTick 이 파랑으로
 
+// 네트워크 끊김 표시 (2026-11-28, 사용자 «노랑으로 해서 해 이제 만들어 논의 했던거» — 안은 에이전트, 주기 10초·두 번·음계는 사용자 안).
+//   관례 (웹 검색 2026-11-28): DSC 경보 패널 «문제» = 노란 표시등 + 10초마다 짧은 삑 두 번, 키를 누르면 소리만 멈춤 ·
+//   구글 네스트 와이파이 «천천히 깜빡이는 노랑 = 네트워크 오류» · 이어콘 연구 «낮아지는 음 = 사라짐». 파랑은 이 금고에서 «설정 모드» 라 안 쓴다.
+//   - 시작: 서버(MQTT) 연결이 NET_LOSS_GRACE_MS 넘게 끊김 — 서버의 «연결 끊김» 알림(60초)과 같게. 부팅 직후·잠깐 끊김엔 안 울린다.
+//   - 원래 불이 꺼진 상태(잠김·열림·닫는 중, 설정 모드 아님)에서만 — 경보·덜 닫힘·열림 대기·설정 모드·잠깐 켜는 색이 먼저다.
+//     다른 소리가 울리는 중이면 그 차례 소리는 건너뛴다. 위험도가 비상 전원(5초마다)보다 낮아 더 드물고, 펄스는 두 번까지만(IEC 60601-1-8 의
+//     «세 번 = 중간 위험» 보다 아래).
+//   - 아무 키나 누르면 소리만 멈춘다(누른 키는 그대로 쓴다). 불빛은 다시 붙을 때까지. 다시 붙으면 소리 끔도 풀린다.
+//   - 기록: 시작·소리 끔·다시 붙음 세 가지만 한 줄씩 (차례마다는 안 적는다).
+const unsigned long NET_LOSS_GRACE_MS = 60000;
+const unsigned long NET_LOSS_EVERY_MS = 10000;
+const unsigned long NET_BLINK_MS      = 120;    // 임시값 — 노랑 한 번 켜는 길이이자 두 번 사이 쉼
+unsigned long netDownSince = 0;                 // 서버 연결이 끊긴 것을 처음 본 시각 (0 = 붙어 있음)
+bool netLossActive = false;                     // 표시 중
+bool netLossMuted = false;                      // 키를 눌러 소리만 껐다
+unsigned long netLossCycleAt = 0;               // 이번 표시 차례를 시작한 시각
+
+// 키를 누르면 (keypadPoll) — 소리만 끈다
+void netLossMute() {
+    if (!netLossActive || netLossMuted) return;
+    netLossMuted = true;
+    Serial.println("[네트워크] 키를 눌러 끊김 소리를 멈춤 — 노랑 깜빡임은 다시 붙을 때까지");
+}
+
+// notifyTick 에서 — 끊김을 지켜보고, 표시할 차례면 노랑을 그리고 true (그 아래 상태 색은 건너뛴다)
+static bool netLossTick(unsigned long now) {
+    if (mqttConnected) {
+        if (netLossActive) {
+            Serial.printf("[네트워크] 서버에 다시 붙음 — 끊김 표시를 멈춥니다 (끊긴 채 약 %lu초 · 소리 %s)\n",
+                          (now - netDownSince) / 1000, netLossMuted ? "꺼 두었음" : "울렸음");
+        }
+        netDownSince = 0;
+        netLossActive = false;
+        netLossMuted = false;
+        return false;
+    }
+    if (netDownSince == 0) netDownSince = now ? now : 1;
+    if (!netLossActive) {
+        if (now - netDownSince < NET_LOSS_GRACE_MS) return false;
+        netLossActive = true;
+        netLossCycleAt = now - NET_LOSS_EVERY_MS;   // 곧바로 첫 차례
+        Serial.printf("[네트워크] 서버 연결이 %lu초 넘게 끊김 (%s) — %lu초마다 노랑 두 번·내림 두 음 (아무 키나 누르면 소리만 멈춤)\n",
+                      NET_LOSS_GRACE_MS / 1000, lcdLinkText(), NET_LOSS_EVERY_MS / 1000);
+    }
+    bool flashing = rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0;
+    bool quiet = !flashing && ((currentState == STATE_LOCKED && !keypadSetupMode()) ||
+                               currentState == STATE_OPEN || currentState == STATE_CLOSING);
+    if (!quiet) return false;
+    if (now - netLossCycleAt >= NET_LOSS_EVERY_MS) {
+        netLossCycleAt = now;
+        if (!netLossMuted && buzzSeq == NULL) buzzPlay(SND_NET_LOST, SND_LEN(SND_NET_LOST));
+    }
+    unsigned long t = now - netLossCycleAt;
+    if (t >= 3 * NET_BLINK_MS) return false;   // 두 번 깜빡임이 끝났으면 평소 색(끔)으로
+    rgbSet(RGB_AMBER, t < NET_BLINK_MS || t >= 2 * NET_BLINK_MS);
+    return true;
+}
+
 // changeState 에서 부른다 — 경보·덜 닫힘 소리만 상태가 정하고, 색은 notifyTick 이 상태를 보고 고른다
 void notifyState(SafeState s) {
     if (s == STATE_FORCED_ENTRY) {
@@ -771,6 +965,7 @@ void notifyTick() {
         if (buzzSeq != NULL) buzzTone(buzzSeq[buzzIdx].hz);
     }
 
+    if (netLossTick(now)) return;   // 네트워크 끊김 노랑 — 원래 불이 꺼진 상태에서만 그린다
     if (rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0) {
         rgbSet(rgbFlashColor, rgbFlashBlink == 0 || ((now - rgbFlashAt) / rgbFlashBlink) % 2 == 0);
         return;
@@ -832,9 +1027,15 @@ bool fpSawNoMatch = false;              // 이번 터치에서 «못 찾음» �
 bool fpSawSearchErr = false;            // 이번 터치에서 검색 통신 오류가 있었다
 // 센서 답이 끊겼을 때 — getImage 는 답이 없으면 1초(라이브러리 DEFAULTTIMEOUT)를 기다리고 돌아온다. 200ms 마다 부르니 loop 가
 //   1초씩 막혀 키패드가 짧게 누른 키를 놓친다 (사용자 2026-11-28 «또 키보드가 안먹는데?» 를 보고 코드에서 찾은 길 — 에이전트 판단, 그날 원인인지는 미확인)
-const uint8_t       FP_LOST_AFTER = 3;        // 연달아 이만큼 답이 없으면 끊긴 것으로 보고 읽기를 끈다
+// 2026-11-28 저녁: «연달아» → «FP_MISS_WINDOW_MS 안에» 로 바꿈. 12V 를 뺐다 꽂은 뒤(브라운아웃) 키패드가 «입력은 되는데 되돌아가는» 증상
+//   (사용자 «전에 내가 키패드가 눌리지 않는다고 했을떄처럼 입력은 되는데 리셋되는 느낌으로 …») — 센서가 가끔만 답하면 연달아 세기가
+//   매번 0 으로 돌아가 끊김 판정이 안 나고 1초 멈춤이 띄엄띄엄 이어진다고 봤다(에이전트 판단 — 그날 센서 상태는 기록이 없어 미확인).
+//   끊김·돌아옴은 FP_SENSOR_LOST·FP_SENSOR_BACK 으로 서버에 남긴다(리스너는 FP_ 이름을 기록만 한다 — 카드 없음).
+const uint8_t       FP_LOST_AFTER = 3;        // FP_MISS_WINDOW_MS 안에 이만큼 답이 없으면 끊긴 것으로 보고 읽기를 끈다
+const unsigned long FP_MISS_WINDOW_MS = 30000; // 답 없음을 세는 창 — 첫 답 없음부터 이만큼 지나면 다시 센다
 const unsigned long FP_REPROBE_MS = 15000;    // 끊긴 뒤 다시 붙었는지 보는 간격 — 키를 3초 넘게 안 만졌을 때만 (답이 없으면 1초 막힌다)
-uint8_t fpNoReply = 0;                  // 연달아 답이 없던 횟수
+uint8_t fpNoReply = 0;                  // 창 안에서 답이 없던 횟수
+unsigned long fpMissFirstAt = 0;        // 창 안 첫 답 없음 시각
 bool fpLost = false;                    // 부팅 때는 있었는데 도중에 답이 끊겼다
 unsigned long fpLostCheckAt = 0;
 
@@ -1062,6 +1263,7 @@ void fpPoll() {
                 fpLost = false;
                 fpNoReply = 0;
                 Serial.println("[FP] 센서 답이 돌아왔습니다 — 지문 읽기를 다시 켭니다");
+                publishEvent("FP_SENSOR_BACK", "reprobe=ok");
                 lcdNote("FP SENSOR OK");
             }
         }
@@ -1087,6 +1289,10 @@ void fpPoll() {
 
     uint8_t p = finger.getImage();
     if (p == FINGERPRINT_PACKETRECIEVEERR) {   // 답이 없거나 깨짐 — 라이브러리가 1초 기다리고 돌아온 것
+        if (fpNoReply == 0 || now - fpMissFirstAt > FP_MISS_WINDOW_MS) {   // 창 밖이면 처음부터 센다
+            fpMissFirstAt = now;
+            fpNoReply = 0;
+        }
         if (++fpNoReply >= FP_LOST_AFTER) {
             fpAvailable = false;
             fpLost = true;
@@ -1095,13 +1301,16 @@ void fpPoll() {
             fpTries = 0;
             fpSawNoMatch = false;
             fpSawSearchErr = false;
-            Serial.printf("[FP] 센서가 %u번 연달아 답하지 않습니다 (선 빠짐·흔들림?) — 키패드가 막히지 않게 지문 읽기를 끕니다. "
-                          "키를 안 만지는 동안 %lu초마다 다시 불러 봅니다\n", FP_LOST_AFTER, FP_REPROBE_MS / 1000);
+            Serial.printf("[FP] 센서가 %lu초 안에 %u번 답하지 않습니다 (선 빠짐·흔들림·전원 처짐?) — 키패드가 막히지 않게 지문 읽기를 끕니다. "
+                          "키를 안 만지는 동안 %lu초마다 다시 불러 봅니다\n", FP_MISS_WINDOW_MS / 1000, FP_LOST_AFTER, FP_REPROBE_MS / 1000);
+            char detail[40];
+            snprintf(detail, sizeof(detail), "misses=%u window_s=%lu", FP_LOST_AFTER, FP_MISS_WINDOW_MS / 1000);
+            publishEvent("FP_SENSOR_LOST", detail);
             lcdNote("FP SENSOR LOST");
         }
         return;
     }
-    fpNoReply = 0;
+    // 답이 오면 세기를 지우지 않는다 — 창(FP_MISS_WINDOW_MS) 안에서 가끔만 답하는 센서도 끊김으로 잡으려는 것
     if (fpSealed) {                        // 봉인 중 — 판정하지 않고, 손가락을 대면 «봉인» 만 보여 준다 (횟수에도 안 넣는다)
         if (p == FINGERPRINT_NOFINGER) {
             fpWaitLift = false;
@@ -1297,6 +1506,8 @@ void fpCycleRetryCommand() {
 //    — 값은 그대로 두고 최종 시연 전 팀 안에서 확인한다.
 const char KEYPAD_MAP[4][4] = {{'1', '2', '3', 'A'}, {'4', '5', '6', 'B'}, {'7', '8', '9', 'C'}, {'*', '0', '#', 'D'}};
 const unsigned long KEY_DEBOUNCE_MS   = 30;     // 시험 스케치와 같은 값
+const unsigned long KEY_SETTLE_US     = 50;     // 열을 내린 뒤 행을 읽기까지 기다림 — 2026-11-28 10 → 50µs (keypadScan 주석)
+const unsigned long KEY_SHORT_MS      = 80;     // 이보다 짧게 눌렸다 떨어진 키는 기록한다 (유령 키 의심 — 사람 손은 보통 이보다 길다, 에이전트 판단)
 const uint8_t       PIN_MIN_LEN       = 4;      // 임시값 — 최종 시연 전 팀 안에서 확인 (구조안에 자릿수 결정 없음)
 const uint8_t       PIN_MAX_LEN       = 8;      // 임시값 — 최종 시연 전 팀 안에서 확인
 const unsigned long PIN_ENTRY_IDLE_MS = 10000;  // 임시값 — 치다 만 숫자를 지우는 시간 (최종 시연 전 팀 안에서 확인)
@@ -1998,6 +2209,7 @@ static void keypadOnKey(char k) {
     if (digit) {
         if (keyLen < PIN_MAX_LEN) keyBuf[keyLen++] = k;   // 넘친 숫자는 버린다
     } else if (k == '*') {
+        if (keyLen > 0) Serial.printf("[키패드] * — 친 숫자 %u자 지움\n", keyLen);
         keyBufClear();
     } else if (keyLen > 0) {                        // '#'
         pinSubmit();
@@ -2005,19 +2217,63 @@ static void keypadOnKey(char k) {
     lcdRefresh();
 }
 
+// 2026-11-28 저녁 — 12V 를 뺐다 꽂은 뒤(브라운아웃·비상 잠을 거쳐 켜짐) 키패드가 «처음 한 번은 두 자리 뒤 지워지고, 그 뒤로는 기준 없이
+//   지워지다가 입력되려다 지워지기를 되풀이» (사용자 «그거 초기 한번만 2자리 표시되고 초기화인데 이후에는 기준없이 초기화 되다가 입력이 되려다가
+//   초기화 되거나 뭐 그런게 반복된다는거야»). 무선 업로드 뒤 재부팅에서는 정상이다. 서버 기록에 틀린 비번이 없어 «제출» 이 아니라 «지움» 이다.
+//   숫자를 지우는 길은 * · 10초 안 누름 · 잠김이 아닌 상태 셋인데 상태가 바뀐 기록도 없어, 누르지 않은 * 가 읽히는 «유령 키» 를 가장 의심한다
+//   (* 는 첫째 열 IO19 · 넷째 행 IO18 — 맨 먼저 훑는 열이라 «처음 걸린 키» 로 뽑히기 쉽다). 전원 전환 뒤에만 그러는 까닭은 미확인(에이전트 판단).
+//   막는 길: ① 훑을 때마다 행 풀업을 다시 건다 — 사용자 «키패드를 셋업에서 초기화 하거나 그런 부분이 있잖아 그걸전원이 살아날떄 다시 해주는건
+//   어떰?» 을 «늘 다시 건다» 로 · ② 열을 내린 뒤 KEY_SETTLE_US 기다렸다 읽는다(10 → 50µs, 선이 길어 신호가 늦게 자리 잡는 경우) ·
+//   ③ 한 번 훑기에서 키가 둘 이상 읽히면 그 훑기를 버린다(사람은 두 키를 한꺼번에 누를 일이 없다). 버린 수는 keypadPoll 이 기록한다.
+//   ④ (같은 날 23:0x — 사용자 «이제는 그냥 싹다 유령카 먹는것 같은데? 그냥 이제는 깜박이기만해»: ③ 만으로는 유령이 «계속» 읽혀 진짜 키까지
+//   «유령 + 진짜» 로 버려졌다) 네 열 모두에서 LOW 로 읽히는 행은 키가 아니라 «붙어 버린 행» 으로 보고 빼고 읽는다 — 진짜 키 하나는 한 열에서만
+//   읽히므로 안전하다(같은 행 네 키를 한꺼번에 누를 일은 없다). 그 뒤에도 둘 이상이면 ③ 대로 버린다.
+//   기록은 2초 요약 한 줄 (keypadPoll) — 열별 LOW 행 비트(1 = 행0 IO4 · 2 = 행1 IO13 · 4 = 행2 IO14 · 8 = 행3 IO18), 뺀 붙은 행, 짧게 읽힌 키의 열·행.
+uint32_t keyMultiHits = 0, keyMultiLogged = 0;   // ③ 으로 버린 훑기 수 (쌓이기만 한다 — 요약은 늘어난 만큼만)
+uint32_t keyStuckScans = 0, keyStuckLogged = 0;  // ④ 붙은 행을 빼고 읽은 훑기 수
+uint8_t  keyLastMasks[4] = {0, 0, 0, 0};         // 마지막으로 버린 훑기의 열별 LOW 행
+uint8_t  keyLastStuck = 0;                       // 마지막으로 뺀 붙은 행
+uint16_t keyShortCnt[16] = {0};                  // 짧게 읽힌 키 수 (열·행별)
+uint16_t keyStarCnt = 0;                         // * 가 읽힌 수
+unsigned long keyDiagAt = 0;
 static int8_t keypadScan() {
-    int8_t first = -1;
+    for (int r = 0; r < 4; r++) pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);   // ①
+    uint8_t masks[4];
     for (int c = 0; c < 4; c++) {
         pinMode(KEYPAD_COL_PINS[c], OUTPUT);
         digitalWrite(KEYPAD_COL_PINS[c], LOW);
-        delayMicroseconds(10);
+        delayMicroseconds(KEY_SETTLE_US);                                       // ②
+        uint8_t m = 0;
         for (int r = 0; r < 4; r++) {
-            if (first < 0 && digitalRead(KEYPAD_ROW_PINS[r]) == LOW) first = r * 4 + c;
+            if (digitalRead(KEYPAD_ROW_PINS[r]) == LOW) m |= (uint8_t)(1 << r);
         }
+        masks[c] = m;
         pinMode(KEYPAD_COL_PINS[c], INPUT);
+    }
+    uint8_t stuck = masks[0] & masks[1] & masks[2] & masks[3];                 // ④
+    if (stuck) {
+        keyStuckScans++;
+        keyLastStuck = stuck;
+    }
+    int8_t first = -1;
+    uint8_t hits = 0;
+    for (int c = 0; c < 4; c++) {
+        uint8_t m = masks[c] & (uint8_t)~stuck;
+        for (int r = 0; r < 4; r++) {
+            if (m & (1 << r)) {
+                hits++;
+                if (first < 0) first = r * 4 + c;
+            }
+        }
+    }
+    if (hits > 1) {                                                             // ③
+        keyMultiHits++;
+        memcpy(keyLastMasks, masks, sizeof(keyLastMasks));
+        return -1;
     }
     return first;
 }
+
 
 // loop() 에서 부른다 — 키 스캔 · * 길게 · 치다 만 숫자 지우기 · 메뉴·등록 단계 시간 초과 · 입력 제한 풀기
 void keypadPoll() {
@@ -2027,11 +2283,25 @@ void keypadPoll() {
         keyRaw = k;
         keyRawSince = now;
     } else if (k != keyStable && now - keyRawSince >= KEY_DEBOUNCE_MS) {
+        if (keyStable >= 0 && now - keyDownAt < KEY_SHORT_MS && keyShortCnt[keyStable] < 0xFFFF) keyShortCnt[keyStable]++;   // 유령 키 의심 — 2초 요약에
+        if (k >= 0 && KEYPAD_MAP[k / 4][k % 4] == '*' && keyStarCnt < 0xFFFF) keyStarCnt++;
         keyStable = k;
         keyDownAt = now;
         keyHoldDone = false;
+        if (k >= 0) netLossMute();   // 네트워크 끊김 소리만 멈춤 (키는 그대로 쓴다)
+        // 키를 누르면 떠 있던 2줄 안내(«12V RESTORED» 등)를 내린다 — 안내가 2줄을 덮고 있으면 친 «*» 가 0.25초마다 다시 그리는 화면에서
+        //   안내로 되덮여 «입력은 되는데 되돌아가는» 것처럼 보였다 (사용자 2026-11-28 «… 화면이 *이 뜨다가 다시 바뀌고 …»).
+        //   이 키가 새 안내를 띄우면(«WRONG PIN» 등) 그것은 keypadOnKey 가 다시 건다.
+        if (k >= 0) lcdNoteUntil = 0;
         if (k >= 0) keypadOnKey(KEYPAD_MAP[k / 4][k % 4]);
     }
+
+    // 아래 시간 초과 판정은 «지금» 을 다시 잰다 (2026-11-29 — 키패드가 «기준 없이 지워짐» 의 진짜 원인).
+    //   keypadOnKey 가 keyLastAt·keyModeAt 을 millis() 로 새로 적는데, 위에서 잰 now 와 그 사이에 1ms 가 넘어가면 keyLastAt 이 now 보다
+    //   1ms 뒤가 되고, «now − keyLastAt» 이 부호 없는 수라 약 42억으로 뒤집혀 «10초 동안 안 누름» 으로 방금 친 숫자를 지웠다.
+    //   훑기가 길수록 잘 걸린다 — 10µs 일 때는 가끔, 11-28 23:00 에 50µs·풀업 다시 걸기로 훑기가 길어지자 거의 매번
+    //   (서버 기록 2026-11-29 00:08 — 키를 누를 때마다 0.5초 안에 «1자 지움 — 10초 동안 안 누름», 유령 키 요약은 0건. 실측).
+    now = millis();
 
     // ⚠ 임시: # 길게 → 잠김 (열림·닫는 중·덜 닫힘에서만 — TEMP_LOCK_NO_LID 절)
     if (TEMP_LOCK_NO_LID && keyStable >= 0 && !keyHoldDone && KEYPAD_MAP[keyStable / 4][keyStable % 4] == '#' &&
@@ -2065,8 +2335,30 @@ void keypadPoll() {
         keypadModeClose(why, "MENU TIMEOUT");
     } else if (keyMode == KM_NORMAL && keyLen > 0 &&
                (currentState != STATE_LOCKED || now - keyLastAt >= PIN_ENTRY_IDLE_MS)) {
+        Serial.printf("[키패드] 친 숫자 %u자 지움 — %s\n", keyLen,
+                      currentState != STATE_LOCKED ? "잠김이 아님" : "10초 동안 안 누름");
         keyBufClear();
         lcdRefresh();
+    }
+    // 2초 요약 — 이상한 것이 하나라도 있었을 때만 한 줄 (아무 일 없으면 안 찍는다)
+    if (now - keyDiagAt >= 2000) {
+        keyDiagAt = now;
+        uint32_t multi = keyMultiHits - keyMultiLogged, stuck = keyStuckScans - keyStuckLogged;
+        char shortTxt[112] = "";
+        size_t o = 0;
+        for (int i = 0; i < 16 && o + 16 < sizeof(shortTxt); i++) {
+            if (keyShortCnt[i]) o += snprintf(shortTxt + o, sizeof(shortTxt) - o, " 열%d행%d×%u", i % 4, i / 4, (unsigned)keyShortCnt[i]);
+        }
+        if (multi || stuck || o) {   // 유령 징후가 있을 때만 (* 만 눌린 것은 정상이라 안 찍는다 — 2026-11-29)
+            Serial.printf("[키패드] 2초 요약 — 둘 이상 읽혀 버린 훑기 %lu (마지막 열별 LOW 행 %X·%X·%X·%X) · 붙은 행 빼고 읽은 훑기 %lu (행 비트 %X)"
+                          " · 짧게 읽힌 키%s · * %u번 · 친 숫자 %u자\n",
+                          (unsigned long)multi, keyLastMasks[0], keyLastMasks[1], keyLastMasks[2], keyLastMasks[3],
+                          (unsigned long)stuck, keyLastStuck, o ? shortTxt : " 없음", (unsigned)keyStarCnt, keyLen);
+            keyMultiLogged = keyMultiHits;
+            keyStuckLogged = keyStuckScans;
+            memset(keyShortCnt, 0, sizeof(keyShortCnt));
+            keyStarCnt = 0;
+        }
     }
     if (pinLocked && (long)(now - pinLockUntil) >= 0) {
         pinLocked = false;
@@ -2196,8 +2488,8 @@ bool keypadLcdText(char* out, size_t len) {
 // 비상 동작 — 사용자 결정 2026-11-27 «감지는 모든 전장을 비활성화 하되 최소한의 전력으로만 이용되게 부저나 RGB 의 빨간색을 잠깐씩 울리고 켜지게 하는 방식으로»
 //   · 구조안 «전원»(단전 때 솔레노이드는 포기하고 딥슬립, 통신은 «전원 끊김» 알릴 때만):
 //   12V 가 «있다가» 끊기면(V12_LOSS_CONFIRM_MS 동안 계속 없음) → 솔레노이드·부저 끔 · LCD 백라이트·RGB 끔 → Wi-Fi 가 붙어 있으면
-//   «전원 끊김»(POWER_LOST) 을 한 번 보냄 → Wi-Fi 끔 → 딥슬립. EMERGENCY_WAKE_INTERVAL_S 마다 깨어나 RGB 빨강을 잠깐 켜고 부저를 짧게
-//   한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어가고 «전원 돌아옴»(POWER_RESTORED) 을 한 번 보낸다
+//   «전원 끊김»(POWER_LOST) 을 한 번 보냄 → Wi-Fi 끔 → 딥슬립. EMERGENCY_CHECK_MS 마다 깨어나 12V 를 보고, EMERGENCY_INDICATE_MS 마다
+//   RGB 빨강을 잠깐 켜고 부저를 짧게 한 번 울린 뒤 다시 잔다. 깨어났을 때 12V 가 돌아와 있으면 정상 부팅으로 이어가고 «전원 돌아옴»(POWER_RESTORED) 을 한 번 보낸다
 //   (detail «12V_BACK mv=<IO36 mV> slept_s=<비상 모드로 지낸 초>» — 비상 중이었다는 것·들어간 시각은 RTC 메모리에 둔다. 서버에 붙기 전이면 보관했다 보낸다).
 //   ⚠ 깨는 주기·빨강·소리 길이는 사용자 2026-11-27 «적절히 임시로 설정 하고 테스트 안됨 필요 하다 라는 메시지남겨두면 됨» 에 따른 임시값이다
 //     — 보드 시험 안 됨, 시험 필요 (9V 배터리를 끼운 12단계 · 깨어날 때마다 드는 전기는 «멀티미터만 쓴다» 측정으로 같이 본다).
@@ -2216,7 +2508,7 @@ bool keypadLcdText(char* out, size_t len) {
 //     USB 로 개발하다 이 판정에 걸려 잠들면 EN(리셋) 버튼을 누른다 — 전원 켬 재시작으로 잡혀 이 판정에 걸리지 않는다(기억값 — 보드에서 확인 안 함).
 // 배터리 누적 — 사용자 2026-11-28 «얼마나 썻고 얼마정도 남았고 … 교체를 필수 적으로 해달라는 요청의 문구로»:
 //   새 배터리를 넣은 뒤 비상 모드로 지낸 초를 NVS "power"/"batt_s" 에 더해 둔다. 12V 가 돌아와 POWER_RESTORED 를 보낼 때 한 번만 쓴다
-//   (깨어날 때마다 쓰면 30초마다 플래시를 쓴다). POWER_LOST·POWER_RESTORED detail 에 «batt_s=<누적 초>» 를 붙이고,
+//   (깨어날 때마다 쓰면 2초마다 플래시를 쓴다). POWER_LOST·POWER_RESTORED detail 에 «batt_s=<누적 초>» 를 붙이고,
 //   mAh·남은 % 계산과 «바꿔 주세요» 판정은 리스너가 한다 (추정 값을 펌웨어를 다시 올리지 않고 고치려는 것).
 //   새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → # 로 0 으로 돌린다 (배터리가 금고 안에 있어 바꾸는 자리가 곧 금고 앞이다) → BATT_REPLACED.
 const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
@@ -2225,8 +2517,13 @@ const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
 const unsigned long V12_POLL_MS          = 200;
 const unsigned long V12_LOSS_CONFIRM_MS  = 1000;    // 임시값 — 이만큼 계속 없어야 끊김으로 본다 (순간 처짐 거르기)
 // 비상 표시 값 — 임시값 · 보드 시험 안 됨 — 시험 필요 (에이전트 판단, 사용자 2026-11-27 «적절히 임시로»)
-const uint32_t EMERGENCY_WAKE_INTERVAL_S = 30;      // 깨어나는 주기 — 연기 감지기의 «배터리 부족» 짧은 삑(흔히 30~60초 간격 — 기억값)의 짧은 쪽. 한 번 깨는 데 드는 전기(부팅 0.3초 남짓)는
-                                                    //   잠든 동안에도 켜져 있는 LCD·지문 센서 대기 전류보다 작다고 봄 (계산 — 미측정)
+// 확인과 표시를 뗀다 — 2026-11-28 30초 한 가지 → 확인 2초 · 표시 5초 (사용자 «2초확인에 5초마다 알림으로 해 그렇게 하고 너무 늦거나
+//   뭔가 불편하다 싶으면 한번 더 수정 하면 되고 30초에서 5초로 바꾸는건 백라이트 줄었으니까 주기를 빠르게 해도 될 듯 해서?»).
+//   30초일 때는 12V 를 다시 꽂아도 다음 깸까지 최대 30초 기다렸다(IO36 으로 바로 깨는 길은 분압 2.0V 라 거의 안 듣는다 — 위 «깨움»).
+//   한 번 깨는 데 드는 전기(부팅 0.3초 남짓 × 수십 mA — 기억값·미측정)는 2초 주기로도 평균 몇 mA 라, 잠든 동안 늘 흐르는 LCD·지문 센서 쪽
+//   전류(9V 시험 평균 92mA)보다 작다고 본다(계산 — 미측정).
+const unsigned long EMERGENCY_CHECK_MS    = 2000;   // 깨어나 12V 를 다시 보는 주기 — 12V 가 돌아오면 최대 이만큼 뒤에 정상 부팅
+const unsigned long EMERGENCY_INDICATE_MS = 5000;   // 빨강·삑을 내는 주기 (확인만 하는 깸에는 내지 않는다)
 const unsigned long EMERGENCY_RED_MS     = 150;     // 빨강을 켜 두는 시간 — 눈에 «깜빡» 으로 확실히 보이는 짧은 길이(0.1초 넘게)
 const unsigned long EMERGENCY_BEEP_MS    = 50;      // 소리 길이 — 공진점 2.7kHz 짧은 «삑». 키 틱(15ms)보다 길고 성공 두 음보다 짧게
 const unsigned long POWER_LOST_LINK_WAIT_MS = 8000; // 임시값 — Wi-Fi 는 붙어 있는데 서버 연결이 끊겨 있으면 다시 붙기를 기다리는 시간
@@ -2236,7 +2533,22 @@ RTC_DATA_ATTR uint32_t emergencyWakes = 0;          // 딥슬립을 지나도 �
 RTC_DATA_ATTR bool     emergencyActive = false;     // 비상 모드로 잠들었다 — 12V 가 돌아와 정상 부팅할 때 POWER_RESTORED 를 한 번 보내고 지운다
 RTC_DATA_ATTR int64_t  emergencySinceS = 0;         // 비상 모드에 들어간 시스템 시각(초) — 딥슬립 동안에도 RTC 타이머로 이어진다 (내부 RC 라 몇 % 어긋날 수 있음)
 RTC_DATA_ATTR bool     emergencyViaBrownout = false; // 전원이 처져 재부팅된 뒤 비상 모드로 잠들었다 (POWER_LOST 를 못 보냈을 수 있음)
+RTC_DATA_ATTR int64_t  emergencyLastIndicateMs = 0; // 마지막으로 빨강·삑을 낸 시스템 시각(ms) — 딥슬립 동안에도 RTC 타이머로 이어진다
 bool v12Present = false;
+
+#include <sys/time.h>
+// 시스템 시각(ms) — 딥슬립을 지나도 이어진다 (emergencySinceS 와 같은 시계)
+static int64_t sysNowMs() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+// 지난 표시에서 몇 ms 지났나 — 시계가 뒤로 갔으면(전원이 완전히 끊겼다 켜짐 등) 표시 차례로 본다
+static int64_t emergencySinceIndicateMs() {
+    int64_t d = sysNowMs() - emergencyLastIndicateMs;
+    return d < 0 ? (int64_t)EMERGENCY_INDICATE_MS : d;
+}
 unsigned long v12LastPoll = 0, v12LowSince = 0;
 volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
 Preferences powerStore;                             // NVS 이름공간 "power" — "batt_s" = 지금 배터리로 비상 모드에 있던 누적 초
@@ -2284,6 +2596,22 @@ void lcdBacklightOff() {
     Wire.endTransmission();
 }
 
+// 비상 잠에 들기 직전 한 번 — 1줄 = 금고 상태 + 배터리 그림, 2줄 = «OFFLINE: NO 12V» (Wi-Fi 를 끄므로 «ONLINE» 이 남지 않게).
+//   백라이트는 끈 채로 쓴다(11-27 결정 «모든 전장을 비활성화» — 전류를 늘리지 않게). LCD 는 잠든 동안에도 5V 줄에서 켜져 있어
+//   글자가 남는다(어두우면 안 보일 수 있다). 30초마다 깰 때는 LCD 를 건드리지 않는다 — 글자는 그대로 남아 있다.
+//   열림 대기·통전 중이었으면 남은 초가 멈춘 채 남지 않게 «LOCKED» 로 쓴다 — 12V 가 돌아오면 어차피 잠김으로 다시 켜진다.
+void lcdEmergencyScreen() {
+    if (!lcdOk) return;
+    lcdBlBit = 0;
+    char buf[17];
+    bool counting = currentState == STATE_OPENING_WINDOW || currentState == STATE_SOLENOID_ACTIVE;
+    const char* top = counting ? "LOCKED" : lcdStateText(buf, sizeof(buf));
+    lcdTopLine(top, true);
+    lcdLine(1, "OFFLINE: NO 12V");
+    lcdBacklightOff();
+    Serial.printf("[LCD] 비상 화면 — 1줄 «%s»+배터리 그림 · 2줄 «OFFLINE: NO 12V» (백라이트 끔)\n", top);
+}
+
 // 비상 표시 한 번 — RGB 빨강을 잠깐 켜고 부저를 짧게 한 번
 void emergencyIndicate() {
     notifyInit();
@@ -2300,7 +2628,12 @@ void emergencyIndicate() {
 // 빨강·소리를 쉬지 않고 되풀이할 수 있다 (12V 가 반쯤 처진 경우). 그때는 타이머로만 깬다
 void enterEmergencySleep(int mv) {
     digitalWrite(PIN_SOLENOID, LOW);   // 잠든 동안은 게이트 10kΩ 풀다운이 잡는다
-    esp_sleep_enable_timer_wakeup((uint64_t)EMERGENCY_WAKE_INTERVAL_S * 1000000ULL);
+    // 다음 깸 = 확인 주기(2초), 다음 표시 차례가 그보다 먼저면 그때 — 표시가 5초 간격에서 밀리지 않게
+    int64_t untilIndicate = (int64_t)EMERGENCY_INDICATE_MS - emergencySinceIndicateMs();
+    uint64_t sleepMs = EMERGENCY_CHECK_MS;
+    if (untilIndicate > 0 && untilIndicate < (int64_t)sleepMs) sleepMs = (uint64_t)untilIndicate;
+    if (sleepMs < 200) sleepMs = 200;
+    esp_sleep_enable_timer_wakeup(sleepMs * 1000ULL);
     if (mv < V12_ABSENT_MV) esp_sleep_enable_ext0_wakeup(GPIO_NUM_36, 1);
     Serial.flush();
     esp_deep_sleep_start();
@@ -2312,7 +2645,7 @@ void powerLostShutdown(int mv) {
                   mv, mv * V12_DIVIDER / 1000.0f, V12_LOSS_CONFIRM_MS, stateCode(currentState));
     solenoidOff("12V 끊김");
     notifyAllOff();
-    lcdBacklightOff();
+    lcdEmergencyScreen();   // 상태 + 배터리 그림 · «OFFLINE: NO 12V» 를 쓰고 백라이트 끔
 
     const char* result = "안 보냄 — Wi-Fi 안 붙어 있음";
     if (WiFi.status() == WL_CONNECTED) {
@@ -2332,8 +2665,8 @@ void powerLostShutdown(int mv) {
             }
         }
     }
-    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 빨강 %lu ms·소리 %lu ms 로 알리고 다시 잡니다 (임시값 · 보드 시험 안 됨 — 시험 필요)\n",
-                  result, (unsigned long)EMERGENCY_WAKE_INTERVAL_S, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
+    Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 12V 를 보고, %lu초마다 빨강 %lu ms·소리 %lu ms 로 알립니다\n",
+                  result, EMERGENCY_CHECK_MS / 1000, EMERGENCY_INDICATE_MS / 1000, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     emergencyWakes = 0;
@@ -2341,6 +2674,7 @@ void powerLostShutdown(int mv) {
     emergencyViaBrownout = false;
     emergencySinceS = (int64_t)time(nullptr);
     emergencyIndicate();
+    emergencyLastIndicateMs = sysNowMs();
     enterEmergencySleep(mv);
 }
 
@@ -2353,7 +2687,8 @@ void v12Poll() {
     if (mv >= V12_PRESENT_MV) {
         if (!v12Present) {
             v12Present = true;
-            Serial.printf("[전원] 12V 들어옴 — IO36 %d mV(입력 약 %.1fV)\n", mv, mv * V12_DIVIDER / 1000.0f);
+            Serial.printf("[전원] 12V 들어옴 — IO36 %d mV(입력 약 %.1fV) · LCD 배터리 그림 내림 · «12V RESTORED» 5초\n", mv, mv * V12_DIVIDER / 1000.0f);
+            lcdNote("12V RESTORED", 5000);
         }
         v12LowSince = 0;
         return;
@@ -2454,6 +2789,7 @@ void setup() {
     // 출력은 맨 먼저 LOW — 게이트 10kΩ 풀다운이 이미 잡고 있지만 한 번 더 (부팅 순간 솔레노이드가 열리지 않게)
     pinMode(PIN_SOLENOID, OUTPUT);
     digitalWrite(PIN_SOLENOID, LOW);
+    logInit();   // 시리얼 줄을 서버로 보낼 칸 — 이 뒤로 찍는 줄부터 담긴다
     pinMode(PIN_BUZZER, OUTPUT);
     digitalWrite(PIN_BUZZER, LOW);
     pinMode(PIN_OT, INPUT);   // 외부 10kΩ 풀업
@@ -2465,8 +2801,11 @@ void setup() {
     int bootMv = read12mv();
     if (wokeFromEmergency && bootMv < V12_PRESENT_MV) {
         emergencyWakes++;
-        emergencyIndicate();
-        enterEmergencySleep(bootMv);
+        if (emergencySinceIndicateMs() >= (int64_t)EMERGENCY_INDICATE_MS - 100) {   // 0.1초 여유 — 타이머 오차로 한 차례 건너뛰지 않게
+            emergencyIndicate();
+            emergencyLastIndicateMs = sysNowMs();
+        }
+        enterEmergencySleep(bootMv);   // 확인만 하는 깸은 빨강·삑 없이 곧바로 다시 잔다
     }
 
     // [9V 비상 모드] 전원이 처져 재부팅됐는데(브라운아웃) 12V 가 없다 — 배터리로는 Wi-Fi 를 못 켜는 것이다.
@@ -2482,9 +2821,20 @@ void setup() {
         emergencyViaBrownout = true;
         // 여기서는 빨강·삑을 내지 않고 곧바로 잔다 (2026-11-28 — 사용자 «굉음 내길래 부저 뽑고 12v 전원 꼽음»).
         //   약해진 배터리에서는 삑·빨강이 먹는 전류로 다시 처져 «재부팅 → 삑 → 재부팅» 이 1초에 몇 번씩 되풀이돼 굉음이 났고,
-        //   비상 잠에도 못 들어 12V 가 돌아와도 POWER_RESTORED 가 안 나갔다(16:20~16:24 서버 기록). 표시는 30초 뒤
-        //   깨어날 때(위 wokeFromEmergency 길)에 한다 — 그때 또 처지면 이 길로 와서 소리 없이 다시 잔다(에이전트 판단).
-        Serial.println("[전원] 처져서 재부팅됨 — 표시 없이 바로 비상 잠 (표시는 다음 깨어날 때)");
+        //   비상 잠에도 못 들어 12V 가 돌아와도 POWER_RESTORED 가 안 나갔다(16:20~16:24 서버 기록). 표시는 다음 표시 차례
+        //   (EMERGENCY_INDICATE_MS 뒤, 위 wokeFromEmergency 길)에 한다 — 그때 또 처지면 이 길로 와서 소리 없이 다시 자고, 표시 차례가
+        //   다시 그만큼 밀린다(삑 때문에 처지는 배터리에서 2초마다 «재부팅 → 삑» 을 되풀이하지 않게 — 에이전트 판단).
+        emergencyLastIndicateMs = sysNowMs();
+        Serial.println("[전원] 처져서 재부팅됨 — 표시 없이 바로 비상 잠 (표시는 다음 표시 차례)");
+        // LCD 비상 화면만은 여기서 쓴다 (2026-11-28 — 9V 시험 두 번이 다 이 길이었다). 백라이트를 끈 채 I2C 로 몇 바이트 쓰는 것이라
+        //   삑·빨강보다 전류가 훨씬 작다고 본다(에이전트 판단 — 재지 않음). 재부팅으로 상태가 사라졌으니 평소 부팅과 같은 규칙으로 쓴다:
+        //   저장된 강제 개방 경보가 있으면 경보, 없으면 잠김.
+        lcdBlBit = 0;
+        lcdInit();
+        alarmStore.begin("safe", true);
+        currentState = alarmStore.getBool("alarm", false) ? STATE_FORCED_ENTRY : STATE_LOCKED;
+        alarmStore.end();
+        lcdEmergencyScreen();
         enterEmergencySleep(bootMv);
     }
 
@@ -2551,8 +2901,8 @@ void setup() {
     v12Present = bootMv >= V12_PRESENT_MV;
     Serial.printf("[전원] 처음 12V 감지 — IO36 %d mV(입력 약 %.1fV) · %s\n", bootMv, bootMv * V12_DIVIDER / 1000.0f,
                   v12Present ? "12V 있음" : "12V 없음 (솔레노이드는 움직이지 않음 · 12V 가 들어온 뒤 끊겨야 비상 모드)");
-    Serial.printf("[전원] 9V 비상 표시 = %lu초마다 깨어나 빨강 %lu ms·소리 %lu ms (임시값 · 보드 시험 안 됨 — 시험 필요)\n",
-                  (unsigned long)EMERGENCY_WAKE_INTERVAL_S, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
+    Serial.printf("[전원] 9V 비상 = %lu초마다 깨어나 12V 확인 · %lu초마다 빨강 %lu ms·소리 %lu ms\n",
+                  EMERGENCY_CHECK_MS / 1000, EMERGENCY_INDICATE_MS / 1000, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
     if (powerRestored) {
         uint32_t battS = battUsedS() + (uint32_t)sleptS;   // 이번 비상 시간을 배터리 누적에 더한다 (여기서 한 번만 쓴다)
         battStore(battS);
@@ -2565,6 +2915,7 @@ void setup() {
 
     // [LCD] 없거나 I2C 가 붙잡혀 있어도 부팅은 그대로 (표시만 꺼짐)
     lcdInit();
+    if (powerRestored) lcdLine(0, "12V RESTORED");   // 켜자마자 — Wi-Fi 연결(최대 10초)을 기다리지 않고 (끝에 2줄에도 5초 더 띄운다)
 
     // [부저·RGB] LEDC 채널 잡기 — 둘 다 끈 채로 시작
     notifyInit();
@@ -2598,6 +2949,7 @@ void setup() {
     }
 
     lcdRefresh();   // 부팅 안내를 지우고 지금 상태로
+    if (powerRestored) lcdNote("12V RESTORED", 5000);   // 비상 모드에서 12V 가 돌아와 켜졌다 (디스코드에는 «금고 전원 돌아옴» 카드가 따로 간다)
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
     while (Serial.available() > 0) {
@@ -2619,6 +2971,7 @@ void loop() {
         mqttNeedSync = false;
         flushPendingAndSync();
     }
+    logPump();   // 0-2. 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
 
     // 0-2. Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
     //      처음 붙는 순간 네트워크 기능 시작
@@ -2699,10 +3052,48 @@ void loop() {
             break;
 
         case STATE_OPEN:
-            // 솔레노이드가 켜진 사이에 다시 닫혀 그 바뀜을 못 봤으면 여기서 닫는 중으로 (뚜껑 스위치 — 실측 전 코드)
-            if (lidStable == 0 && lidClosedSince != 0) {
-                changeState(STATE_CLOSING, "SWITCH_PRESSED");
-                break;
+            // 닫는 중으로 가는 길은 «걸쇠 체결» 하나다 — 혀가 눌렸다 펴짐 (구조안 «닫힘 판정» ① · 사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에
+            //   스위치가 눌림이 일정 시간 되면 잠김처리»). 그 뒤 스위치 3초는 CLOSING 이 본다. 스위치만 눌려서는 안 넘어간다(손으로 눌러 잠그지 않게).
+            //   같은 규칙 안에서 실물로 본 두 경우도 체결로 친다 (사용자 2026-11-28 «그렇게 하고» — 안은 에이전트):
+            //   · 솔레노이드가 켜진 4초 안에 다시 닫음 — 혀가 들어간 채 닫혀 받이를 타지 않는다. 열림이 된 순간(통전이 끝난 순간) 스위치가 눌려 있었고
+            //     그 뒤 한 번도 안 풀린 채 혀가 나와 있으면(받이 구멍에 들어감) 체결 (LATCH_AT_CUTOFF). 뚜껑이 열린 채면 스위치가 풀려 있어 치지 않는다.
+            //   · 잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾(13:33) — 혀가 LATCH_HELD_MS 넘게 눌린 채이고 스위치도 눌려 있으면 체결 (LATCH_HELD).
+            {
+                static unsigned long latchOpenAt = 0;     // 이번 열림이 시작된 시각 — 바뀌면 처음부터
+                static uint8_t latchStage = 0;            // 0 = 혀 나옴을 기다림 · 1 = 나옴 봄, 눌림을 기다림 · 2 = 눌림 봄, 펴짐을 기다림
+                static unsigned long latchInSince = 0;    // 혀가 눌린 채 이어진 시작 시각 (0 = 지금 나와 있음)
+                static bool closedAtCutoff = false;       // 열림이 된 순간 스위치가 눌려 있었고 그 뒤 한 번도 안 풀림
+                if (latchOpenAt != stateTimer) {
+                    latchOpenAt = stateTimer;
+                    latchStage = 0;
+                    latchInSince = 0;
+                    closedAtCutoff = (lidStable == 0);
+                }
+                if (lidStable == 1) closedAtCutoff = false;
+                if (now - stateTimer >= LATCH_SETTLE_MS) {
+                    if (otStable == 1) {
+                        if (latchInSince == 0) latchInSince = now;
+                    } else {
+                        latchInSince = 0;
+                    }
+                    const char* why = NULL;
+                    if (latchStage == 0 && otStable == 0) {
+                        if (closedAtCutoff) why = "LATCH_AT_CUTOFF";
+                        else latchStage = 1;
+                    } else if (latchStage == 1 && otStable == 1) {
+                        latchStage = 2;
+                    } else if (latchStage == 2 && otStable == 0) {
+                        why = "LATCH_ENGAGED";
+                    }
+                    if (!why && latchInSince != 0 && now - latchInSince >= LATCH_HELD_MS && lidStable == 0) why = "LATCH_HELD";
+                    if (why) {
+                        Serial.printf("[걸쇠] 체결 (%s · 스위치 %s) — 닫는 중으로 갑니다. 스위치가 %lu초 이어서 눌리면 잠기고, %lu초 안에 안 되면 덜 닫힘\n",
+                                      why, lidStable == 0 ? "눌림" : "풀림", CLOSE_HOLD_MS / 1000, AJAR_AFTER_MS / 1000);
+                        if (lidStable == 0) lidClosedSince = now;   // 3초는 닫는 중에 들어선 때부터 센다 (구조안 «닫힘 판정» ② — 에이전트 판단)
+                        changeState(STATE_CLOSING, why);
+                        break;
+                    }
+                }
             }
             // ⚠ 임시: 걸쇠 «나옴 → 들어감 → 나옴» 이면 잠김 (TEMP_LOCK_NO_LID 절 ②)
             if (TEMP_LOCK_NO_LID) {
@@ -2879,6 +3270,7 @@ void setupOTA() {
             solenoidOff("OTA 시작");
             notifyAllOff();
             Serial.println("\n[OTA] 무선 펌웨어 업로드 시작");
+            logPaused = true;   // 진행률 줄은 서버로 안 보낸다 (실패하면 onError 가 푼다)
             lcdNote("OTA UPDATING...", 120000);
         })
         .onEnd([]() {
@@ -2888,6 +3280,7 @@ void setupOTA() {
             Serial.printf("[OTA] 진행률: %u%%\r", (progress / (total / 100)));
         })
         .onError([](ota_error_t error) {
+            logPaused = false;
             Serial.printf("[OTA] 오류 발생[%u]\n", error);
         });
 
@@ -3192,6 +3585,35 @@ void publishEvent(const char* eventType, const char* detail) {
     if (!sendEventJson(buffer)) {
         queuePendingEvent(buffer);
     }
+}
+
+// 시리얼 기록 한 줄을 서버로 — QoS 0 (못 가면 그만이다. 진짜 사건은 위 publishEvent 가 따로 지킨다)
+static uint32_t logSeq = 0;
+static void logSend(const char* line) {
+    JsonDocument doc;
+    doc["device"] = DEVICE_DSN;
+    doc["state"] = "LOG";
+    doc["detail"] = line;
+    doc["uptime"] = millis() / 1000;
+    doc["seq"] = ++logSeq;   // 받는 쪽이 빠진 줄을 알게 (부팅마다 1부터)
+    char buf[LOG_LINE_MAX + 160];
+    serializeJson(doc, buf, sizeof(buf));
+    esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, buf, 0, 0, 0);
+}
+
+// loop() 에서 — 서버에 붙어 있을 때만, 한 번에 LOG_PUMP_BATCH 줄까지. 이 함수는 시리얼에 아무것도 찍지 않는다(찍으면 다시 담긴다)
+static uint32_t logDropReported = 0;
+void logPump() {
+    if (logQueue == NULL || !mqttConnected || mqttClient == NULL) return;
+    uint32_t dropped = logDropped;
+    if (dropped != logDropReported) {
+        char m[80];
+        snprintf(m, sizeof(m), "[기록] 담는 칸이 차서 시리얼 줄 %lu개를 못 보냈습니다", (unsigned long)(dropped - logDropReported));
+        logSend(m);
+        logDropReported = dropped;
+    }
+    LogLine ln;
+    for (int i = 0; i < LOG_PUMP_BATCH && xQueueReceive(logQueue, &ln, 0) == pdTRUE; i++) logSend(ln.s);
 }
 
 // (재)접속 직후 loop() 에서 한 번: 밀린 이벤트를 순서대로 보내고, 현재 상태를 한 번 더 알린다
