@@ -24,6 +24,8 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
 - 지문 틀린 횟수: FP_LOCKOUT(5·10회째)·FP_SEALED(15회째)는 경고 카드, FP_UNSEALED(키패드·디스코드로 열어 풀림)는 기록 카드.
   FP_NOMATCH 는 매번 오지만 기록만 한다 (구조안 «지문 실패» — 지문은 보조 인증이라 5회마다 알린다).
 - POWER_LOST(12V 끊김)·POWER_RESTORED(12V 돌아옴)는 금고 상태가 아니라 «일어난 일» 이다 — 금고 상태를 덮어쓰지 않는다.
+- LOG(2026-11-28): 금고 시리얼 출력 한 줄. 금고 상태로 읽지 않고, 카드도 없이 DEVICE_LOG(EVENT_LOG 옆 safe-serial.jsonl, 2MB × 5 회전)에만
+  적는다 — USB 없이 펌웨어 기록을 보려는 것(사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐»). 표준 출력에도 안 찍는다.
 - 경보(강제 개방·덜 닫힘·60초 넘은 끊김)와 끊김 해소는 디스코드로 보낸다.
   두 노드의 리스너가 둘 다 같은 사건을 받으므로, «금고가 붙어 있는 브로커가 자기 노드 브로커일 때만» 보낸다
   — 금고는 한 번에 한 브로커에만 붙으니 경보는 한 건만 간다. 같은 금고 경보는 ALERT_COOLDOWN_SEC 안에 한 번.
@@ -188,6 +190,15 @@ _jsonl.propagate = False
 _handler = RotatingFileHandler(EVENT_LOG, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8")
 _handler.setFormatter(logging.Formatter("%(message)s"))
 _jsonl.addHandler(_handler)
+
+# 금고 시리얼 기록(LOG) — 사건 기록과 섞지 않게 따로
+DEVICE_LOG = os.path.join(os.path.dirname(EVENT_LOG), "safe-serial.jsonl")
+_serial_log = logging.getLogger("uplink.serial")
+_serial_log.setLevel(logging.INFO)
+_serial_log.propagate = False
+_serial_handler = RotatingFileHandler(DEVICE_LOG, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8")
+_serial_handler.setFormatter(logging.Formatter("%(message)s"))
+_serial_log.addHandler(_serial_handler)
 
 
 def now_kst():
@@ -1073,7 +1084,18 @@ def _power_back_timeout(device, d):
                          args=(build_card("RECOVERED", device, d.active_broker, gap_sec=gap), device, "RECOVERED")).start()
 
 
+def on_device_log(broker, payload):
+    """금고 시리얼 한 줄(LOG) — 파일에만. 금고 상태·실시간 판정·카드에는 아무 영향이 없다."""
+    _serial_log.info(json.dumps({"time": now_kst().isoformat(timespec="seconds"), "node": NODE_NAME, "broker": broker,
+                                 "device": payload.get("device", "?"), "uptime": payload.get("uptime"),
+                                 "seq": payload.get("seq"), "line": str(payload.get("detail", ""))[:600]},
+                                ensure_ascii=False))
+
+
 def on_event(broker, payload, raw, retained):
+    if payload.get("state") == "LOG":   # 금고 시리얼 기록 — 사건이 아니다 (맨 앞에서 거른다)
+        on_device_log(broker, payload)
+        return
     device = payload.get("device", "?")
     state = payload.get("state", "?")
     detail = payload.get("detail", "")
