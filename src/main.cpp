@@ -382,9 +382,15 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   «걸쇠가 걸렸다» 를 OT 로 보는 것(구조안 «닫힘 판정» 의 체결 감지) — 둘 다 실물 확인 뒤.
 // ⚠ 임시 — 뚜껑 스위치가 닫힌 뚜껑에 눌리지 않아 «달려 있지 않은 것» 으로 치는 동안 true (설명은 6-1 «임시 잠금» 절).
 //   여기서 정의하는 것은 뚜껑 처리(lidPoll)가 그 절보다 앞에 있어서다. 스위치를 제자리에 달면 false 로 바꾼다.
-const bool TEMP_LOCK_NO_LID = true;
+//   → false (2026-11-28 14:53, 사용자 «높이문제가 있긴 한데 덛대면 되는거 확인 했으니까 스위치가 해제 되고 나서 금고가 열리는 방식으로
+//     해야 할것 같아 … 계획대로 구성 한거대로 되게 해줘»). 스위치를 덧대 닫힌 뚜껑에 눌리는 것을 확인했다(14:44~14:48 원본 값 lid 0).
+//     이제 인증 → 15초 열림 대기 → 뚜껑을 당겨 스위치가 풀리면 솔레노이드 → 열림 → 스위치 3초 눌림이면 잠김, 잠김 중 풀리면 강제 개방.
+const bool TEMP_LOCK_NO_LID = false;
 void tempPullNow(const char* via);            // 6-1 — 인증되면 곧바로 당긴 것으로 친다 (TEMP_LOCK_NO_LID 일 때만)
-const unsigned long LID_DEBOUNCE_MS = 30;     // 임시값 — 시험 스케치·OT 와 같은 흔들림 거르기 (실측 전)
+// 흔들림 거르기 — 2026-11-28 30ms → 200ms (사용자 «지금 꽉닫혔고 지글링 떄문아님?» · «그렇게 하고 테스트 해볼꼐»).
+//   닫는 중 스위치가 한 번만 풀려도 3초를 다시 세는데, 잠금고리를 걸 때의 떨림이 30ms 로는 «풀림» 으로 잡혀 14:39·14:40 에
+//   «덜 닫힘» 이 났다(서버 기록 — 떨림 횟수는 못 셌다). 당김·강제 개방 감지가 0.2초 늦어지는 것은 쓰는 데 차이가 없다(에이전트 판단).
+const unsigned long LID_DEBOUNCE_MS = 200;
 const unsigned long AJAR_AFTER_MS   = 15000;  // 구조안 «15초의 역할» (사용자 2026-11-14 결정)
 int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
 unsigned long lidRawSince = 0;
@@ -1681,8 +1687,9 @@ static void pinSetupSubmit() {
 }
 
 // ⚠ 임시 1234# (2026-11-28, 사용자 «그럼 1234# 만 순서대로 눌리면 열리는걸 임시로 넣어줘봐 정상적으로 열린걸로 판정되게 해서»)
-//   잠김 상태에서 1234# → 비번이 맞은 것으로 치고(KEYPAD_VERIFIED) 곧바로 뚜껑을 당긴 것으로 쳐서(시리얼 'o' 와 같다) 솔레노이드 2.5초 → 열림.
-//   뚜껑 스위치를 금고에 달기 전에 솔레노이드를 키패드로 시험하려는 것이다. 등록된 비번이 없어도 받는다.
+//   잠김 상태에서 1234# → 비번이 맞은 것으로 친다(KEYPAD_VERIFIED). 등록된 비번이 없어도 받는다.
+//   처음(04:38)에는 곧바로 뚜껑을 당긴 것으로 쳐서 솔레노이드를 켰다 — 뚜껑 스위치가 안 눌리던 때 솔레노이드를 시험하려던 것.
+//   14:53 부터는 그 뒤를 계획대로 한다(15초 안에 뚜껑을 당기면 열림 — pinSubmit 의 tempPullNow 는 TEMP_LOCK_NO_LID 일 때만 돈다).
 //   열린 뒤 다시 잠그는 길은 아래 TEMP_LOCK_NO_LID 두 가지와, 뚜껑 스위치를 뗐다가 3초 눌러 두기(시리얼이면 'c')다.
 //   ⚠ 누구나 아는 값이라 그대로 두면 아무나 연다 — 시험이 끝나면 TEMP_PIN_1234 를 false 로 바꾸거나 이 블록을 지운다.
 const bool TEMP_PIN_1234 = true;
@@ -1728,14 +1735,14 @@ static bool tempPin1234Typed() {
 
 static void pinSubmit() {
     if (tempPin1234Typed()) {
+        // 2026-11-28 14:53 부터 비번이 맞은 것으로 치는 데까지만 한다 — 그 뒤는 다른 인증과 같이 계획대로(15초 안에 뚜껑을 당기면 열림).
+        //   (사용자 «… 계획대로 구성 한거대로 되게 해줘». 그 전에는 뚜껑 스위치가 안 눌려 곧바로 솔레노이드를 켰다.)
         keyBufClear();
-        Serial.println("[키패드] ⚠ 임시 1234# — 비번이 맞은 것으로 치고, 뚜껑을 당긴 것으로 쳐서 솔레노이드를 켭니다 (TEMP_PIN_1234 — 시험 뒤 끌 것)");
-        lcdNote("TEMP 1234 OPEN");
+        Serial.println("[키패드] ⚠ 임시 1234# — 비번이 맞은 것으로 칩니다. 15초 안에 뚜껑을 당기면 열립니다 (TEMP_PIN_1234 — 시험 뒤 끌 것)");
+        lcdNote("TEMP 1234 OK");
         notifyOk();
         changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
-        lidClosedSince = 0;
-        solenoidOn();   // 솔레노이드 2.5초 통전 (끄는 것은 loop() 의 상태 머신 · 안전 상한)
-        changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+        tempPullNow("임시 1234");   // TEMP_LOCK_NO_LID 를 다시 켜면 예전처럼 곧바로 솔레노이드
         return;
     }
     unsigned long ms = 0;
