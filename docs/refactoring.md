@@ -40,16 +40,22 @@
 
 | 파일 | 맡는 것 | 상태 |
 |---|---|---|
-| `include/pins.h` | 핀 번호 | 옮김 (보드 확인 전) |
-| `include/config.h` | 여러 곳이 같이 쓰는 시간 상수. 문서 검사기가 여기서 읽습니다 | 옮김 (보드 확인 전) |
-| `include/fsm.h` | 상태 이름과 공용 선언 | 옮김 (보드 확인 전) |
-| `include/log_serial.h` · `src/log_serial.cpp` | 시리얼 출력을 서버 기록으로 | 옮김 (보드 확인 전) |
-| `solenoid` | 솔레노이드 구동, 5초 안전 상한, 걸쇠 신호(OT) 읽기 | 계획 (이슈) |
-| `door_sensor` | 뚜껑 스위치 읽기, 흔들림 거르기, 떨림 기록 | 계획 (이슈) |
-| `notify` | 부저와 RGB (소리표, 색, 깜빡임) | 계획 (이슈) |
-| `net` | Wi-Fi, OTA, 시간 맞추기, MQTT, 사건·기록 보내기 | 계획 (통신 태스크와 함께) |
-| `lcd` · `fingerprint` · `keypad` · `power` · `security` | LCD, 지문, 키패드, 12V·9V 비상, 명령 검증 | 계획 |
-| `src/main.cpp` | `setup()` 순서, `loop()` 순서, 상태 머신 판정 | 남김 |
+| `include/pins.h` | 핀 번호 | 옮김 |
+| `include/config.h` | 여러 곳이 같이 쓰는 시간 상수와 임시 스위치(`TEMP_LOCK_NO_LID`). 문서 검사기가 여기서 읽습니다 | 옮김 |
+| `include/fsm.h` | 상태 이름과 공용 선언 | 옮김 |
+| `include/log_serial.h` · `src/log_serial.cpp` | 시리얼 출력을 서버 기록으로 | 옮김 |
+| `src/lcd.cpp` | LCD 표시(상태 줄, 안내, 비상 화면) | 옮김 |
+| `src/security.cpp` | 논스 중복 검사, HMAC 서명 검증. 명령을 실행하는 쪽(열기·잠그기)은 판정이라 `main.cpp` 에 남김 | 옮김 |
+| `src/fingerprint.cpp` | 지문 등록·인식·제한·통계 | 옮김 |
+| `src/keypad.cpp` | 키패드 훑기, 비밀번호, 관리자 메뉴 | 옮김 |
+| (통신 태스크) | Wi-Fi, OTA, 시간 맞추기, MQTT, 사건·기록 보내기를 `netTask` 로 따로 돌림. 코드는 아직 `main.cpp` | 태스크로 나눔 |
+| `solenoid` | 솔레노이드 구동, 5초 안전 상한, 걸쇠 신호(OT) 읽기 | 이슈 #2 |
+| `door_sensor` | 뚜껑 스위치 읽기, 흔들림 거르기, 떨림 기록 | 이슈 #3 |
+| `notify` | 부저와 RGB (소리표, 색, 깜빡임). 다른 모듈이 부를 함수는 `include/notify.h` 에 먼저 선언해 둠 | 이슈 #4 |
+| `power` · `net` | 12V·9V 비상, 통신 코드 | 뒤로 미룸 — 부저+RGB 와 MQTT 내부를 직접 써서, 세 이슈 모듈이 생긴 뒤 그 함수를 써서 뗀다 |
+| `src/main.cpp` | `setup()` 순서, `loop()` 순서, 상태 머신 판정, 명령 실행 | 남김 |
+
+모든 «옮김» 은 빌드 경고 0 과 문서 검사 10개 통과까지 확인했고, 보드 확인은 아직입니다(2026-11-29 새벽 — 맥이 핫스팟에서 떨어져 무선 업로드를 못 함). 보드에서 확인하면 이 문장을 지웁니다.
 
 ## 모듈을 만들 때 지킬 것
 

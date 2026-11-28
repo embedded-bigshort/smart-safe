@@ -33,6 +33,10 @@ void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
 // ==========================================
 // 핀 번호 = include/pins.h (원본은 볼트 구조안 «핀 배정» 표)
 
+// ▶ 이슈 #2 — 이 묶음(솔레노이드 구동 · 5초 안전 상한 · 걸쇠 신호 OT 읽기: solenoidOn/Off/Guard · otPoll 과 그 값들)을
+//   include/solenoid.h · src/solenoid.cpp 로 옮긴다. 동작은 바꾸지 않고 줄만 옮긴다.
+//   다른 파일이 쓰는 것(solenoidOn · solenoidOff · solenoidGuard · otPoll · otStable · solenoidOnAt)만 헤더에 내놓고 나머지는 static.
+//   keypad.cpp 의 «void solenoidOn();» 선언은 solenoid.h 를 include 하는 것으로 바꾼다. 규칙 = docs/refactoring.md
 // ---------- 솔레노이드 구동 (Q1) ----------
 // 상태 머신이 SOLENOID_PULSE_MS 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
 const unsigned long SOLENOID_MAX_ON_MS = 5000;  // 판매처 표기 통전 한도 10초 안쪽 (에이전트 판단)
@@ -315,6 +319,10 @@ const char* stateCode(SafeState s);
 uint32_t battUsedS();     // 6-2 — 지금 배터리로 비상 모드에 있던 누적 초 (NVS)
 void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 
+// ▶ 이슈 #3 — 뚜껑 스위치 «읽기»(lidInit · lidPoll 의 읽기 · 흔들림 거르기 · 열림 대기 떨림 기록)를 include/door_sensor.h · src/door_sensor.cpp 로.
+//   lidPoll 안의 판정(열림 대기면 솔레노이드 · 잠김 중이면 강제 개방 · 경보·덜 닫힘에서 닫히면 닫는 중)은 main.cpp 에 남기고,
+//   모듈은 «눌림/풀림이 확정됐다» 는 사건만 돌려주게 나눈다 (예: int doorPoll() — 바뀌었으면 0·1, 아니면 -1).
+//   lidStable · lidClosedSince 를 쓰는 곳이 여럿이라 읽기 함수로 바꿀지 extern 으로 둘지 정해서 PR 에 적는다. 규칙 = docs/refactoring.md
 // ---------- 뚜껑 스위치 (IO34) ----------
 // ⚠ 실측 전 코드 (2026-11-28) — 스위치를 금고에 달기 전에 만들어, 실물로 뚜껑을 여닫아 보지 않았다. 조립 뒤 시험하고 고칠 수 있다
 //   (사용자 2026-11-28 «일단 넣어두고 주석에 설치 되지 않은상태로 코드가 만들어져 실측이 되지 않았다 실측후에 이코드의 수정이 필요할수 있다 뭐 그런식으로 넣어두면 될듯?»).
@@ -439,6 +447,9 @@ void lidPoll() {
 // ==========================================
 // 5-2. 부저 · RGB 상태 알림
 // ==========================================
+// ▶ 이슈 #4 — 이 절 전체(소리표 · 색 · notify* · notifyTick · 네트워크 끊김 표시)를 src/notify.cpp 로. 선언은 include/notify.h 에 이미 있다.
+//   6-2 의 emergencyIndicate 가 쓰는 buzzOff · rgbWrite 는 notify 쪽에 «비상 표시 한 번» 함수를 두고 그걸 부르게 바꾼다.
+//   색을 고를 때 쓰는 currentState(fsm.h) · keypadSetupMode(keypad.h) · mqttConnected(extern)는 읽기만 한다. 규칙 = docs/refactoring.md
 // 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임).
 // 부저(9055)는 소리판을 PWM 으로 흔드는 수동 부저라 ledcWriteTone(채널, Hz) 한 줄로 음 높이를 바꾼다 (코어 3.20017 은 부를 때마다
 // 6번 채널의 타이머 3 을 그 주파수·50% 로 다시 잡는다). 같은 회로에서 시험 스케치 v2.4 가 1047~2093Hz 음계를 냈고(2026-11-24),
