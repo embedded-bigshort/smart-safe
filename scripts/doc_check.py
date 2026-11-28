@@ -55,17 +55,17 @@ SERVER_DIFF_OK = {
 # 문서 숫자 ↔ 코드 상수 (문서 정규식의 숫자 × 배수 = 코드 숫자)
 CONSTANTS = [
     ("README.md", r"1순위가 ([\d.]+)초 안에", "worker/src/index.js", r"PRIMARY_TIMEOUT_MS = (\d+)", 1000),
-    ("README.md", r"열림 유예 ([\d.]+)초", "src/main.cpp", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
-    ("README.md", r"\(([\d.]+)초 열림 유예\)", "src/main.cpp", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
-    ("README.md", r"솔레노이드 ([\d.]+)초", "src/main.cpp", r"SOLENOID_PULSE_MS = (\d+)", 1000),
-    ("README.md", r"닫힘 확인 ([\d.]+)초", "src/main.cpp", r"CLOSE_HOLD_MS = (\d+)", 1000),
-    ("README.md", r"([\d.]+)초 뒤 잠김", "src/main.cpp", r"CLOSE_HOLD_MS = (\d+)", 1000),
+    ("README.md", r"열림 유예 ([\d.]+)초", "include/config.h", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
+    ("README.md", r"\(([\d.]+)초 열림 유예\)", "include/config.h", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
+    ("README.md", r"솔레노이드 ([\d.]+)초", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
+    ("README.md", r"닫힘 확인 ([\d.]+)초", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
+    ("README.md", r"([\d.]+)초 뒤 잠김", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
     ("README.md", r"시각\(([\d.]+)초\)", "src/main.cpp", r"if \(diff > (\d+)\)", 1),
     ("README.md", r"OFFLINE\(LWT\)을 받으면 ([\d.]+)초", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("README.md", r"([\d.]+)초 넘은 끊김", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
-    ("docs/esp32-development.md", r"\(([\d.]+)초 카운트다운", "src/main.cpp", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
-    ("docs/esp32-development.md", r"솔레노이드 ([\d.]+)초 통전", "src/main.cpp", r"SOLENOID_PULSE_MS = (\d+)", 1000),
-    ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "src/main.cpp", r"CLOSE_HOLD_MS = (\d+)", 1000),
+    ("docs/esp32-development.md", r"\(([\d.]+)초 카운트다운", "include/config.h", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
+    ("docs/esp32-development.md", r"솔레노이드 ([\d.]+)초 통전", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
+    ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
 ]
 
 ENV_EXAMPLES = ["worker/.env.example", "rpi/.env.example", "cloud/.env.example", "src/.env.example"]
