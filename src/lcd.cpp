@@ -108,7 +108,7 @@ static const char* lcdStateText(char* buf, size_t len) {
         }
         case STATE_OPEN:            return "OPEN";
         case STATE_CLOSING:         return "CLOSING";
-        case STATE_AJAR_WARNING:    return "LID NOT CLOSED";
+        case STATE_AJAR_WARNING:    return "HOOK THE CLASP";   // 덜 닫힘 — 잠금고리를 거세요 (2026-11-29 사용자가 고름, 예전 "LID NOT CLOSED")
         case STATE_FORCED_ENTRY:    return "!! ALARM !!";
     }
     return "?";

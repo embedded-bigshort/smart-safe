@@ -332,11 +332,15 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 // 동작:
 //   - 열림 대기(OPENING_WINDOW) 중 닫힘→열림 = 사용자가 뚜껑을 당김 → 솔레노이드 + SOLENOID_ACTIVE("DOOR_PULLED") (시리얼 'o' 와 같다)
 //   - 잠김(LOCKED) 중 닫힘→열림 = 강제 개방 → FORCED_ENTRY("ILLEGAL_OPEN_ATTEMPT")
+//     — 단 사람이 닫아 잠근 지 LOCK_SETTLE_MS(15초) 안이면 덜 닫힘 → AJAR_WARNING("LIFTED_AFTER_LOCK") (lidLiftedWhileLocked)
 //   - 열림(OPEN) → 닫는 중(CLOSING)은 스위치가 아니라 «걸쇠 체결» 로만 간다 — 혀가 눌렸다 펴짐 (loop STATE_OPEN ·
 //     사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에 스위치가 눌림이 일정 시간 되면 잠김처리»). 스위치만 눌려서는 닫는 중으로 안 간다.
-//   - 경보·덜 닫힘 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제·덜 닫힘 복귀는 지금까지와 같다)
-//   - CLOSING 에서 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED"). 15초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
-//     — 15초는 닫힘이 끝내 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
+//   - 경보 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제는 지금까지와 같다)
+//   - CLOSING 에서 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED"). 5초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
+//     — 닫힘이 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
+//   - 덜 닫힘(AJAR_WARNING)에서도 3초 이어서 눌리면 곧바로 LOCKED("CLOSED_CONFIRMED") — 닫는 중으로 되돌아가지 않는다(loop STATE_AJAR_WARNING).
+//     (2026-11-30 바꿈 — 예전엔 «눌리는 순간» 에 CLOSING 으로 갔는데, 판정이 5초로 짧아지면 닫는 중 4초째에 눌려 덜 닫힘으로 넘어간 뒤
+//      계속 눌려 있으면 «눌리는 순간» 이 다시 오지 않아 덜 닫힘에 갇히고, 떨림마다 덜 닫힘 ↔ 닫는 중 카드가 오갈 수 있어서. 에이전트 판단)
 //   - 부팅 때는 읽기만 하고 동작하지 않는다(바뀔 때만 동작). 스위치를 안 단 보드는 늘 1 이라 아무 일도 안 일어난다.
 //   - 시리얼 o·c 흉내는 그대로 쓴다 — 'c' 는 «눌린 것으로 친다»(lidClosedSince), 'o' 는 그 표시를 지운다. 스위치 없이 FSM 을 볼 때.
 // 아직 안 한 것: 9V 비상 잠 중 뚜껑 열림으로 깨우기(열림이 1 이라 12V 돌아옴 IO36 과 함께 ext1 ANY_HIGH 로 묶을 수 있다 — ext0 는 하나뿐) — 실물 확인 뒤.
@@ -360,7 +364,21 @@ void tempPullNow(const char* via);            // 6-1 — 인증되면 곧바로 
 //   닫는 중 스위치가 한 번만 풀려도 3초를 다시 세는데, 잠금고리를 걸 때의 떨림이 30ms 로는 «풀림» 으로 잡혀 14:39·14:40 에
 //   «덜 닫힘» 이 났다(서버 기록 — 떨림 횟수는 못 셌다). 당김·강제 개방 감지가 0.2초 늦어지는 것은 쓰는 데 차이가 없다(에이전트 판단).
 const unsigned long LID_DEBOUNCE_MS = 200;
-const unsigned long AJAR_AFTER_MS   = 15000;  // 덜 닫힘 마감 (사용자 2026-11-14 결정) — 걸쇠가 체결된 때(CLOSING 에 들어선 때)부터 센다
+// 덜 닫힘 마감 — 걸쇠가 체결된 때(CLOSING 에 들어선 때)부터 센다. 15초 → 5초 (2026-11-29, 사용자 «15초는 너무 긴것 같은데
+//   한 5초 뒤부터는 덜닫힘으로 판정해서 알림음이랑 lcd 문구가 떠야 할것 같은데?» · 기준 시점은 사용자가 고른 «걸쇠 체결부터»).
+//   닫힘 3초가 차야 잠기니 여유는 2초다. 11-29 10:49 뒤 닫는 10번은 모두 체결 1초 안에 눌려 3초에 잠겼다(서버 기록 실측).
+const unsigned long AJAR_AFTER_MS   = 5000;
+// 잠근 뒤 «자리 잡는 시간» — 사람이 닫아 잠근(CLOSED_CONFIRMED) 뒤 이 시간 안에 뚜껑이 들리면 강제 개방이 아니라 덜 닫힘으로 본다.
+//   LCD 는 3초에 «LOCKED» 로 바뀌고, 그 뒤 15초 동안만 «다시 들릴 수 있다» 고 보고 판정한다 (2026-11-29, 사용자 «lcd 는 3초 를 기점으로
+//   잠김으로 바뀌지만 백엔드에서 15초 간은 다시 열릴가능성을 두고 판정해서 화면도 바꾸고 불빛이랑 부저를 울리는 걸 해두는게 낫지 않을까 …
+//   사람이 닫고 1초만에 침입이 발생한다는 상황자체가 말이 안되는데» — 값은 사용자 안, 원리 대조와 실측은 아래).
+//   원리 = 경보 패널 표준(ANSI/SIA CP-01)의 «출구 지연»(켠 뒤 45~255초 동안 문 열림을 침입으로 안 봄) · «출구 오류»(그 사이 문이 안 닫히면
+//   경보가 아니라 사용자 실수로 따로 알림) · «최근 잠금»(켠 지 2분 안의 경보에 표시를 붙임). 표준의 45초는 사람이 건물 밖으로 걸어
+//   나가는 시간이라 금고 앞에 선 이 경우보다 길다. 실측: 사람이 닫아 잠근 직후 «강제 개방» 은 3번(11-28 17:05 · 20:49 · 11-29 22:27)이고
+//   잠근 지 1·4·1초였다 — 모두 잠금고리를 안 건 채 손으로 눌러 3초가 찬 뒤 손을 뗀 경우. 15초는 그 최댓값의 3배 넘는 여유다.
+//   자동 잠금(열림 유예 15초 지남)·원격 잠금·재부팅 뒤 잠김에는 적용하지 않는다 — 사람이 막 닫은 경우가 아니다.
+const unsigned long LOCK_SETTLE_MS  = 15000;
+unsigned long lockSettleFrom = 0;             // 사람이 닫아 잠근 시각 (0 = 자리 잡는 시간 아님 — 들리면 곧바로 강제 개방)
 // 걸쇠 체결 (loop STATE_OPEN) — 값은 임시 ⑤⑥ 에서 보드로 본 것 그대로 (에이전트 판단)
 const unsigned long LATCH_SETTLE_MS = 300;    // 열림이 된 뒤 걸쇠 신호를 안 보는 시간 — 솔레노이드를 끈 직후 혀가 튀어나오는 것을 «눌림 → 펴짐» 으로 잘못 보지 않게
 const unsigned long LATCH_HELD_MS   = 2000;   // 혀가 눌린 채 이만큼 그대로이고 스위치도 눌려 있으면 체결로 본다 (잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾 — 13:33)
@@ -386,6 +404,22 @@ const unsigned long LID_PULL_DEBOUNCE_MS = 30;
 unsigned long lidWinAt = 0;           // 지켜보는 열림 대기의 시작 시각(stateTimer) — 0 = 지켜보는 중 아님
 uint16_t lidWinFlips = 0;             // 그동안 날값이 바뀐 횟수
 unsigned long lidWinMaxOpenMs = 0;    // 날값 1(풀림)이 가장 길게 이어진 시간
+
+// 잠김 중 뚜껑이 들림 (lidPoll · 시리얼 'o') — 잠근 지 LOCK_SETTLE_MS 안이면 덜 닫힘, 아니면 강제 개방.
+//   이슈 #3 으로 판정이 옮겨 가도 이 함수 하나를 부르면 된다.
+void lidLiftedWhileLocked(unsigned long now) {
+    unsigned long sinceLock = now - stateTimer;   // 잠김에 들어선 뒤 지난 시간 (changeState 가 stateTimer 를 맞춘다)
+    if (lockSettleFrom != 0 && now - lockSettleFrom < LOCK_SETTLE_MS) {
+        Serial.printf("[뚜껑] 잠근 지 %lu ms 만에 들림 — 사람이 닫은 뒤 %lu초 안이라 강제 개방이 아니라 덜 닫힘으로 봅니다 (잠금고리를 안 건 채 손을 뗀 경우)\n",
+                      now - lockSettleFrom, LOCK_SETTLE_MS / 1000);
+        changeState(STATE_AJAR_WARNING, "LIFTED_AFTER_LOCK");
+    } else {
+        // 최근 잠금(CP-01 «Recent Closing» 2분)이면 기록에 남긴다 — 오경보를 가려 볼 근거
+        Serial.printf("[뚜껑] 잠김 중 들림 — 잠김에 들어선 지 %lu초%s → 강제 개방 경보\n",
+                      sinceLock / 1000, sinceLock < 120000UL ? " (최근 잠금 · 2분 안)" : "");
+        changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
+    }
+}
 
 // loop() 에서 부른다 — 확정값이 바뀔 때만 동작하고 기록한다
 void lidPoll() {
@@ -426,13 +460,14 @@ void lidPoll() {
                 //   (사용자 2026-11-28 «지금 스위치를 건들었는데 부저는 뺴놔서 다행인데 무단접근 처리 되어버렸다»)
                 Serial.println("[뚜껑] ⚠ 임시 — 잠김 중 스위치가 풀렸지만 강제 개방으로 보지 않습니다 (TEMP_LOCK_NO_LID)");
             } else {
-                changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
+                lidLiftedWhileLocked(now);
             }
         }
     } else {        // 열림 → 닫힘
         lidClosedSince = now ? now : 1;
         // 열림(OPEN)은 여기서 넘기지 않는다 — 걸쇠 체결이 먼저다 (loop STATE_OPEN)
-        if (currentState == STATE_FORCED_ENTRY || currentState == STATE_AJAR_WARNING) {
+        // 덜 닫힘도 넘기지 않는다 — 3초 이어서 눌리면 loop STATE_AJAR_WARNING 이 곧바로 잠근다 (위 «동작» 주석)
+        if (currentState == STATE_FORCED_ENTRY) {
             changeState(STATE_CLOSING, "SWITCH_PRESSED");
         }
     }
@@ -463,7 +498,7 @@ void lidPoll() {
 //   실패 (틀림·등록 실패·거절)        | 빨강 잠깐                   | 낮은 긴 음 1.0kHz                     | 500ms / 빨강 1초
 //   입력 제한·봉인·지문 잠금          | 빨강 깜빡임 250ms           | 짧은 세 음 2.7kHz                     | 90ms × 3 (쉼 90) / 깜빡임 3초
 //   관리자 메뉴·등록 중 (설정 모드)   | 파랑 켜짐                   | 들어갈 때 짧은 한 음 2.7kHz           | 60ms
-//   덜 닫힘                           | 노랑 깜빡임 500ms           | 띠 띠 띠 띠 2.7kHz | 120ms × 4
+//   덜 닫힘                           | 노랑 깜빡임 500ms           | 띠딕 2.7kHz → 3초 쉼, 잠길 때까지 되풀이 | 80 · 쉼 70 · 80ms · 쉼 3초
 //   경보 (강제 개방)                  | 빨강 빠른 깜빡임 125ms      | 사이렌 2.0 ↔ 2.9kHz 번갈아            | 250ms씩 · ALARM_BEEP_MS 동안, 그 뒤 깜빡임만
 //   비상 전원 (9V · 6-2)              | 빨강 잠깐 (5초마다)         | 짧은 한 음 2.7kHz                     | EMERGENCY_* 값 (12V 확인은 2초마다)
 //   네트워크 끊김 (서버 60초 넘게 못 붙음) | 노랑 짧게 두 번 (10초마다)  | 내림 두 음 2.7 → 2.0kHz (키 누르면 소리만 멈춤) | NET_* 값 — 원래 불이 꺼진 상태에서만
@@ -485,7 +520,9 @@ static const BuzzStep SND_OK[]    = {{2000, 70}, {0, 40}, {2700, 90}};
 static const BuzzStep SND_FAIL[]  = {{1000, 500}};
 static const BuzzStep SND_LOCK[]  = {{2700, 90}, {0, 90}, {2700, 90}, {0, 90}, {2700, 90}};
 static const BuzzStep SND_MODE[]  = {{2700, 60}};
-static const BuzzStep SND_AJAR[]  = {{2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}, {0, 120}, {2700, 120}};   // 띠 띠 띠 띠
+// 덜 닫힘 — 띠딕 → 3초 쉼 (2026-11-29, 사용자 «띠딕 3초뒤 띠딕 하는 그런 알림» · «잠길 때까지 계속». 예전엔 «띠 띠 띠 띠» 한 번만 울렸다).
+//   덜 닫힘인 동안 notifyTick 이 끝날 때마다 다시 틀어 잠길 때까지 되풀이한다(다른 소리에 끊겨도 이어 감). 음 길이는 에이전트 판단.
+static const BuzzStep SND_AJAR[]  = {{2700, 80}, {0, 70}, {2700, 80}, {0, 3000}};
 static const BuzzStep SND_ALARM[] = {{2000, 250}, {2900, 250}};   // 사이렌 — 되풀이
 static const BuzzStep SND_NET_LOST[] = {{2700, 90}, {0, 40}, {2000, 120}};   // 내림 두 음 — 성공음(오름 2.0 → 2.7)의 반대
 #define SND_LEN(a) ((uint8_t)(sizeof(a) / sizeof((a)[0])))
@@ -648,9 +685,9 @@ void notifyState(SafeState s) {
     if (s == STATE_FORCED_ENTRY) {
         buzzPlay(SND_ALARM, SND_LEN(SND_ALARM), ALARM_BEEP_MS);
     } else if (s == STATE_AJAR_WARNING) {
-        buzzPlay(SND_AJAR, SND_LEN(SND_AJAR));
-    } else if (buzzRepeat) {
-        buzzStop();   // 경보에서 벗어나면 경보음을 끊는다
+        buzzPlay(SND_AJAR, SND_LEN(SND_AJAR));   // 되풀이는 notifyTick 이 한다
+    } else if (buzzRepeat || buzzSeq == SND_AJAR) {
+        buzzStop();   // 경보·덜 닫힘에서 벗어나면 그 소리를 끊는다 (덜 닫힘의 3초 쉼이 남아 키 «틱» 을 막지 않게)
     }
 }
 
@@ -669,6 +706,8 @@ void notifyTick() {
         }
         if (buzzSeq != NULL) buzzTone(buzzSeq[buzzIdx].hz);
     }
+    // 덜 닫힘인 동안은 띠딕(+3초 쉼)을 잠길 때까지 되풀이 — 끝났거나 다른 소리(키 성공·실패 등)가 끝난 뒤면 다시 튼다
+    if (currentState == STATE_AJAR_WARNING && buzzSeq == NULL) buzzPlay(SND_AJAR, SND_LEN(SND_AJAR));
 
     if (netLossTick(now)) return;   // 네트워크 끊김 노랑 — 원래 불이 꺼진 상태에서만 그린다
     if (rgbFlashUntil != 0 && (long)(now - rgbFlashUntil) < 0) {
@@ -1362,11 +1401,33 @@ void loop() {
             break;
 
         case STATE_CLOSING:
-            // 3초 이어서 눌리면 잠김 · 15초 안에 안 되면 덜 닫힘 (시리얼 'c' 는 눌린 것으로 친다)
+            // 3초 이어서 눌리면 잠김 · 5초 안에 안 되면 덜 닫힘 (시리얼 'c' 는 눌린 것으로 친다)
             if (lidClosedSince != 0 && now - lidClosedSince >= CLOSE_HOLD_MS) {
                 changeState(STATE_LOCKED, "CLOSED_CONFIRMED");
             } else if (now - stateTimer >= AJAR_AFTER_MS) {
+                if (lidClosedSince != 0) {
+                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → 덜 닫힘\n",
+                                  AJAR_AFTER_MS / 1000, now - lidClosedSince, CLOSE_HOLD_MS / 1000);
+                } else {
+                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
+                }
                 changeState(STATE_AJAR_WARNING, "CLOSE_NOT_CONFIRMED");
+            }
+            break;
+
+        case STATE_AJAR_WARNING:
+            // 덜 닫힘에서도 3초 이어서 눌리면 곧바로 잠김 — 닫는 중으로 되돌아가지 않는다 (lidPoll 위 «동작» 주석)
+            if (lidClosedSince != 0 && now - lidClosedSince >= CLOSE_HOLD_MS) {
+                Serial.printf("[뚜껑] 덜 닫힘 %lu초 만에 스위치가 %lu초 이어서 눌림 → 잠김\n", (now - stateTimer) / 1000, CLOSE_HOLD_MS / 1000);
+                changeState(STATE_LOCKED, "CLOSED_CONFIRMED");
+            }
+            break;
+
+        case STATE_LOCKED:
+            // 사람이 닫아 잠근 뒤 자리 잡는 시간이 끝남 — 이제부터 뚜껑이 들리면 강제 개방 (한 번만 적는다)
+            if (lockSettleFrom != 0 && now - lockSettleFrom >= LOCK_SETTLE_MS) {
+                Serial.printf("[잠김] 잠근 뒤 %lu초 동안 닫힌 채 그대로 — 이제부터 뚜껑이 들리면 강제 개방 경보\n", LOCK_SETTLE_MS / 1000);
+                lockSettleFrom = 0;
             }
             break;
 
@@ -1716,6 +1777,8 @@ void changeState(SafeState newState, const char* reason) {
     if (newState == STATE_OPENING_WINDOW) pinOnSafeOpened(reason);
     currentState = newState;
     stateTimer = millis();
+    // 사람이 닫아 잠갔을 때만 자리 잡는 시간을 연다 (LOCK_SETTLE_MS 주석) — 다른 전이는 모두 닫는다
+    lockSettleFrom = (newState == STATE_LOCKED && strcmp(reason, "CLOSED_CONFIRMED") == 0) ? (stateTimer ? stateTimer : 1) : 0;
 
     // 강제 개방 경보는 NVS 에 걸어 두고, 잠김으로 돌아가야 푼다 (재부팅으로 경보가 지워지지 않게)
     if (newState == STATE_FORCED_ENTRY) {
@@ -1752,13 +1815,14 @@ void handleSerialMockInput() {
                     solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
-                    changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
+                    lidLiftedWhileLocked(millis());   // 잠근 지 15초 안이면 덜 닫힘, 아니면 강제 개방
                 }
                 break;
 
             case 'c': // Close (뚜껑 닫음 흉내) — 눌린 것으로 친다(3초 뒤 잠김). lidPoll() 이 실제 닫힘(레버 눌림 = 0)을 볼 때와 같다
                 lidClosedSince = millis() ? millis() : 1;
-                if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY || currentState == STATE_AJAR_WARNING) {
+                // 덜 닫힘은 닫는 중으로 안 넘기고 그 자리에서 3초 뒤 잠근다 (loop STATE_AJAR_WARNING). 열림은 걸쇠 체결 대신 흉내로 넘긴다
+                if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY) {
                     changeState(STATE_CLOSING, "SWITCH_PRESSED");
                 }
                 break;
