@@ -93,7 +93,7 @@ LCD, 키패드, 지문 센서, 부저, RGB LED, 솔레노이드, 걸쇠 신호(O
                           (4초 만료)
                                 ▼
                              [OPEN] ──('c' 뚜껑 닫음)──> [CLOSING (3초 유지)] ──> [LOCKED]
-                                                               └──(5초 안에 안 되면)──> [AJAR_WARNING] ──(3초 유지)──> [LOCKED]
+                                                               └──(5초 안에 안 되면)──> [AJAR_WARNING] ──(눌림)──> [CLOSING]
 ```
 
 ### 4.2 시리얼 목업 명령어
@@ -103,7 +103,7 @@ LCD, 키패드, 지문 센서, 부저, RGB LED, 솔레노이드, 걸쇠 신호(O
 |---|---|---|
 | `'u'` | 키패드나 지문, 또는 디스코드 원격 인증에 성공한 것으로 처리 | `STATE_OPENING_WINDOW` (15초 카운트다운 시작) |
 | `'o'` | 사용자가 손잡이를 당겨 뚜껑 스위치가 풀린 것으로 처리 (실제 스위치 IO34 가 열림으로 바뀔 때와 같음) | `STATE_SOLENOID_ACTIVE` (IO33 솔레노이드 4초 통전 후 차단 — 통전 중 LCD 에 «PUSH LID IN» 이나 혀가 들어가면 «PULL NOW» 와 남은 초). 통전하는 동안 걸쇠 신호 OT(IO35)로 걸쇠가 들어갔는지 기록한 뒤 `STATE_OPEN` 으로 넘어감. 잠김 상태면 `STATE_FORCED_ENTRY` |
-| `'c'` | 뚜껑을 닫아 스위치가 눌린 것으로 처리 | `STATE_CLOSING` (3초간 유지되면 `STATE_LOCKED` 로 돌아감 · 5초 안에 안 되면 `STATE_AJAR_WARNING`). 덜 닫힘에서는 닫는 중으로 가지 않고 3초 유지되면 바로 `STATE_LOCKED` |
+| `'c'` | 뚜껑을 닫아 스위치가 눌린 것으로 처리 | `STATE_CLOSING` (3초간 유지되면 `STATE_LOCKED` 로 돌아감 · 5초 안에 안 되면 `STATE_AJAR_WARNING`). 덜 닫힘에서도 눌리면 `STATE_CLOSING` 을 거쳐 3초 유지되면 `STATE_LOCKED` |
 | `'f'` | 인증 없이 뚜껑을 강제로 연 것으로 처리 | `STATE_FORCED_ENTRY` (경보 이벤트 발행) |
 | `'r'` | 시스템 리셋 | 바로 `STATE_LOCKED` 로 초기화 |
 | `'w'` | Wi-Fi 설정 초기화 | NVS 의 Wi-Fi 정보를 지우고 `SSPI-SmartSafe-AP` 설정 화면 모드로 들어감 |

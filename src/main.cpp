@@ -338,9 +338,11 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   - 경보 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제는 지금까지와 같다)
 //   - CLOSING 에서 날값이 흔들림 없이 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED") (2026-11-30 — 예전엔 0.2초 거른 값으로 셌다). 5초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
 //     — 닫힘이 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
-//   - 덜 닫힘(AJAR_WARNING)에서도 3초 이어서 눌리면 곧바로 LOCKED("CLOSED_CONFIRMED") — 닫는 중으로 되돌아가지 않는다(loop STATE_AJAR_WARNING).
-//     (2026-11-30 바꿈 — 예전엔 «눌리는 순간» 에 CLOSING 으로 갔는데, 판정이 5초로 짧아지면 닫는 중 4초째에 눌려 덜 닫힘으로 넘어간 뒤
-//      계속 눌려 있으면 «눌리는 순간» 이 다시 오지 않아 덜 닫힘에 갇히고, 떨림마다 덜 닫힘 ↔ 닫는 중 카드가 오갈 수 있어서. 에이전트 판단)
+//   - 덜 닫힘(AJAR_WARNING)에서 스위치 날값이 흔들림 없이 0.2초(LID_DEBOUNCE_MS) 넘게 눌리면 CLOSING("SWITCH_PRESSED") — 소리가 멈추고
+//     LCD 가 CLOSING 이 된 뒤 3초가 차면 잠김 (2026-11-30, 사용자 «뜨고나서 스위치 눌리면 클로징이 뜨다가 닫혀야 할듯? … 덜닫힘에서
+//     눌리고나서 바로 잠금으로 바뀌니까 좀 중간 과정이 빠진 기분이야»). «눌리는 순간» 이 아니라 «지금 이어서 눌려 있나» 를 매 루프
+//     보므로(loop STATE_AJAR_WARNING) 눌린 채 덜 닫힘에 갇히지 않는다. 닫는 중 5초 안에 못 잠기면 다시 덜 닫힘 — 디스코드 덜 닫힘 카드는
+//     리스너가 같은 금고 경보를 30초에 한 번만 올려 오가도 쌓이지 않는다(ALERT_COOLDOWN_SEC).
 //   - 부팅 때는 읽기만 하고 동작하지 않는다(바뀔 때만 동작). 스위치를 안 단 보드는 늘 1 이라 아무 일도 안 일어난다.
 //   - 시리얼 o·c 흉내는 그대로 쓴다 — 'c' 는 «눌린 것으로 친다»(lidClosedSince), 'o' 는 그 표시를 지운다. 스위치 없이 FSM 을 볼 때.
 // 아직 안 한 것: 9V 비상 잠 중 뚜껑 열림으로 깨우기(열림이 1 이라 12V 돌아옴 IO36 과 함께 ext1 ANY_HIGH 로 묶을 수 있다 — ext0 는 하나뿐) — 실물 확인 뒤.
@@ -518,9 +520,9 @@ void lidPoll() {
             }
         }
     } else {        // 열림 → 닫힘
-        lidClosedSince = now ? now : 1;
+        if (lidClosedSince == 0) lidClosedSince = now ? now : 1;   // 날값이 눌림으로 바뀐 때 이미 맞춰 둠 — 0.2초 늦게 덮어쓰지 않는다
         // 열림(OPEN)은 여기서 넘기지 않는다 — 걸쇠 체결이 먼저다 (loop STATE_OPEN)
-        // 덜 닫힘도 넘기지 않는다 — 3초 이어서 눌리면 loop STATE_AJAR_WARNING 이 곧바로 잠근다 (위 «동작» 주석)
+        // 덜 닫힘은 여기서 넘기지 않는다 — loop STATE_AJAR_WARNING 이 «이어서 눌려 있나» 를 보고 닫는 중으로 넘긴다 (위 «동작» 주석)
         if (currentState == STATE_FORCED_ENTRY) {
             changeState(STATE_CLOSING, "SWITCH_PRESSED");
         }
@@ -1486,26 +1488,29 @@ void loop() {
 
         case STATE_CLOSING:
             // 3초 이어서 눌리면 잠김 · 5초 안에 안 되면 덜 닫힘 (시리얼 'c' 는 눌린 것으로 친다)
+            //   5초가 지나도 지금 흔들림 없이 눌려 있는 중이면 덜 닫힘으로 넘기지 않고 3초를 마저 센다 — 늦게 눌렀을 때 덜 닫힘이
+            //   잠깐 났다가(띠딕·디스코드 카드) 곧바로 닫는 중으로 돌아오지 않게 (2026-11-30, 에이전트 판단). 풀리면 그때 덜 닫힘.
             if (lidClosedSince != 0 && now - lidClosedSince >= CLOSE_HOLD_MS) {
                 changeState(STATE_LOCKED, "CLOSED_CONFIRMED");
-            } else if (now - stateTimer >= AJAR_AFTER_MS) {
+            } else if (now - stateTimer >= AJAR_AFTER_MS && !(lidClosedSince != 0 && now - lidClosedSince >= LID_DEBOUNCE_MS)) {
                 if (lidClosedSince != 0) {
-                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → 덜 닫힘\n",
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → 덜 닫힘\n",
                                   AJAR_AFTER_MS / 1000, now - lidClosedSince, CLOSE_HOLD_MS / 1000);
                 } else if (lidStable == 0) {
-                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치 날값이 흔들림 (문턱 — 잠금고리를 안 건 채 뚜껑이 떠 있음) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치 날값이 흔들림 (문턱 — 잠금고리를 안 건 채 뚜껑이 떠 있음) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
                 } else {
-                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
                 }
                 changeState(STATE_AJAR_WARNING, "CLOSE_NOT_CONFIRMED");
             }
             break;
 
         case STATE_AJAR_WARNING:
-            // 덜 닫힘에서도 3초 이어서 눌리면 곧바로 잠김 — 닫는 중으로 되돌아가지 않는다 (lidPoll 위 «동작» 주석)
-            if (lidClosedSince != 0 && now - lidClosedSince >= CLOSE_HOLD_MS) {
-                Serial.printf("[뚜껑] 덜 닫힘 %lu초 만에 스위치가 %lu초 이어서 눌림 → 잠김\n", (now - stateTimer) / 1000, CLOSE_HOLD_MS / 1000);
-                changeState(STATE_LOCKED, "CLOSED_CONFIRMED");
+            // 덜 닫힘에서 스위치가 흔들림 없이 0.2초 넘게 눌리면 닫는 중 → 3초면 잠김 (lidPoll 위 «동작» 주석)
+            if (lidClosedSince != 0 && now - lidClosedSince >= LID_DEBOUNCE_MS) {
+                Serial.printf("[뚜껑] 덜 닫힘 %lu초 만에 스위치가 눌림 → 닫는 중 (흔들림 없이 %lu초 이어서 눌려 있으면 잠김)\n",
+                              (now - stateTimer) / 1000, CLOSE_HOLD_MS / 1000);
+                changeState(STATE_CLOSING, "SWITCH_PRESSED");
             }
             break;
 
@@ -1900,7 +1905,7 @@ void handleSerialMockInput() {
 
             case 'c': // Close (뚜껑 닫음 흉내) — 눌린 것으로 친다(3초 뒤 잠김). lidPoll() 이 실제 닫힘(레버 눌림 = 0)을 볼 때와 같다
                 lidClosedSince = millis() ? millis() : 1;
-                // 덜 닫힘은 닫는 중으로 안 넘기고 그 자리에서 3초 뒤 잠근다 (loop STATE_AJAR_WARNING). 열림은 걸쇠 체결 대신 흉내로 넘긴다
+                // 덜 닫힘은 loop STATE_AJAR_WARNING 이 0.2초 뒤 닫는 중으로 넘긴다. 열림은 걸쇠 체결 대신 흉내로 넘긴다
                 if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY) {
                     changeState(STATE_CLOSING, "SWITCH_PRESSED");
                 }
