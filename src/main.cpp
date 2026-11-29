@@ -31,7 +31,7 @@ void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
 // ==========================================
 // 1. 하드웨어 핀 배정 (실물 배선 기준)
 // ==========================================
-// 핀 번호 = include/pins.h (원본은 볼트 구조안 «핀 배정» 표)
+// 핀 번호 = include/pins.h
 
 // ▶ 이슈 #2 — 이 묶음(솔레노이드 구동 · 5초 안전 상한 · 걸쇠 신호 OT 읽기: solenoidOn/Off/Guard · otPoll 과 그 값들)을
 //   include/solenoid.h · src/solenoid.cpp 로 옮긴다. 동작은 바꾸지 않고 줄만 옮긴다.
@@ -324,10 +324,8 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   모듈은 «눌림/풀림이 확정됐다» 는 사건만 돌려주게 나눈다 (예: int doorPoll() — 바뀌었으면 0·1, 아니면 -1).
 //   lidStable · lidClosedSince 를 쓰는 곳이 여럿이라 읽기 함수로 바꿀지 extern 으로 둘지 정해서 PR 에 적는다. 규칙 = docs/refactoring.md
 // ---------- 뚜껑 스위치 (IO34) ----------
-// ⚠ 실측 전 코드 (2026-11-28) — 스위치를 금고에 달기 전에 만들어, 실물로 뚜껑을 여닫아 보지 않았다. 조립 뒤 시험하고 고칠 수 있다
-//   (사용자 2026-11-28 «일단 넣어두고 주석에 설치 되지 않은상태로 코드가 만들어져 실측이 되지 않았다 실측후에 이코드의 수정이 필요할수 있다 뭐 그런식으로 넣어두면 될듯?»).
-// ⚠ 팀장님께 (이슈 #3): 이 코드를 먼저 넣어 두었습니다. 조립 뒤 시험에서 고칠 곳이 나오면 여기를 고치면 됩니다.
-//   이 주의는 11-28 조립을 마친 뒤 빼거나 이슈 #3 으로 옮깁니다.
+// 실물 확인 (2026-11-28 조립 뒤) — 처음에는 스위치를 금고에 달기 전에 만든 코드였고, 조립한 실물로 여닫아 확인했다.
+//   열림 대기 «당김» 판정은 2026-11-29 에 0.03초로 바꿨다(LID_PULL_DEBOUNCE_MS — 아래 lidPoll 위 주석).
 // 결선 COM·NO (실물 2026-11-28 — 사용자 «그냥 이대로 하는걸로 하자 반대로 하면 되니까»): COM → GND · NO → IO34 · IO34 ↔ 3.3V 10kΩ 풀업.
 //   닫힘(레버 눌림) = NO 붙음 → IO34 0 · 열림(뚜껑 들림) = 1 (시험 스케치에서 눌러 둔 동안 0 이 3~4초 이어짐). 입력 전용이라 안쪽 풀업이 없다 → INPUT.
 //   선이 빠지면 풀업 때문에 1 = «열림» 으로 읽혀 잠김 중이면 경보가 난다(조용히 «닫힘» 으로 보이지 않는다). 닫혀 있는 동안 풀업으로 약 0.33mA.
@@ -351,7 +349,7 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //     이제 인증 → 15초 열림 대기 → 뚜껑을 당겨 스위치가 풀리면 솔레노이드 → 열림 → 걸쇠 체결(혀 눌림 → 펴짐) → 스위치 3초 눌림이면 잠김,
 //     잠김 중 풀리면 강제 개방 (걸쇠 체결은 2026-11-28 저녁에 넣음 — loop STATE_OPEN).
 //   → 다시 true (2026-11-29 00:3x, 사용자 «잠겼는데 어떻게 열라고 ㅋㅋ 열어라도 주던가 로직을 전에 스위치 없던 시절로 수정해서 ? 문부터 열어야지»).
-//     뚜껑 스위치 핀 IO34 가 풀렸을 때 1 로 안 올라가고 떠 있는 것으로 보여(바깥 10kΩ 풀업이 헐거워졌다고 추정 — 구현진행상황 11-29 00:32)
+//     뚜껑 스위치 핀 IO34 가 풀렸을 때 1 로 안 올라가고 떠 있는 것으로 보여(바깥 10kΩ 풀업이 헐거워졌다고 추정 — 2026-11-29 00:32 시리얼 기록)
 //     인증해도 «당김» 이 안 잡혀 잠긴 금고를 못 열었다. 인증되면 곧바로 솔레노이드(tempPullNow) · 잠김 중 풀림을 경보로 안 봄.
 //     풀업을 고치고 IO34 가 풀림 = 1 로 읽히는 것을 확인하면 다시 false.
 //   → 다시 false (2026-11-29 00:5x, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자»): IO34 는 비상 잠 뒤에도 정상이었고(00:48~00:49 실측),
@@ -1647,11 +1645,14 @@ const char* stateCode(SafeState s) {
 }
 
 // 시리얼에만 쓰는 사람용 설명
+// 시간은 config.h 상수에서 만든다 — 손으로 쓴 숫자가 상수와 어긋나 «2.5s» 가 남았던 일이 있었다(2026-11-29).
+// 부르는 곳은 changeState() 하나(금고 태스크)라 버퍼 하나로 충분하다.
 const char* stateLabel(SafeState s) {
+    static char buf[32];
     switch (s) {
-        case STATE_OPENING_WINDOW:  return "OPENING_WINDOW (15s)";
-        case STATE_SOLENOID_ACTIVE: return "SOLENOID_ACTIVE (2.5s)";
-        case STATE_CLOSING:         return "CLOSING (3s wait)";
+        case STATE_OPENING_WINDOW:  snprintf(buf, sizeof buf, "OPENING_WINDOW (%lus)", WINDOW_TIMEOUT_MS / 1000); return buf;
+        case STATE_SOLENOID_ACTIVE: snprintf(buf, sizeof buf, "SOLENOID_ACTIVE (%lus)", SOLENOID_PULSE_MS / 1000); return buf;
+        case STATE_CLOSING:         snprintf(buf, sizeof buf, "CLOSING (%lus wait)", CLOSE_HOLD_MS / 1000); return buf;
         default:                    return stateCode(s);
     }
 }
