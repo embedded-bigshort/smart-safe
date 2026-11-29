@@ -599,26 +599,42 @@ def _actor_who(action, wait):
             a = _actors.get(action)
             if a and time.time() - a[2] <= ACTOR_KEEP_SEC:
                 del _actors[action]
-                return a[0]
+                return f"<@{a[1]}>" if str(a[1]).isdigit() else a[0]   # 디스코드 이름표 — 기록 카드는 아무도 안 부른다
         if time.monotonic() >= deadline:
             return None
         time.sleep(0.1)
 
 
-def _who_line(now, action=None, fixed=None):
-    """«{누가} · {시각}» — 디스코드로 한 일은 누른 사람(늦게 오면 2초까지 기다림), 금고에서 한 일은 fixed."""
-    who = fixed
+def _who(action=None, fixed=None):
+    """«누가» — 디스코드로 한 일은 누른 사람(늦게 오면 2초까지 기다림), 금고에서 한 일은 fixed."""
     if action:
-        who = _actor_who(action, ACTOR_WAIT_SEC) or "알 수 없음"
+        return _actor_who(action, ACTOR_WAIT_SEC) or "알 수 없음"
+    return fixed
+
+
+def _who_line(now, action=None, fixed=None):
+    """«{누가} · {시각}» — 기록 카드 둘째 줄의 정해 둔 꼴 (사람은 이름표 <@ID>, 사람이 아니면 «금고 앞» 같은 글자)."""
+    who = _who(action, fixed)
     return f"{who} · {dp.ts_short(now)}" if who else dp.ts_short(now)
 
 
+# 마지막으로 연 «누가» (패널 워커만 쓴다) — 잠김 카드에 누가 열었던 것인지 적는다
+#   (사용자 2026-11-29 «문닫힌것도 누가 열었는지를 표시하도록 해»). 잠기면 비운다
+_last_open = {"who": None, "at": 0.0}
+OPENER_KEEP_SEC = 1800   # 이보다 오래 열려 있었으면 붙이지 않는다 (에이전트 판단 — 엉뚱한 사람을 적지 않게)
+
+
 def _flow_open(title, now, ping, action=None, fixed=None):
-    PANEL.freeze_control(title, _who_line(now, action, fixed), dp.GREEN)
+    who = _who(action, fixed)
+    _last_open.update(who=who, at=now)
+    PANEL.freeze_control(title, f"{who} · {dp.ts_short(now)}" if who else dp.ts_short(now), dp.GREEN)
     PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, _resolve_ping(ping))
 
 
-def _flow_locked(title, now, control, action=None, fixed=None):
+def _flow_locked(title, now, control, action=None, fixed=None, opener=False):
+    if opener and _last_open.get("who") and now - _last_open["at"] <= OPENER_KEEP_SEC:
+        fixed = _last_open["who"]
+    _last_open.update(who=None, at=0.0)
     line = _who_line(now, action, fixed)
     if not PANEL.freeze_progress(title, line, dp.GRAY):
         PANEL.freeze_control(title, line, dp.GRAY)
@@ -699,7 +715,8 @@ def _panel_event(d, prev, state, detail):
         title = f"🔒 잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" else "")
         action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
-        PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed)
+        opener = detail in ("CLOSED_CONFIRMED", "TIMEOUT_EXPIRED_AUTO_LOCK")   # 문 닫힘·자동 잠금 = 연 사람을 적는다
+        PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed, opener)
 
 
 # ---------------------------------------------------------------------------
@@ -724,11 +741,17 @@ def _slot_owner(slot):
     return None
 
 
+def _mention(r):
+    """원장 한 줄 → 카드의 «누가» = 디스코드 이름표 <@ID> (기록 카드는 allowed_mentions 를 비워 아무도 안 부른다). ID 가 없으면 «@이름»."""
+    uid = str(r.get("id") or "")
+    return f"<@{uid}>" if uid.isdigit() else f"@{r.get('name') or r.get('handle') or '?'}"
+
+
 def _slot_who(slot):
-    """카드에 적을 «누가» — 원장에 있으면 «@이름», 없으면 «주인 없는 지문 N번». _lock 안에서 부른다."""
+    """카드에 적을 «누가» — 원장에 있으면 이름표, 없으면 «주인 없는 지문 N번». _lock 안에서 부른다."""
     r = _slot_owner(slot)
     if r:
-        return f"@{r.get('name') or r.get('handle') or r.get('id')}"
+        return _mention(r)
     return FINGER_NAMES.get(str(slot), f"주인 없는 지문 {slot}번")
 
 
@@ -738,7 +761,7 @@ def _pin_who(slot):
         return "로컬 관리자"
     for r in _users.values():
         if r.get("pw") and int(r["pw"]) == slot:
-            return f"@{r.get('name') or r.get('handle') or r.get('id')}"
+            return _mention(r)
     return f"주인 없는 비번 {slot}번"
 
 
@@ -839,7 +862,7 @@ def _role_watch_once(people):
             u = m.get("user") or {}
             name = m.get("nick") or u.get("global_name") or u.get("username") or r.get("name")
             new.update(name=name, handle=u.get("username") or r.get("handle"), lcd=lcd_name(name, u.get("username")))
-        who = f"@{new.get('name') or new.get('handle') or uid}"
+        who = _mention(dict(new, id=uid))
         slots = "·".join(str(k.get("slot")) for k in sorted(new.get("fp") or [], key=lambda k: int(k.get("slot") or 0)))
         now = time.time()
         if grade is None and r.get("state") == "active":
