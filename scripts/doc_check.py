@@ -68,6 +68,15 @@ CONSTANTS = [
     ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
 ]
 
+# 은퇴한 값 — 바꾼 값이 문구만 달리해 남는 것을 잡는다 (2026-11-29: «솔레노이드 2.5초» 를 정해 둔 문구로만 잡아 세 번 고쳤다)
+# (맥락 정규식, 옛 값 정규식, 무엇으로 바뀌었나). 한 줄에 둘 다 있으면 걸린다. «→»·«옛 값»·«때는 <옛 값>» 이 있는 줄은 이력이라 뺀다.
+# 점검 보고서(docs/audit-*.md)의 코드 상자는 그 시점 실측 출력이라 뺀다.
+RETIRED = [
+    (r"솔레노이드|통전|SOLENOID", r"2\.5 ?(?:초|s\b)", "include/config.h 의 SOLENOID_PULSE_MS(4초) — 2026-11-28 에 2.5초에서 바뀜"),
+]
+RETIRED_FILES = ["README.md", "docs/*.md", ".github/**/*.md", ".github/**/*.yml", "src/*.cpp", "include/*.h"]
+RETIRED_HISTORY = r"→|옛 값|때는 "
+
 ENV_EXAMPLES = ["worker/.env.example", "rpi/.env.example", "cloud/.env.example", "src/.env.example"]
 ENV_DOC = "docs/environment-setup-guide.md"
 BLOCK_START = "<!-- doc-check:env-keys 시작 — scripts/doc_check.py --write 가 각 .env.example 에서 다시 그린다. 손으로 고치지 말 것 -->"
@@ -245,6 +254,28 @@ def check_constants():
         for h in hits:
             if round(float(h.group(1)) * scale) != want:
                 bad.append(f"{doc_rel}:{line_no(text, h.start())}: «{h.group(0)}» ≠ {code_rel} 의 {cm.group(0)}")
+    bad += check_retired()
+    return bad
+
+
+def check_retired():
+    import glob
+    bad, root = [], path("")
+    files = sorted({p for g in RETIRED_FILES for p in glob.glob(os.path.join(root, g), recursive=True)})
+    for f in files:
+        rel = os.path.relpath(f, root)
+        fence = False
+        for i, line in enumerate(open(f, encoding="utf-8"), 1):
+            if line.lstrip().startswith(("```", "~~~")):
+                fence = not fence
+            if fence and os.path.basename(rel).startswith("audit-"):
+                continue
+            if re.search(RETIRED_HISTORY, line):
+                continue
+            for ctx, old, why in RETIRED:
+                m = re.search(old, line)
+                if m and re.search(ctx, line):
+                    bad.append(f"{rel}:{i}: 옛 값 «{m.group(0)}» — {why}")
     return bad
 
 

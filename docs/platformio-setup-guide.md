@@ -67,7 +67,7 @@ PlatformIO Core 는 확장이 알아서 깝니다. 따로 설치하지 않습니
 
 ## 3. `platformio.ini` 읽는 법
 
-펌웨어 작업에 쓰는 곳은 `platformio.ini`·`src/main.cpp` 둘뿐입니다. `worker/`·`rpi/`·`cloud/` 는 서버 쪽이고, `.pio/` 는 빌드 결과물이라 깃에 올라가지 않습니다.
+펌웨어 작업에 쓰는 곳은 `platformio.ini` 와 `include/`·`src/` 입니다. 2026-11-29 부터 펌웨어가 기능별 파일로 나뉘었습니다([리팩터링](refactoring.md)). `worker/`·`rpi/`·`cloud/` 는 서버 쪽이고, `.pio/` 는 빌드 결과물이라 깃에 올라가지 않습니다.
 
 ```ini
 [platformio]
