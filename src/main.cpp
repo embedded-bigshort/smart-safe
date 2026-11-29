@@ -1003,6 +1003,9 @@ void processIncomingCommand(const char* jsonStr) {
             Serial.printf("[안내] 원격 재부팅은 잠김일 때만 받습니다 (지금 %s) — 다시 켜지 않았습니다\n", stateCode(currentState));
             publishEvent(stateCode(currentState), "REMOTE_REBOOT_REFUSED");
         }
+    } else if (strncmp(cmd, "WEB_CODE_SET:", 13) == 0) {
+        // 디스코드 «🔔 알림 설정 → 🌐 웹 관리 코드» — 서버가 만든 6자리를 기기 키로 가려 보낸다 (풀기·범위·시간은 src/web_admin.cpp)
+        webCodeSetCommand(cmd + 13, timestamp, nonce);
     } else if (strcmp(cmd, "FP_SYNC") == 0) {
         // 서버가 목록을 다시 달라고 함 (서버가 새로 켜졌을 때 등) — 지문·비번 칸 목록만 보낸다. 서버 표(FP_ROW)는 아직 받지 않는다
         fpSendSlots();
@@ -1011,9 +1014,10 @@ void processIncomingCommand(const char* jsonStr) {
 }
 
 // 웹 관리 화면이 넘긴 명령 (금고 태스크 — src/web_admin.cpp webSafeStep 이 부른다). 판정은 원격 명령과 같은 자리에 둔다
-//   ⚠ 초안 — 보드 시험 전. 열기·강제 잠금은 include/config.h WEB_REMOTE_CONTROL 이 켜져 있을 때만 (정하지 않음 — 기본 꺼 둠).
-//   다시 켜기는 잠김일 때만 받는다(원격 재부팅과 같은 이유). 서버로 사건은 보내지 않는다 — 리스너가 모르는 이유 이름이라
-//   «잠김 · 기타» 카드가 뜬다. 다시 켜지면 서버가 다시 붙는 것만 본다 (시리얼 기록은 서버로 간다).
+//   ⚠ 초안 — 보드 시험 전. 누가 무엇을 할 수 있는지는 웹 쪽 문이 먼저 가른다: 열기 = «열기 포함» 코드로 연 세션만 ·
+//   강제 잠금·다시 켜기 = 로그인한 세션 모두 (사용자 2026-11-29 «열고 잠그는 기능은 넣되 보안을 관리자 비번과 디스코드에서 … OTP»).
+//   다시 켜기는 잠김일 때만 받는다(원격 재부팅과 같은 이유). 열기·잠금 이유 이름(WEB_ADMIN_UNLOCK·WEB_ADMIN_SEAL)은 리스너 표에
+//   아직 없어 «확인 안 된 방법» 카드로 뜬다 — 리스너 OPEN_METHOD·LOCK_METHOD 에 한 줄씩 더할 것 (서버 쪽, 임시 비밀번호 작업 뒤).
 int webCommand(uint8_t job) {
     if (job == WEB_JOB_REBOOT) {
         if (currentState != STATE_LOCKED) return WEB_REFUSED_STATE;
@@ -1022,7 +1026,6 @@ int webCommand(uint8_t job) {
         notifyAllOff();
         return WEB_DONE;
     }
-    if (!WEB_REMOTE_CONTROL) return WEB_REFUSED_OFF;
     if (job == WEB_JOB_UNLOCK) {
         if (currentState != STATE_LOCKED) return WEB_REFUSED_STATE;
         changeState(STATE_OPENING_WINDOW, "WEB_ADMIN_UNLOCK");

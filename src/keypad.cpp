@@ -1035,42 +1035,56 @@ bool keypadLcdText(char* out, size_t len) {
 
 
 // ---------- 웹 관리 화면 로그인 (src/web_admin.cpp 가 금고 태스크에서 부른다 — webSafeStep) ----------
+// - 비번은 웹 줄에 실리지 않는다. 브라우저가 비번 해시(아래 소금·횟수로 PBKDF2)를 열쇠로 써서 세션 열쇠를 만들고 확인값만 보낸다:
+//   세션 열쇠 K = HMAC-SHA256(관리자 해시, msg) · 확인값 = HMAC-SHA256(K, "login") — msg 는 web_admin.cpp 가 만든다
+//   (맞춘 열쇠 · 양쪽 공개 열쇠 · 금고 난수 · 인증 코드). 해시는 이 파일 밖으로 나가지 않는다.
 // - 관리자 계정(0번)만 대조한다. 사용자 비번을 넣어도 «틀림» 으로 센다 — 웹이 «이건 사용자 비번» 이라고 알려 주면
 //   같은 Wi-Fi 의 누구든 금고를 열 수 있는 비번을 골라낼 수 있어서다 (키패드의 «NOT ADMIN PIN» 과 다르다 — 에이전트 판단).
+//   비번과 코드 중 무엇이 틀렸는지도 알려 주지 않는다 (확인값 하나라 금고도 모른다).
 // - 틀린 횟수·제한·봉인은 키패드와 같은 칸(pinFails)을 쓴다 — 웹으로 대입해도 키패드와 합쳐 5번이면 5분 막힌다.
 //   틀리면 금고도 키패드 틀림과 같이 소리·«WRONG PIN» 을 낸다 (금고 앞 사람이 알 수 있게).
 // - 출고 비번(0000)이면 맞아도 받지 않는다 — 누구나 아는 값이라 키패드에서 먼저 바꾸게 한다(관리자 메뉴의 강제 바꾸기와 같은 길).
+//   출고값인지는 맞았을 때만 알려 준다 (먼저 알려 주면 «비번이 0000» 이라고 말하는 셈이다).
 // - 맞아도 틀린 횟수를 0 으로 만들지 않는다 — 키패드 관리자 로그인과 같다 (0 이 되는 것은 금고가 열릴 때).
-int pinWebAdminCheck(const char* pin, uint32_t* waitSec, uint16_t* fails) {
+bool pinWebKdf(uint8_t* salt16, uint32_t* rounds) {   // 읽기만 — 소금·횟수는 비밀이 아니다 (브라우저가 같은 해시를 만들려면 필요)
+    if (!pinAcc[0].used) return false;
+    memcpy(salt16, pinAcc[0].salt, PIN_SALT_LEN);
+    *rounds = pinAcc[0].rounds;
+    return true;
+}
+
+int pinWebAdminCheck(const uint8_t* msg, size_t len, const uint8_t* proof, uint8_t* keyOut, uint32_t* waitSec, uint16_t* fails) {
     *waitSec = 0;
     *fails = pinFails;
+    memset(keyOut, 0, 32);
     if (pinSealed) return PIN_WEB_SEALED;
     if (pinLocked && (long)(pinLockUntil - millis()) > 0) {
         *waitSec = (pinLockUntil - millis() + 999) / 1000;
         return PIN_WEB_LOCKED;
     }
-    size_t n = strlen(pin);
-    bool digits = n >= PIN_MIN_LEN && n <= PIN_MAX_LEN;
-    for (size_t i = 0; digits && i < n; i++) digits = pin[i] >= '0' && pin[i] <= '9';
     bool ok = false;
-    unsigned long t0 = millis();
-    if (digits && pinAcc[0].used) {
-        uint8_t h[PIN_HASH_LEN];
-        ok = pinDerive(pin, pinAcc[0].salt, pinAcc[0].rounds, h) && sameBytes(h, pinAcc[0].hash, PIN_HASH_LEN);
-        memset(h, 0, sizeof(h));
+    uint8_t k[32], want[32];
+    const mbedtls_md_info_t* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (pinAcc[0].used &&
+        mbedtls_md_hmac(sha, pinAcc[0].hash, PIN_HASH_LEN, msg, len, k) == 0 &&
+        mbedtls_md_hmac(sha, k, sizeof(k), (const unsigned char*)"login", 5, want) == 0) {
+        ok = sameBytes(want, proof, sizeof(want));
     }
-    unsigned long ms = millis() - t0;
     if (ok && pinAcc[0].factory) {
-        Serial.printf("[키패드] 웹 로그인 — 관리자 비번이 출고값이라 받지 않습니다 (키패드에서 먼저 바꿀 것 · 확인 %lu ms)\n", ms);
+        Serial.println("[키패드] 웹 로그인 — 관리자 비번이 출고값이라 받지 않습니다 (키패드에서 먼저 바꿀 것)");
         lcdNote("CHANGE ADMIN PIN");
+        memset(k, 0, sizeof(k));
         return PIN_WEB_FACTORY;
     }
     if (ok) {
-        Serial.printf("[키패드] 웹 관리자 로그인 — 비번 일치 (확인 %lu ms)\n", ms);
+        memcpy(keyOut, k, 32);
+        memset(k, 0, sizeof(k));
+        Serial.println("[키패드] 웹 관리자 로그인 — 비번·코드 확인값 일치");
         lcdNote("WEB ADMIN LOGIN");
         return PIN_WEB_OK;
     }
-    Serial.printf("[키패드] 웹 로그인 비번 틀림 — 키패드 틀린 횟수에 같이 셉니다 (확인 %lu ms)\n", ms);
+    memset(k, 0, sizeof(k));
+    Serial.println("[키패드] 웹 로그인 확인값 틀림(비번 또는 코드) — 키패드 틀린 횟수에 같이 셉니다");
     pinFail();
     *fails = pinFails;
     if (pinSealed) return PIN_WEB_SEALED;

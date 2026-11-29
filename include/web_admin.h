@@ -1,11 +1,18 @@
 // 웹 관리 화면 — 설정 모드(금고가 직접 여는 Wi-Fi) + 평소 화면(ss-esp32.local) — 구현은 src/web_admin.cpp
 //   WiFiManager 기본 포털을 대신한다. 화면 원본은 web/index.html(빌드 때 gzip 으로 줄여 넣음 — scripts/web_embed.py).
-//   로그인 = 키패드 관리자 비번(0번 계정). 틀린 횟수·제한·봉인은 키패드와 같이 센다(keypad.cpp pinWebAdminCheck).
 //   ⚠ 초안 — 보드에서 아직 돌려 보지 않았다.
 //
+// 로그인 = 관리자 비번(키패드 0번 계정) + 6자리 인증 코드. 둘 다 HTTP 줄에 싣지 않는다:
+//   1. 브라우저와 금고가 X25519 로 그 자리에서 열쇠를 맞춘다 (엿보는 쪽은 이 열쇠를 못 만든다).
+//   2. 브라우저가 비번 해시(PBKDF2 — 키패드와 같은 소금·횟수)와 코드를 그 열쇠에 섞어 세션 열쇠를 만들고, 확인값만 보낸다.
+//   3. 그 뒤 요청마다 세션 열쇠로 서명하고 번호를 붙인다 — 엿본 요청을 다시 보내거나 가로채 쓸 수 없다. 새 Wi-Fi 비번은 가려서 보낸다.
+//   코드는 평소에는 디스코드가 준다(서버가 만들어 서명된 명령 WEB_CODE_SET 으로 보냄 — 범위 «설정만» · «열기 포함» 이 코드에 붙는다).
+//   설정 모드는 Wi-Fi 가 끊긴 때라 디스코드가 닿지 않는다 — 금고 LCD 에 코드를 띄운다(범위 «설정만»).
+//   틀린 횟수·제한·봉인은 키패드와 같이 센다(keypad.cpp pinWebAdminCheck). 같은 코드로 3번 틀리면 코드를 지운다.
+//
 // 태스크 (docs/tasks.md 규칙):
-//   - 웹 서버·설정 모드·Wi-Fi 바꾸기는 통신 태스크(netTask)가 돌린다 — webBegin · webStep · webSetup*.
-//   - 로그인 확인과 열기·잠그기·다시 켜기는 큐로 금고 태스크에 넘긴다 — loop() 의 webSafeStep 이 처리한다
+//   - 웹 서버·설정 모드·Wi-Fi 바꾸기·열쇠 맞추기·요청 서명 확인은 통신 태스크(netTask)가 돌린다 — webBegin · webStep · webSetup*.
+//   - 로그인 확인·코드 칸·열기·잠그기·다시 켜기·LCD 코드는 큐로 금고 태스크에 넘긴다 — loop() 의 webSafeStep 이 처리한다
 //     (규칙 1 «상태는 금고 태스크만» · 규칙 4 «부품은 금고 태스크만» · 비번 칸·틀린 횟수도 키패드와 같은 태스크에서).
 //   - 상태 화면 값(currentState·뚜껑·걸쇠 등)은 통신 태스크가 읽기만 한다.
 #pragma once
@@ -20,9 +27,12 @@ bool webSetupActive();                   // 설정 모드가 열려 있나 (LCD 
 
 // 금고 태스크에서
 void webSafeStep();                      // loop() 에서 매번 — 웹이 넘긴 일 하나를 처리한다
+// 디스코드가 보낸 웹 관리 코드 (서명 검증을 통과한 명령 WEB_CODE_SET:<분>:<범위 s|a>:<표식 8자리>:<암호문 12자> 의 «WEB_CODE_SET:» 뒤)
+//   timestamp·nonce = 그 명령 자신의 값 (암호문을 푸는 데 쓴다). 서버로 PIN_WEB_CODE_SET 또는 PIN_WEB_CODE_BAD 를 보낸다
+void webCodeSetCommand(const char* args, long timestamp, const char* nonce);
 
-// 웹이 금고 태스크에 넘기는 일 — webCommand 의 인자
-enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT };
+// 웹이 금고 태스크에 넘기는 일 — webCommand 의 인자 (LOGIN·LCD 는 web_admin.cpp 가 직접 처리)
+enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD };
 // webCommand 의 답
-enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1, WEB_REFUSED_OFF = 2 };
+enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1 };
 int webCommand(uint8_t job);             // main.cpp 가 정의 — 열기·잠그기·다시 켜기 판정은 상태 머신 쪽에 둔다

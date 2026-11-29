@@ -1,4 +1,4 @@
-// 웹 관리 화면 — 설명·태스크 규칙은 include/web_admin.h
+// 웹 관리 화면 — 설명·태스크 규칙·로그인 방식은 include/web_admin.h
 //   ⚠ 초안 — 빌드만 했고 보드에서 아직 돌려 보지 않았다.
 #include <Arduino.h>
 #include <WiFi.h>
@@ -6,13 +6,16 @@
 #include <DNSServer.h>
 #include <Update.h>
 #include <ArduinoJson.h>
-#include <esp_system.h>       // esp_fill_random (세션 표)
+#include <esp_system.h>       // esp_fill_random
+#include "mbedtls/md.h"
+#include "mbedtls/ecdh.h"     // X25519 — 브라우저와 그 자리에서 열쇠를 맞춘다
 #include "web_admin.h"
 #include "web_page.h"         // 빌드 때 scripts/web_embed.py 가 web/index.html 을 gzip 으로 줄여 만든다
 #include "config.h"
 #include "fsm.h"
 #include "keypad.h"
 #include "fingerprint.h"
+#include "lcd.h"
 #include "log_serial.h"       // ⚠ 라이브러리 include 뒤 — Serial 을 기록용으로 바꿔 끼운다
 
 // main.cpp 가 정의 — 상태 화면이 읽기만 한다 (docs/tasks.md 규칙 1)
@@ -22,13 +25,29 @@ extern int lidStable;                    // 뚜껑 스위치 0 = 눌림(닫힘) 
 extern int otStable;                     // 걸쇠 신호 0 = 나와 있음 · 1 = 들어감 · -1 = 모름
 extern unsigned long solenoidOnAt;       // 0 = 꺼짐
 extern bool v12Present;
+extern char DERIVED_HMAC_KEY[65];        // 기기 고유 서명 키 — 디스코드 코드 암호문을 푸는 열쇠도 여기서 갈라 낸다
 
-// ---------- 값 ----------
+// ---------- 값 ---------- (시간 값은 전부 임시값 — 에이전트 판단, 이유는 줄 끝)
 static const char SETUP_AP_SSID[] = "SSPI-SmartSafe-AP";   // 옛 WiFiManager 포털과 같은 이름 (사용 설명서와 맞추려고)
 static const char HOST_NAME[]     = "ss-esp32";
-const unsigned long SESSION_IDLE_MS   = 10UL * 60UL * 1000UL;   // 로그인한 채 10분 안 쓰면 끝 (임시값 — 에이전트 판단: 공유기 관리 화면 흔한 값)
-const unsigned long WEB_JOB_WAIT_MS   = 3000;                   // 금고 태스크 답을 기다리는 상한 (해시 확인 ~수십 ms + 여유)
-const unsigned long WEB_APPLY_DELAY_MS = 800;                   // 답을 보낸 뒤 Wi-Fi 바꾸기·다시 켜기까지 (답이 브라우저에 닿을 틈)
+const unsigned long SESSION_IDLE_MS    = 10UL * 60UL * 1000UL;   // 10분 안 쓰면 끝 (공유기 관리 화면 흔한 값)
+const unsigned long SESSION_MAX_MS     = 30UL * 60UL * 1000UL;   // 써도 30분이면 끝 — 코드 한 장으로 여는 시간의 상한
+const unsigned long HANDSHAKE_MS       = 60UL * 1000UL;          // 열쇠를 맞춘 뒤 확인값이 올 때까지 (비번 해시 계산 + 여유)
+const unsigned long LOGIN_GAP_MS       = 500;                    // 열쇠 맞추기 사이 최소 간격 (몰아치기로 통신 태스크를 붙잡지 못하게)
+const unsigned long LCD_CODE_MS        = 3UL * 60UL * 1000UL;    // 설정 모드 LCD 코드가 사는 시간
+const unsigned long LCD_GAP_MS         = 20UL * 1000UL;          // LCD 코드 다시 띄우기 간격
+const uint8_t       CODE_TRIES         = 3;                      // 같은 코드로 이만큼 틀리면 코드를 지운다 (흔한 OTP 3~5회 중 짧은 쪽)
+static const uint8_t CODE_MINUTES_OK[] = {3, 5, 10};             // 디스코드 코드가 사는 시간으로 받는 값 (서버 기본 5분)
+const unsigned long WEB_JOB_WAIT_MS    = 3000;                   // 금고 태스크 답을 기다리는 상한 (HMAC 두 번 ~수 ms + 여유)
+const unsigned long WEB_APPLY_DELAY_MS = 800;                    // 답을 보낸 뒤 Wi-Fi 바꾸기·다시 켜기까지 (답이 브라우저에 닿을 틈)
+
+static const char LOGIN_LABEL[] = "SSPI-WEB-v1";        // 세션 열쇠 msg 맨 앞 — 화면(web/index.html)과 같은 값
+static const char ENC_LABEL[]   = "SSPI-WEB-ENC-v1";    // 요청 안 비밀을 가리는 키 흐름
+static const char CODE_LABEL[]  = "SSPI-WEB-CODE-v1";   // 디스코드 코드 암호문 — 서버와 같은 값 (임시 비밀번호는 SSPI-TEMP-PIN-v1)
+enum : uint8_t { SCOPE_SET = 1, SCOPE_ALL = 2 };        // 설정만 · 열기 포함
+enum : uint8_t { NEED_OPEN = 0, NEED_SET, NEED_ALL };   // 문이 요구하는 것 — 로그인 없이 · 로그인 · 열기 포함 로그인
+#define LOGIN_MSG_BASE (sizeof(LOGIN_LABEL) - 1 + 32 * 3 + 16)   // 라벨 · 맞춘 열쇠 · 브라우저 열쇠 · 금고 열쇠 · 금고 난수 (코드는 금고 태스크가 붙인다)
+#define WEB_LOGIN_NOCODE 10                              // pinWebAdminCheck 답과 겹치지 않는 값 — 살아 있는 코드가 없음
 
 static WebServer server(80);
 static DNSServer dns;                    // 설정 모드에서만 — 모든 이름을 금고로 돌려 폰이 설정 화면을 띄우게 한다
@@ -36,13 +55,20 @@ static bool serverStarted = false;
 static bool setupActive = false;
 static unsigned long setupLimitMs = 0, setupLastTouchMs = 0;
 
-// 세션 — 한 번에 하나 (새로 로그인하면 옛 세션은 끝난다)
-static char sessTok[33] = "";
-static unsigned long sessLastMs = 0;
+// 통신 태스크 — 열쇠 맞추기 (한 번에 하나 · 확인값 한 번에 끝)
+static bool hsLive = false;
+static unsigned long hsAt = 0, lastStartMs = 0, lastLcdMs = 0;
+static uint8_t hsPriv[32], hsPub[32], hsNonce[16];
+
+// 통신 태스크 — 세션 (한 번에 하나 — 새로 로그인하면 옛 세션은 끝난다). 열쇠는 RAM 에만
+static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned long last, start; uint8_t scope; bool lcd; } sess;
+
+// 금고 태스크 — 지금 살아 있는 인증 코드 (디스코드 또는 LCD). 값은 찍지 않는다
+static struct { char code[7]; uint8_t scope; bool lcd; unsigned long setAt, life; uint8_t tries; char tag[9]; } wcode;
 
 // 통신 태스크 → 금고 태스크 일 · 답 (한 번에 하나 — 웹 서버가 요청을 하나씩 처리한다)
-struct WebJobMsg { uint8_t kind; char arg[12]; };
-struct WebDoneMsg { int8_t code; uint16_t fails; uint32_t wait; };
+struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; };
+struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; };
 static QueueHandle_t jobQ = NULL, doneQ = NULL;
 static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 답을 보낸 뒤 이때 다시 켠다
 
@@ -54,6 +80,9 @@ static bool scanOwned = false;           // 이 화면이 시작한 훑기인가
 static bool upAccepted = false, upOk = false;
 static const char* upErr = NULL;        // 문에서 거절한 까닭 — 몸통을 다 받은 뒤 한 번 답한다
 static int upErrCode = 0;
+static mbedtls_md_context_t upSha;       // 올라오는 파일의 SHA-256 — 서명된 머리줄 X-SS-File 의 값과 대조한다
+static size_t upWant = 0, upGot = 0;
+static uint8_t upWantSha[32];
 
 // ---------- 작은 도구 ----------
 static const char* buildStamp() {        // 이 파일을 컴파일한 시각 «2026-11-29 17:40» — 판 번호가 생기기 전까지 쓰는 표시
@@ -65,6 +94,61 @@ static const char* buildStamp() {        // 이 파일을 컴파일한 시각 «
     int day = atoi(__DATE__ + 4);
     snprintf(out, sizeof(out), "%.4s-%02d-%02d %.5s", __DATE__ + 7, mon, day, __TIME__);
     return out;
+}
+
+static bool hmac256(const uint8_t* key, size_t klen, const uint8_t* msg, size_t mlen, uint8_t* out) {
+    return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, klen, msg, mlen, out) == 0;
+}
+static bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // 걸린 시간으로 어디서 틀렸는지 안 드러나게 끝까지
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+static void toHex(const uint8_t* b, size_t n, char* out) {
+    for (size_t i = 0; i < n; i++) snprintf(out + i * 2, 3, "%02x", b[i]);
+}
+static int nib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static bool fromHex(const String& s, uint8_t* out, size_t n) {   // 정확히 n 바이트가 아니면 false
+    if (s.length() != n * 2) return false;
+    for (size_t i = 0; i < n; i++) {
+        int hi = nib(s[i * 2]), lo = nib(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+static int webRng(void*, unsigned char* out, size_t len) { esp_fill_random(out, len); return 0; }
+
+// X25519 (RFC 7748) — 열쇠는 32바이트 작은 끝 먼저. 화면 쪽은 web/index.html 의 C.x25519
+static bool x25519Keypair(uint8_t* priv, uint8_t* pub) {
+    mbedtls_ecp_group g; mbedtls_mpi d; mbedtls_ecp_point q;
+    mbedtls_ecp_group_init(&g); mbedtls_mpi_init(&d); mbedtls_ecp_point_init(&q);
+    bool ok = mbedtls_ecp_group_load(&g, MBEDTLS_ECP_DP_CURVE25519) == 0 &&
+              mbedtls_ecdh_gen_public(&g, &d, &q, webRng, NULL) == 0 &&
+              mbedtls_mpi_write_binary_le(&d, priv, 32) == 0 &&
+              mbedtls_mpi_write_binary_le(&q.X, pub, 32) == 0;
+    mbedtls_ecp_group_free(&g); mbedtls_mpi_free(&d); mbedtls_ecp_point_free(&q);
+    return ok;
+}
+static bool x25519Shared(const uint8_t* priv, const uint8_t* peer, uint8_t* out) {
+    mbedtls_ecp_group g; mbedtls_mpi d, z; mbedtls_ecp_point q;
+    mbedtls_ecp_group_init(&g); mbedtls_mpi_init(&d); mbedtls_mpi_init(&z); mbedtls_ecp_point_init(&q);
+    uint8_t p[32];
+    memcpy(p, peer, 32);
+    p[31] &= 0x7f;                       // RFC 7748 — 맨 윗 비트는 버린다 (화면 쪽과 같게)
+    bool ok = mbedtls_ecp_group_load(&g, MBEDTLS_ECP_DP_CURVE25519) == 0 &&
+              mbedtls_mpi_read_binary_le(&d, priv, 32) == 0 &&
+              mbedtls_mpi_read_binary_le(&q.X, p, 32) == 0 &&
+              mbedtls_mpi_lset(&q.Z, 1) == 0 &&
+              mbedtls_ecdh_compute_shared(&g, &z, &q, &d, webRng, NULL) == 0 &&   // 작은 차수 점(전부 0 이 되는 열쇠)은 여기서 거절된다
+              mbedtls_mpi_write_binary_le(&z, out, 32) == 0;
+    mbedtls_ecp_group_free(&g); mbedtls_mpi_free(&d); mbedtls_mpi_free(&z); mbedtls_ecp_point_free(&q);
+    return ok;
 }
 
 static void sendJson(int code, JsonDocument& doc) {
@@ -79,6 +163,31 @@ static void sendErr(int code, const char* err) {
     sendJson(code, d);
 }
 
+// 몸통(text/plain 에 담긴 a=1&b=2 꼴)에서 이름 하나 — 서명은 몸통 그대로에 걸리므로 폼으로 풀지 않고 여기서 푼다
+static String bodyArg(const char* key) {
+    const String& b = server.arg("plain");
+    String want = String(key) + "=";
+    int at = 0;
+    while (at <= (int)b.length()) {
+        int end = b.indexOf('&', at);
+        if (end < 0) end = b.length();
+        if (b.startsWith(want, at)) {
+            String raw = b.substring(at + want.length(), end), out;
+            for (unsigned i = 0; i < raw.length(); i++) {
+                char c = raw[i];
+                if (c == '+') out += ' ';
+                else if (c == '%' && i + 2 < raw.length() && nib(raw[i + 1]) >= 0 && nib(raw[i + 2]) >= 0) {
+                    out += (char)((nib(raw[i + 1]) << 4) | nib(raw[i + 2]));
+                    i += 2;
+                } else out += c;
+            }
+            return out;
+        }
+        at = end + 1;
+    }
+    return "";
+}
+
 // 주소창의 이름이 이 금고인가 — 다른 사이트가 DNS 를 바꿔치기해 이 화면을 부르는 것(DNS 리바인딩)을 막는다
 static bool hostOk() {
     String h = server.hostHeader();
@@ -91,47 +200,72 @@ static bool hostOk() {
     return false;
 }
 
-static bool sessionOk() {
-    if (!sessTok[0] || millis() - sessLastMs > SESSION_IDLE_MS) return false;
-    String c = server.header("Cookie");
-    int i = c.indexOf("ss=");
-    if (i < 0 || c.length() < (unsigned)(i + 3 + 32)) return false;
-    uint8_t diff = 0;                    // 걸린 시간으로 몇 글자가 맞았는지 안 드러나게 끝까지 비교
-    for (int k = 0; k < 32; k++) diff |= (uint8_t)c[i + 3 + k] ^ (uint8_t)sessTok[k];
-    if (diff) return false;
-    sessLastMs = millis();
+static void endSession(const char* why) {
+    if (!sess.live) return;
+    Serial.printf("[웹] 세션 끝 (%s)\n", why);
+    memset(&sess, 0, sizeof(sess));
+}
+
+// 요청 서명 확인 — 머리줄 X-SS-Sid · X-SS-Ctr(늘어나는 번호) · X-SS-Mac = HMAC(세션 열쇠, "sid|번호|방식|경로|몸통")
+//   몸통 = 보낸 text/plain 그대로 (파일 올리기는 X-SS-File 값). 번호가 지난 것 이하면 다시 보낸 요청이라 거절한다
+static bool sessionOk(const char* bodyForMac) {
+    if (!sess.live) return false;
+    unsigned long now = millis();
+    if (now - sess.last > SESSION_IDLE_MS) { endSession("10분 안 씀"); return false; }
+    if (now - sess.start > SESSION_MAX_MS) { endSession("30분 다 됨"); return false; }
+    String sid = server.header("X-SS-Sid"), ctrS = server.header("X-SS-Ctr"), macS = server.header("X-SS-Mac");
+    uint8_t mac[32], want[32];
+    if (sid != sess.sid || ctrS.length() == 0 || ctrS.length() > 9 || !fromHex(macS, mac, 32)) return false;
+    uint32_t ctr = strtoul(ctrS.c_str(), NULL, 10);
+    String m = sid + "|" + ctrS + "|" + (server.method() == HTTP_POST ? "POST" : "GET") + "|" + server.uri() + "|" +
+               (bodyForMac ? String(bodyForMac) : server.arg("plain"));
+    if (!hmac256(sess.key, 32, (const uint8_t*)m.c_str(), m.length(), want) || !sameBytes(mac, want, 32)) {
+        Serial.printf("[웹] 서명이 맞지 않는 요청을 버렸습니다 (%s %s)\n", server.method() == HTTP_POST ? "POST" : "GET", server.uri().c_str());
+        return false;
+    }
+    if (ctr <= sess.ctr) {
+        Serial.printf("[웹] 이미 받은 번호의 요청을 버렸습니다 (번호 %lu ≤ %lu — 다시 보낸 요청)\n", (unsigned long)ctr, (unsigned long)sess.ctr);
+        return false;
+    }
+    sess.ctr = ctr;
+    sess.last = now;
     return true;
 }
 
-// 모든 /api 요청의 문 — 이름 확인 · 우리 화면이 붙이는 머리줄(X-SS — 다른 사이트의 폼 전송을 막는다) · 로그인
+// 모든 /api 요청의 문 — 이름 확인 · 우리 화면이 붙이는 머리줄(X-SS — 다른 사이트의 폼 전송을 막는다) · 서명 · 범위
 //   통과면 NULL, 아니면 답할 오류 이름 (*code 에 HTTP 번호)
-static const char* guardWhy(bool needLogin, int* code) {
+static const char* guardWhy(uint8_t need, int* code, const char* bodyForMac = NULL) {
     *code = 403;
     if (!hostOk()) return "host";
     if (server.header("X-SS") != "1") return "csrf";
+    if (need == NEED_OPEN) return NULL;
     *code = 401;
-    if (needLogin && !sessionOk()) return "login";
+    if (!sessionOk(bodyForMac)) return "login";
+    *code = 403;
+    if (need == NEED_ALL && sess.scope != SCOPE_ALL) return "scope";
     return NULL;
 }
-static bool guard(bool needLogin) {
+static bool guard(uint8_t need) {
     int code;
-    const char* why = guardWhy(needLogin, &code);
+    const char* why = guardWhy(need, &code);
     if (why) sendErr(code, why);
     return why == NULL;
 }
 
 // 금고 태스크에 일을 넘기고 답을 기다린다 (통신 태스크만 멈춘다 — 금고 태스크는 계속 돈다)
-static bool askSafe(uint8_t kind, const char* arg, WebDoneMsg* done) {
+static bool askSafe(WebJobMsg* j, WebDoneMsg* done) {
     if (!jobQ || !doneQ || otaActive) return false;
+    xQueueReset(doneQ);                  // 지난번에 늦게 온 답을 버린다
+    bool sent = xQueueSend(jobQ, j, 0) == pdTRUE;
+    memset(j, 0, sizeof(*j));            // 맞춘 열쇠가 든 칸을 지운다
+    if (!sent) return false;
+    return xQueueReceive(doneQ, done, pdMS_TO_TICKS(WEB_JOB_WAIT_MS)) == pdTRUE;
+}
+static bool askSafeKind(uint8_t kind, WebDoneMsg* done) {
     WebJobMsg j;
     memset(&j, 0, sizeof(j));
     j.kind = kind;
-    if (arg) strlcpy(j.arg, arg, sizeof(j.arg));
-    xQueueReset(doneQ);                  // 지난번에 늦게 온 답을 버린다
-    bool sent = xQueueSend(jobQ, &j, 0) == pdTRUE;
-    memset(&j, 0, sizeof(j));            // 비번이 든 칸을 지운다
-    if (!sent) return false;
-    return xQueueReceive(doneQ, done, pdMS_TO_TICKS(WEB_JOB_WAIT_MS)) == pdTRUE;
+    return askSafe(&j, done);
 }
 
 // ---------- 쪽 ----------
@@ -153,13 +287,16 @@ static void handleNotFound() {
 }
 
 static void handleHello() {
-    if (!guard(false)) return;
+    if (!guard(NEED_OPEN)) return;
+    uint16_t fails; uint32_t lockLeft; bool sealed;
+    pinWebStatus(&fails, &lockLeft, &sealed);   // 막힘·봉인은 LCD 에도 뜨는 값이라 로그인 전에 알려 준다 (입력하기 전에 알게)
     JsonDocument d;
     d["mode"] = setupActive ? "setup" : "normal";
+    d["via"] = setupActive ? "lcd" : "discord";   // 코드를 어디서 받나
     d["name"] = HOST_NAME;
     d["build"] = buildStamp();
-    d["login"] = sessionOk();
-    d["control"] = WEB_REMOTE_CONTROL;
+    d["lock"] = lockLeft;
+    d["sealed"] = sealed;
     d["setupLeft"] = setupActive ? (long)((setupLimitMs - (millis() - setupLastTouchMs)) / 1000) : 0;
     sendJson(200, d);
 }
@@ -170,63 +307,160 @@ static uint16_t nextLimitIn(uint16_t fails) {   // 다음 제한(5·10·15·20·
     return 0;
 }
 
-static void handleLogin() {
-    if (!guard(false)) return;
-    String pin = server.arg("pin");
+// 로그인 1 — 열쇠 맞추기: 금고 공개 열쇠 · 난수 · 비번 해시의 소금·횟수를 준다
+static void handleLoginStart() {
+    if (!guard(NEED_OPEN)) return;
+    if (lastStartMs && millis() - lastStartMs < LOGIN_GAP_MS) { sendErr(429, "slow"); return; }
+    lastStartMs = millis();
+    uint16_t fails; uint32_t lockLeft; bool sealed;
+    pinWebStatus(&fails, &lockLeft, &sealed);
+    if (sealed) { sendErr(423, "sealed"); return; }
+    if (lockLeft) {
+        JsonDocument d;
+        d["err"] = "locked";
+        d["wait"] = lockLeft;
+        sendJson(423, d);
+        return;
+    }
+    uint8_t salt[16];
+    uint32_t rounds = 0;
+    if (!pinWebKdf(salt, &rounds)) { sendErr(503, "noadmin"); return; }
+    if (!x25519Keypair(hsPriv, hsPub)) {
+        Serial.println("[웹] 열쇠를 만들지 못했습니다 (mbedtls X25519) — 로그인을 받을 수 없습니다");
+        sendErr(500, "key");
+        return;
+    }
+    esp_fill_random(hsNonce, sizeof(hsNonce));
+    hsLive = true;
+    hsAt = millis();
+    char b[65], n[33], s[33];
+    toHex(hsPub, 32, b); toHex(hsNonce, 16, n); toHex(salt, 16, s);
+    JsonDocument d;
+    d["b"] = b;
+    d["n"] = n;
+    d["salt"] = s;
+    d["rounds"] = rounds;
+    sendJson(200, d);
+}
+
+// 로그인 2 — 확인값: 브라우저 공개 열쇠(a)와 확인값(p)만 온다. 비번·코드는 오지 않는다
+static void handleLoginFinish() {
+    if (!guard(NEED_OPEN)) return;
     String ip = server.client().remoteIP().toString();
+    if (!hsLive || millis() - hsAt > HANDSHAKE_MS) {
+        hsLive = false;
+        memset(hsPriv, 0, sizeof(hsPriv));
+        sendErr(409, "hs");
+        return;
+    }
+    hsLive = false;                      // 열쇠 맞추기 한 번에 확인값 한 번
+    WebJobMsg j;
+    memset(&j, 0, sizeof(j));
+    uint8_t peer[32], z[32];
+    bool form = fromHex(bodyArg("a"), peer, 32) && fromHex(bodyArg("p"), j.proof, 32);
+    bool keyOk = form && x25519Shared(hsPriv, peer, z);
+    memset(hsPriv, 0, sizeof(hsPriv));
+    if (!keyOk) {
+        Serial.printf("[웹] 로그인 확인값의 꼴이 틀렸습니다 (%s · %s)\n", ip.c_str(), form ? "열쇠" : "모양");
+        sendErr(400, form ? "key" : "form");
+        return;
+    }
+    size_t o = 0;
+    memcpy(j.msg + o, LOGIN_LABEL, sizeof(LOGIN_LABEL) - 1); o += sizeof(LOGIN_LABEL) - 1;
+    memcpy(j.msg + o, z, 32); o += 32;
+    memcpy(j.msg + o, peer, 32); o += 32;
+    memcpy(j.msg + o, hsPub, 32); o += 32;
+    memcpy(j.msg + o, hsNonce, 16);
+    memset(z, 0, sizeof(z));
+    j.kind = WEB_JOB_LOGIN;
+    strlcpy(j.ip, ip.c_str(), sizeof(j.ip));
     WebDoneMsg done;
-    bool answered = pin.length() <= 8 && askSafe(WEB_JOB_LOGIN, pin.c_str(), &done);
-    for (unsigned i = 0; i < pin.length(); i++) pin[i] = '0';   // 비번이 든 글을 덮어쓴다
-    if (!answered) { sendErr(503, "busy"); return; }
+    if (!askSafe(&j, &done)) { sendErr(503, "busy"); return; }
     JsonDocument d;
     switch (done.code) {
         case PIN_WEB_OK: {
-            uint8_t r[16];
+            bool replaced = sess.live;
+            memset(&sess, 0, sizeof(sess));
+            uint8_t r[8];
             esp_fill_random(r, sizeof(r));
-            for (int k = 0; k < 16; k++) snprintf(sessTok + k * 2, 3, "%02x", r[k]);
-            sessLastMs = millis();
-            Serial.printf("[웹] 관리자 로그인 (%s) — 세션을 새로 만들었습니다 (옛 세션은 끝남)\n", ip.c_str());
-            server.sendHeader("Set-Cookie", String("ss=") + sessTok + "; Path=/; HttpOnly; SameSite=Strict");   // 끝나는 때는 금고가 정한다 (10분 안 쓰면)
+            toHex(r, 8, sess.sid);
+            memcpy(sess.key, done.key, 32);
+            memset(done.key, 0, sizeof(done.key));
+            sess.last = sess.start = millis();
+            sess.scope = done.scope;
+            sess.lcd = done.lcd;
+            sess.live = true;
+            uint8_t conf[32];
+            char confHex[65];
+            hmac256(sess.key, 32, (const uint8_t*)"device", 6, conf);   // 금고도 같은 열쇠를 가졌다는 표시 — 화면이 대조한다
+            toHex(conf, 32, confHex);
+            Serial.printf("[웹] 관리자 로그인 (%s · %s · 코드 %s)%s\n", ip.c_str(), sess.scope == SCOPE_ALL ? "열기 포함" : "설정만",
+                          sess.lcd ? "LCD" : "디스코드", replaced ? " — 옛 세션은 끝남" : "");
             d["ok"] = true;
+            d["sid"] = sess.sid;
+            d["scope"] = sess.scope == SCOPE_ALL ? "all" : "set";
+            d["via"] = sess.lcd ? "lcd" : "discord";
+            d["idle"] = SESSION_IDLE_MS / 1000;
+            d["max"] = SESSION_MAX_MS / 1000;
+            d["conf"] = confHex;
             sendJson(200, d);
             return;
         }
+        case WEB_LOGIN_NOCODE:
+            Serial.printf("[웹] 살아 있는 인증 코드가 없어 로그인을 받지 않았습니다 (%s — 틀린 횟수에 안 셈)\n", ip.c_str());
+            sendErr(401, "nocode");
+            return;
         case PIN_WEB_FACTORY:
-            Serial.printf("[웹] 관리자 비번이 출고값이라 웹 로그인을 받지 않았습니다 (%s)\n", ip.c_str());
             sendErr(403, "factory");
             return;
         case PIN_WEB_LOCKED:
-            Serial.printf("[웹] 입력 제한 중이라 로그인을 받지 않았습니다 (%s · %lu초 남음)\n", ip.c_str(), (unsigned long)done.wait);
             d["err"] = "locked";
             d["wait"] = done.wait;
             sendJson(423, d);
             return;
         case PIN_WEB_SEALED:
-            Serial.printf("[웹] 키패드 봉인 중이라 로그인을 받지 않았습니다 (%s)\n", ip.c_str());
             sendErr(423, "sealed");
             return;
         default:
-            Serial.printf("[웹] 로그인 비번 틀림 (%s · 틀린 횟수 %u — 키패드와 같이 셈)\n", ip.c_str(), done.fails);
             d["err"] = "wrong";
             d["fails"] = done.fails;
             d["next"] = nextLimitIn(done.fails);
+            d["tries"] = done.triesLeft;     // 0 이면 코드를 지웠다
             sendJson(401, d);
             return;
     }
 }
 
+// 설정 모드 — 금고 LCD 에 6자리 코드를 띄운다 (디스코드가 닿지 않을 때의 두 번째 열쇠 = 금고 앞에 있다는 증거)
+static void handleLoginLcd() {
+    if (!guard(NEED_OPEN)) return;
+    if (!setupActive) { sendErr(409, "mode"); return; }
+    if (lastLcdMs && millis() - lastLcdMs < LCD_GAP_MS) {
+        JsonDocument d;
+        d["err"] = "slow";
+        d["wait"] = (LCD_GAP_MS - (millis() - lastLcdMs) + 999) / 1000;
+        sendJson(429, d);
+        return;
+    }
+    lastLcdMs = millis();
+    WebDoneMsg done;
+    if (!askSafeKind(WEB_JOB_LCD, &done)) { sendErr(503, "busy"); return; }
+    JsonDocument d;
+    d["ok"] = true;
+    d["life"] = LCD_CODE_MS / 1000;
+    sendJson(200, d);
+}
+
 static void handleLogout() {
-    if (!guard(true)) return;
-    sessTok[0] = 0;
-    Serial.println("[웹] 로그아웃");
-    server.sendHeader("Set-Cookie", "ss=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    if (!guard(NEED_SET)) return;
+    endSession("로그아웃");
     JsonDocument d;
     d["ok"] = true;
     sendJson(200, d);
 }
 
 static void handleStatus() {
-    if (!guard(true)) return;
+    if (!guard(NEED_SET)) return;
     bool linked = WiFi.status() == WL_CONNECTED;
     uint16_t fails = 0;
     uint32_t lockLeft = 0;
@@ -248,6 +482,8 @@ static void handleStatus() {
     d["kpSealed"] = sealed;
     d["fp"] = fpAvailable;
     d["up"] = millis() / 1000;
+    d["scope"] = sess.scope == SCOPE_ALL ? "all" : "set";
+    d["sessLeft"] = (SESSION_MAX_MS - (millis() - sess.start)) / 1000;
     sendJson(200, d);
 }
 
@@ -257,31 +493,30 @@ static void replyCmd(int8_t code, const char* what) {
         d["ok"] = true;
         sendJson(200, d);
     } else {
-        Serial.printf("[웹] %s 를 받지 않았습니다 (%s)\n", what, code == WEB_REFUSED_OFF ? "이 펌웨어는 웹 열기·잠금을 꺼 둠" : "지금 상태에서는 안 받음");
-        sendErr(code == WEB_REFUSED_OFF ? 403 : 409, code == WEB_REFUSED_OFF ? "disabled" : "state");
+        Serial.printf("[웹] %s 를 받지 않았습니다 (지금 상태에서는 안 받음)\n", what);
+        sendErr(409, "state");
     }
 }
 
 static void handleCmd() {
-    if (!guard(true)) return;
-    String c = server.arg("c");
+    String c = bodyArg("c");              // 무엇을 할지 먼저 읽어 문이 요구할 범위를 고른다 (서명은 문이 몸통 전체에 본다)
+    if (!guard(c == "UNLOCK" ? NEED_ALL : NEED_SET)) return;   // 열기는 «열기 포함» 코드로 연 세션만 · 강제 잠금은 언제나
     uint8_t job = c == "UNLOCK" ? WEB_JOB_UNLOCK : c == "SEAL" ? WEB_JOB_SEAL : 0;
     if (!job) { sendErr(400, "cmd"); return; }
-    if (!WEB_REMOTE_CONTROL) { replyCmd(WEB_REFUSED_OFF, c.c_str()); return; }
     WebDoneMsg done;
-    if (!askSafe(job, NULL, &done)) { sendErr(503, "busy"); return; }
+    if (!askSafeKind(job, &done)) { sendErr(503, "busy"); return; }
     replyCmd(done.code, c.c_str());
 }
 
 static void handleReboot() {
-    if (!guard(true)) return;
+    if (!guard(NEED_SET)) return;
     WebDoneMsg done;
-    if (!askSafe(WEB_JOB_REBOOT, NULL, &done)) { sendErr(503, "busy"); return; }
+    if (!askSafeKind(WEB_JOB_REBOOT, &done)) { sendErr(503, "busy"); return; }
     replyCmd(done.code, "다시 켜기");
 }
 
 static void handleScan() {
-    if (!guard(true)) return;
+    if (!guard(NEED_SET)) return;
     int16_t n = WiFi.scanComplete();
     if (n == WIFI_SCAN_RUNNING) {
         JsonDocument d;
@@ -313,14 +548,37 @@ static void handleScan() {
     sendJson(200, d);
 }
 
+// 새 Wi-Fi 비번은 가려서 온다 (pe) — 키 흐름 블록 i = HMAC(세션 열쇠, "SSPI-WEB-ENC-v1|<이 요청 번호>|<i>"). 화면 C.seal 과 같은 식
+static bool unseal(const String& hex, char* out, size_t outLen) {
+    size_t n = hex.length() / 2;
+    if (hex.length() % 2 || n >= outLen) return false;
+    uint8_t ks[32];
+    for (size_t i = 0; i < n; i++) {
+        if (i % 32 == 0) {
+            char lab[48];
+            snprintf(lab, sizeof(lab), "%s|%lu|%u", ENC_LABEL, (unsigned long)sess.ctr, (unsigned)(i / 32));
+            if (!hmac256(sess.key, 32, (const uint8_t*)lab, strlen(lab), ks)) return false;
+        }
+        int hi = nib(hex[i * 2]), lo = nib(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (char)(((hi << 4) | lo) ^ ks[i % 32]);
+    }
+    out[n] = 0;
+    memset(ks, 0, sizeof(ks));
+    return true;
+}
+
 static void handleWifiSave() {
-    if (!guard(true)) return;
-    String s = server.arg("ssid"), p = server.arg("pass");
-    bool okLen = s.length() >= 1 && s.length() <= 32 && (p.length() == 0 || (p.length() >= 8 && p.length() <= 63));
-    if (!okLen) { sendErr(400, "len"); return; }
+    if (!guard(NEED_SET)) return;
+    String s = bodyArg("ssid");
+    char p[65];
+    if (!unseal(bodyArg("pe"), p, sizeof(p))) { sendErr(400, "form"); return; }
+    size_t pl = strlen(p);
+    bool okLen = s.length() >= 1 && s.length() <= 32 && (pl == 0 || (pl >= 8 && pl <= 63));
+    if (!okLen) { memset(p, 0, sizeof(p)); sendErr(400, "len"); return; }
     strlcpy(pendSsid, s.c_str(), sizeof(pendSsid));
-    strlcpy(pendPass, p.c_str(), sizeof(pendPass));
-    for (unsigned i = 0; i < p.length(); i++) p[i] = '0';
+    strlcpy(pendPass, p, sizeof(pendPass));
+    memset(p, 0, sizeof(p));
     wifiApplyPending = true;
     applyAt = millis() + WEB_APPLY_DELAY_MS;
     Serial.printf("[웹] Wi-Fi 를 '%s' 로 바꿉니다 (비밀번호 %u자 — 값은 찍지 않음)\n", pendSsid, (unsigned)strlen(pendPass));
@@ -330,7 +588,7 @@ static void handleWifiSave() {
 }
 
 static void handleWifiForget() {
-    if (!guard(true)) return;
+    if (!guard(NEED_ALL)) return;        // 지우면 디스코드·서버와 끊긴다 — «열기 포함» 코드로 연 세션만
     if (currentState != STATE_LOCKED) { sendErr(409, "state"); return; }   // 다시 켜므로 잠김일 때만 (원격 재부팅과 같은 이유)
     wifiForgetPending = true;
     applyAt = millis() + WEB_APPLY_DELAY_MS;
@@ -341,7 +599,7 @@ static void handleWifiForget() {
 }
 
 static void handleFwCheck() {
-    if (!guard(true)) return;
+    if (!guard(NEED_SET)) return;
     // 서버에서 새 판을 찾는 길은 아직 없다 — 판 번호·서버의 판 목록·받기 확인이 먼저다 (원격 펌웨어 업데이트 설계 1~3단계)
     JsonDocument d;
     d["current"] = buildStamp();
@@ -356,26 +614,33 @@ static void handleUploadDone() {
     if (!upAccepted) { sendErr(400, "file"); return; }
     upAccepted = false;
     if (upOk) {
-        Serial.println("[웹] 펌웨어를 올렸습니다 — 다시 켭니다");
+        Serial.println("[웹] 펌웨어를 올렸습니다 (크기·SHA-256 서명값과 일치) — 다시 켭니다");
         JsonDocument d;
         d["ok"] = true;
         sendJson(200, d);
         restartPending = true;
         applyAt = millis() + WEB_APPLY_DELAY_MS;
     } else {
-        Serial.printf("[웹] 펌웨어 올리기 실패: %s — 금고는 그대로 돕니다\n", Update.errorString());
+        Serial.printf("[웹] 펌웨어 올리기 실패: %s — 금고는 그대로 돕니다\n", Update.hasError() ? Update.errorString() : "크기 또는 SHA-256 가 서명값과 다름");
         logSetPaused(false);
         otaActive = false;
         sendErr(500, "update");
     }
 }
 
+// 머리줄 X-SS-File = "<바이트 수>:<SHA-256 16진수>" — 이 값이 서명 대상 몸통이다 (파일 몸통은 다 받은 뒤 이 값과 대조)
 static void handleUploadChunk() {
     HTTPUpload& up = server.upload();
     if (up.status == UPLOAD_FILE_START) {
         upAccepted = false;
         upOk = false;
-        upErr = guardWhy(true, &upErrCode);   // 거절이면 나머지 조각은 버리고 끝에서 답한다
+        String fh = server.header("X-SS-File");
+        upErr = guardWhy(NEED_ALL, &upErrCode, fh.c_str());   // 거절이면 나머지 조각은 버리고 끝에서 답한다
+        int colon = fh.indexOf(':');
+        if (!upErr) {
+            upWant = colon > 0 ? strtoul(fh.substring(0, colon).c_str(), NULL, 10) : 0;
+            if (upWant == 0 || colon < 0 || !fromHex(fh.substring(colon + 1), upWantSha, 32)) { upErr = "file"; upErrCode = 400; }
+        }
         if (!upErr && currentState != STATE_LOCKED) { upErr = "state"; upErrCode = 409; }   // 다 올리면 다시 켜므로 잠김일 때만
         if (upErr) {
             Serial.printf("[웹] 펌웨어 파일 올리기를 받지 않았습니다 (%s)\n", upErr);
@@ -384,16 +649,29 @@ static void handleUploadChunk() {
         upAccepted = true;
         otaActive = true;                // 금고 태스크가 솔레노이드·부저를 끄고 LCD 에 «OTA UPDATING» 을 띄운다 (규칙 4)
         logSetPaused(true);
-        Serial.printf("[웹] 펌웨어 파일 올리기 시작 (%s)\n", up.filename.c_str());
-        upOk = Update.begin(UPDATE_SIZE_UNKNOWN);
+        Serial.printf("[웹] 펌웨어 파일 올리기 시작 (%s · %u B)\n", up.filename.c_str(), (unsigned)upWant);
+        upGot = 0;
+        mbedtls_md_init(&upSha);
+        upOk = mbedtls_md_setup(&upSha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) == 0 &&
+               mbedtls_md_starts(&upSha) == 0 && Update.begin(upWant);
     } else if (up.status == UPLOAD_FILE_WRITE) {
-        if (upAccepted && upOk && Update.write(up.buf, up.currentSize) != up.currentSize) upOk = false;
+        if (upAccepted && upOk) {
+            upGot += up.currentSize;
+            upOk = upGot <= upWant && mbedtls_md_update(&upSha, up.buf, up.currentSize) == 0 &&
+                   Update.write(up.buf, up.currentSize) == up.currentSize;
+        }
     } else if (up.status == UPLOAD_FILE_END) {
-        if (upAccepted && upOk) upOk = Update.end(true);
-        else if (upAccepted) Update.abort();
+        if (upAccepted) {
+            uint8_t got[32];
+            bool same = upOk && upGot == upWant && mbedtls_md_finish(&upSha, got) == 0 && sameBytes(got, upWantSha, 32);
+            mbedtls_md_free(&upSha);
+            if (same) upOk = Update.end(true);
+            else { Update.abort(); upOk = false; }
+        }
     } else if (up.status == UPLOAD_FILE_ABORTED) {
         if (upAccepted) {
             Update.abort();
+            mbedtls_md_free(&upSha);
             upOk = false;
             Serial.println("[웹] 펌웨어 올리기가 중간에 끊겼습니다 — 금고는 그대로 돕니다");
             logSetPaused(false);
@@ -408,11 +686,13 @@ void webBegin() {
     if (serverStarted) return;
     jobQ = xQueueCreate(1, sizeof(WebJobMsg));
     doneQ = xQueueCreate(1, sizeof(WebDoneMsg));
-    static const char* hdrs[] = {"Cookie", "X-SS"};
-    server.collectHeaders(hdrs, 2);
+    static const char* hdrs[] = {"X-SS", "X-SS-Sid", "X-SS-Ctr", "X-SS-Mac", "X-SS-File"};
+    server.collectHeaders(hdrs, 5);
     server.on("/", HTTP_GET, handlePage);
     server.on("/api/hello", HTTP_GET, handleHello);
-    server.on("/api/login", HTTP_POST, handleLogin);
+    server.on("/api/login/start", HTTP_POST, handleLoginStart);
+    server.on("/api/login/finish", HTTP_POST, handleLoginFinish);
+    server.on("/api/login/lcd", HTTP_POST, handleLoginLcd);
     server.on("/api/logout", HTTP_POST, handleLogout);
     server.on("/api/status", HTTP_GET, handleStatus);
     server.on("/api/cmd", HTTP_POST, handleCmd);
@@ -425,8 +705,7 @@ void webBegin() {
     server.onNotFound(handleNotFound);
     server.begin();
     serverStarted = true;
-    Serial.printf("[웹] 관리 화면을 열었습니다 (80번 · 화면 gzip %u B · 웹 열기·잠금 %s)\n", (unsigned)WEB_PAGE_GZ_LEN,
-                  WEB_REMOTE_CONTROL ? "켬" : "꺼 둠");
+    Serial.printf("[웹] 관리 화면을 열었습니다 (80번 · 화면 gzip %u B · 로그인 = 관리자 비번 + 인증 코드)\n", (unsigned)WEB_PAGE_GZ_LEN);
 }
 
 void webSetupBegin(unsigned long sec) {
@@ -443,7 +722,7 @@ void webSetupBegin(unsigned long sec) {
     setupActive = true;
     setupLimitMs = sec * 1000UL;
     setupLastTouchMs = millis();
-    Serial.printf("[웹] 설정 모드를 열었습니다 — Wi-Fi '%s' (%s) · http://%s/ · 마지막 손길 뒤 %lu초까지 · 설정은 관리자 로그인 뒤에만\n",
+    Serial.printf("[웹] 설정 모드를 열었습니다 — Wi-Fi '%s' (%s) · http://%s/ · 마지막 손길 뒤 %lu초까지 · 로그인 = 관리자 비번 + LCD 코드\n",
                   SETUP_AP_SSID, locked ? "비밀번호 있음" : "비밀번호 없음 — src/.env 에 SETUP_AP_PASS 가 없거나 8자 미만",
                   WiFi.softAPIP().toString().c_str(), sec);
 }
@@ -465,6 +744,7 @@ void webStep() {
         if (WiFi.softAPgetStationNum() > 0) setupLastTouchMs = millis();   // 폰이 붙어 있는 동안은 닫지 않는다
         if (millis() - setupLastTouchMs >= setupLimitMs) webSetupStop();   // 닫힌 것은 netStep 이 로그로 남긴다
     }
+    if (hsLive && millis() - hsAt > HANDSHAKE_MS) { hsLive = false; memset(hsPriv, 0, sizeof(hsPriv)); }
     server.handleClient();
     if ((wifiApplyPending || wifiForgetPending || restartPending) && (long)(millis() - applyAt) >= 0) {
         if (wifiApplyPending) {
@@ -482,21 +762,139 @@ void webStep() {
     }
 }
 
+// ---------- 금고 태스크 — 인증 코드 칸 ----------
+static bool codeLive() { return wcode.code[0] && millis() - wcode.setAt < wcode.life; }
+static void codeClear() { memset(&wcode, 0, sizeof(wcode)); }
+
+// 디스코드 코드 암호문 풀기 — 서버와 같은 식 (임시 비밀번호 풀기와 같은 꼴, 라벨만 다르다):
+//   암호 키 = HMAC-SHA256(기기 키, "SSPI-WEB-CODE-v1") · 키 흐름 = HMAC-SHA256(암호 키, "<timestamp>:<nonce>") 앞 6바이트
+//   ⚠ 임시 비밀번호 작업이 main 에 들어오면 security.cpp 의 풀기와 라벨만 받는 함수 하나로 합친다
+static bool codeDecrypt(const char* cipherHex, long timestamp, const char* nonce, char* out) {
+    memset(out, 0, 7);
+    if (strlen(cipherHex) != 12) return false;
+    uint8_t encKey[32], stream[32];
+    char iv[48];
+    snprintf(iv, sizeof(iv), "%ld:%s", timestamp, nonce);
+    bool ok = hmac256((const uint8_t*)DERIVED_HMAC_KEY, strlen(DERIVED_HMAC_KEY), (const uint8_t*)CODE_LABEL, strlen(CODE_LABEL), encKey) &&
+              hmac256(encKey, 32, (const uint8_t*)iv, strlen(iv), stream);
+    for (int i = 0; ok && i < 6; i++) {
+        int hi = nib(cipherHex[i * 2]), lo = nib(cipherHex[i * 2 + 1]);
+        char c = (hi < 0 || lo < 0) ? 0 : (char)(((hi << 4) | lo) ^ stream[i]);
+        if (c < '0' || c > '9') ok = false;
+        else out[i] = c;
+    }
+    memset(encKey, 0, sizeof(encKey));
+    memset(stream, 0, sizeof(stream));
+    if (!ok) memset(out, 0, 7);
+    return ok;
+}
+
+void webCodeSetCommand(const char* args, long timestamp, const char* nonce) {
+    // args = "<분>:<범위 s|a>:<표식 8자리>:<암호문 12자>"
+    char buf[40], detail[64];
+    strlcpy(buf, args, sizeof(buf));
+    char* minS = strtok(buf, ":");
+    char* scS = strtok(NULL, ":");
+    char* tag = strtok(NULL, ":");
+    char* cip = strtok(NULL, ":");
+    int minutes = minS ? atoi(minS) : 0;
+    bool minOk = false;
+    for (uint8_t m : CODE_MINUTES_OK) if (minutes == m) minOk = true;
+    bool tagOk = tag && strlen(tag) == 8;
+    for (int i = 0; tagOk && i < 8; i++) tagOk = tag[i] >= '0' && tag[i] <= '9';
+    char code[7];
+    const char* why = !minOk ? "MIN" : !(scS && (scS[0] == 's' || scS[0] == 'a') && !scS[1]) ? "SCOPE" : !tagOk ? "TAG"
+                    : !cip || !codeDecrypt(cip, timestamp, nonce, code) ? "DECRYPT" : NULL;
+    if (why) {
+        snprintf(detail, sizeof(detail), "tag=%s,why=%s", tagOk ? tag : "-", why);
+        Serial.printf("[웹] 디스코드 웹 관리 코드를 받지 않았습니다 (%s)\n", why);
+        publishEvent("PIN_WEB_CODE_BAD", detail);
+        return;
+    }
+    bool replaced = codeLive();
+    codeClear();
+    memcpy(wcode.code, code, 7);
+    memset(code, 0, sizeof(code));
+    wcode.scope = scS[0] == 'a' ? SCOPE_ALL : SCOPE_SET;
+    wcode.lcd = false;
+    wcode.setAt = millis();
+    wcode.life = (unsigned long)minutes * 60UL * 1000UL;
+    strlcpy(wcode.tag, tag, sizeof(wcode.tag));
+    snprintf(detail, sizeof(detail), "tag=%s,min=%d,scope=%s,replaced=%d", wcode.tag, minutes, wcode.scope == SCOPE_ALL ? "all" : "set", replaced ? 1 : 0);
+    Serial.printf("[웹] 디스코드 웹 관리 코드를 받았습니다 (%s · %d분 · 표식 %s · 값은 찍지 않음)%s\n",
+                  wcode.scope == SCOPE_ALL ? "열기 포함" : "설정만", minutes, wcode.tag, replaced ? " — 옛 코드는 지움" : "");
+    publishEvent("PIN_WEB_CODE_SET", detail);
+}
+
 void webSafeStep() {
     if (safeRebootAt && (long)(millis() - safeRebootAt) >= 0) {
         Serial.flush();
         ESP.restart();
     }
+    if (wcode.code[0] && !codeLive()) {  // 안 쓰고 시간이 다 됨 — 디스코드 카드가 «만료» 로 바뀌게 알린다
+        char detail[24];
+        snprintf(detail, sizeof(detail), "tag=%s", wcode.lcd ? "lcd" : wcode.tag);
+        Serial.printf("[웹] 인증 코드가 쓰이지 않고 시간이 다 돼 지웠습니다 (%s)\n", wcode.lcd ? "LCD" : wcode.tag);
+        if (!wcode.lcd) publishEvent("PIN_WEB_CODE_EXPIRED", detail);
+        codeClear();
+    }
     if (!jobQ) return;
     WebJobMsg j;
     if (xQueueReceive(jobQ, &j, 0) != pdTRUE) return;
-    WebDoneMsg d = {0, 0, 0};
+    WebDoneMsg d;
+    memset(&d, 0, sizeof(d));
     if (j.kind == WEB_JOB_LOGIN) {
-        d.code = (int8_t)pinWebAdminCheck(j.arg, &d.wait, &d.fails);
+        if (!codeLive()) {
+            d.code = WEB_LOGIN_NOCODE;
+        } else {
+            uint8_t msg[LOGIN_MSG_BASE + 6];
+            memcpy(msg, j.msg, LOGIN_MSG_BASE);
+            memcpy(msg + LOGIN_MSG_BASE, wcode.code, 6);
+            uint16_t before; uint32_t w2; bool s2;
+            pinWebStatus(&before, &w2, &s2);
+            d.code = (int8_t)pinWebAdminCheck(msg, sizeof(msg), j.proof, d.key, &d.wait, &d.fails);
+            memset(msg, 0, sizeof(msg));
+            char detail[64];
+            if (d.code == PIN_WEB_OK || d.code == PIN_WEB_FACTORY) {
+                d.scope = wcode.scope;
+                d.lcd = wcode.lcd;
+                if (d.code == PIN_WEB_OK) {
+                    snprintf(detail, sizeof(detail), "tag=%s,scope=%s,ip=%s", wcode.lcd ? "lcd" : wcode.tag, wcode.scope == SCOPE_ALL ? "all" : "set", j.ip);
+                    publishEvent("PIN_WEB_LOGIN", detail);   // 디스코드에 «웹 관리자 로그인» — 모르는 로그인이면 바로 알게
+                }
+                codeClear();                 // 한 번 쓰면 끝
+            } else if (d.fails > before) {   // 확인값이 틀려 틀린 횟수가 늘었을 때만 코드 시도도 센다 (막힘·봉인으로 안 본 것은 안 셈)
+                wcode.tries++;
+                d.triesLeft = wcode.tries >= CODE_TRIES ? 0 : CODE_TRIES - wcode.tries;
+                snprintf(detail, sizeof(detail), "tag=%s,fails=%u,left=%u,ip=%s", wcode.lcd ? "lcd" : wcode.tag, d.fails, d.triesLeft, j.ip);
+                publishEvent("PIN_WEB_LOGIN_FAIL", detail);
+                if (!d.triesLeft) {
+                    Serial.printf("[웹] 같은 코드로 %u번 틀려 코드를 지웠습니다 (%s) — 새로 받아야 합니다\n", CODE_TRIES, wcode.lcd ? "LCD" : wcode.tag);
+                    snprintf(detail, sizeof(detail), "tag=%s", wcode.lcd ? "lcd" : wcode.tag);
+                    publishEvent("PIN_WEB_CODE_BURNED", detail);
+                    codeClear();
+                }
+            }
+        }
+    } else if (j.kind == WEB_JOB_LCD) {
+        codeClear();
+        uint32_t r = esp_random() % 1000000UL;
+        snprintf(wcode.code, sizeof(wcode.code), "%06lu", (unsigned long)r);
+        wcode.scope = SCOPE_SET;             // 금고 앞에 있다는 증거 — 설정만 (열기·펌웨어는 디스코드 «열기 포함» 코드로만)
+        wcode.lcd = true;
+        wcode.setAt = millis();
+        wcode.life = LCD_CODE_MS;
+        char note[17];
+        snprintf(note, sizeof(note), "WEB CODE %s", wcode.code);
+        lcdNote(note, LCD_CODE_MS);
+        memset(note, 0, sizeof(note));
+        Serial.printf("[웹] 설정 모드 — LCD 에 로그인 코드를 띄웠습니다 (%lu초 · 값은 찍지 않음)\n", LCD_CODE_MS / 1000);
+        d.code = WEB_DONE;
     } else {
         d.code = (int8_t)webCommand(j.kind);
         if (j.kind == WEB_JOB_REBOOT && d.code == WEB_DONE) safeRebootAt = millis() + 1500;
     }
     memset(&j, 0, sizeof(j));
     xQueueSend(doneQ, &d, 0);
+    memset(d.key, 0, sizeof(d.key));
 }
