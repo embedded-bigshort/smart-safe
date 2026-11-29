@@ -239,6 +239,8 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
                    "safe:pin:": "PIN_ISSUE", "safe:pin:cancel:": "PIN_CANCEL",
                    # ⚙️ 세부 설정 (관리자만) — 금고 재부팅: 세부 설정 → 재부팅 → 확인
                    "safe:adv": "ADV_SETTINGS", "safe:reboot": "CONFIRM_REBOOT", "safe:reboot_confirm": "REBOOT",
+                   # ⚠ 임시 — 솔레노이드 강제 작동: 세부 설정 → 작동 → 확인 (뺄 때 «forcepull» 로 찾는다)
+                   "safe:forcepull": "CONFIRM_FORCE_PULL", "safe:forcepull_confirm": "FORCE_PULL",
                    # 👥 사용자 관리 (관리자만) — 아래 «…:» 로 끝나는 이름은 뒤에 디스코드 숫자 ID 가 붙는다
                    "safe:users": "USER_LIST", "safe:users:back": "USER_LIST", "safe:users:pick": "USER_PICK",
                    "safe:fp:enroll:": "USER_ENROLL", "safe:fp:bind:": "USER_BIND", "safe:pw:bind:": "USER_PW_BIND",
@@ -247,7 +249,8 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
                    "safe:gone:del:": "USER_GONE_DEL", "safe:gone:keep:": "USER_GONE_KEEP"}
 # 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
 EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY",
-                   "REBOOT": ("REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED")}   # 재부팅은 잠김일 때만 — 아니면 거절 응답
+                   "REBOOT": ("REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED"),   # 재부팅은 잠김일 때만 — 아니면 거절 응답
+                   "FORCE_PULL": ("REMOTE_FORCE_PULL", "REMOTE_FORCE_PULL_REFUSED")}   # ⚠ 임시 — 잠김·열림 대기일 때만
 REBOOT_BACK_WAIT_SEC = 60      # 재부팅 뒤 금고가 다시 붙기(RECONNECT_SYNC)를 기다리는 상한
 STATE_KO = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림 · 곧 자동 잠금", "SOLENOID_ACTIVE": "🚪 문 열림",
             "OPEN": "🚪 문 열림", "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
@@ -341,23 +344,33 @@ def _settings_message(prefs, ephemeral=True, admin=False):
             + ([{"type": 14, "divider": True, "spacing": 1},
                 {"type": 9, "components": [{"type": 10, "content": "**👥 사용자 관리**\n-# 관리자만 · 역할·지문 등록"}],
                  "accessory": {"type": 2, "style": 1, "label": "관리", "custom_id": "safe:users"}},
-                {"type": 9, "components": [{"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 금고 재부팅"}],
+                {"type": 9, "components": [{"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 금고 재부팅 · 강제 작동"}],
                  "accessory": {"type": 2, "style": 2, "label": "열기", "custom_id": "safe:adv"}}] if admin else [])}]}
 
 
 def _adv_message():
-    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 지금은 금고 재부팅 한 줄."""
+    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 금고 재부팅 · ⚠ 임시 솔레노이드 강제 작동."""
     return {"flags": EPHEMERAL | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS, "components": [
         {"type": 17, "accent_color": 0x99AAB5, "components": [
             {"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 나에게만 보임"},
             {"type": 14, "divider": True, "spacing": 1},
             {"type": 9, "components": [{"type": 10, "content": "**🔁 금고 재부팅**\n-# 잠김일 때만 · 10초쯤 연결이 끊겨요"}],
-             "accessory": {"type": 2, "style": 4, "label": "재부팅", "custom_id": "safe:reboot"}}]}]}
+             "accessory": {"type": 2, "style": 4, "label": "재부팅", "custom_id": "safe:reboot"}},
+            # ⚠ 임시 — 솔레노이드 강제 작동 (사용자 2026-11-30 «임시로 디코에 강제 재부팅 밑에 강제 솔레노이드 작동 하는걸로 넣어둬줘»)
+            {"type": 9, "components": [{"type": 10, "content": "**⚡ 솔레노이드 강제 작동 (임시)**\n"
+                                                               "-# 뚜껑 스위치가 말을 안 들을 때만 · 잠김일 때만 · 걸쇠가 4초 풀려요"}],
+             "accessory": {"type": 2, "style": 4, "label": "작동", "custom_id": "safe:forcepull"}}]}]}
 
 
 def _reboot_confirm_message():
     return _eph("금고를 다시 켤까요? 잠김일 때만 되고, 10초쯤 연결이 끊겨요.", [{"type": 1, "components": [
         {"type": 2, "style": 4, "label": "다시 켜기", "emoji": {"name": "🔁"}, "custom_id": "safe:reboot_confirm"}]}])
+
+
+def _forcepull_confirm_message():
+    """⚠ 임시 — 솔레노이드 강제 작동 확인 (재부팅 확인과 같은 꼴)."""
+    return _eph("뚜껑 스위치와 상관없이 솔레노이드를 4초 켜서 걸쇠를 풀어요. 잠김일 때만 돼요.", [{"type": 1, "components": [
+        {"type": 2, "style": 4, "label": "지금 작동", "emoji": {"name": "⚡"}, "custom_id": "safe:forcepull_confirm"}]}])
 
 
 # --- 사람별 알림 설정 (retained) -------------------------------------------------
@@ -524,6 +537,16 @@ def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
     st, err = None, ""
     if row and mode == "reboot":
         _after_reboot(app_id, token, row, start_offset, sent_at, nonce)
+        return
+    if row and mode == "forcepull":   # ⚠ 임시 — 솔레노이드 강제 작동
+        state = row.get("state", "?")
+        if row.get("detail") == "REMOTE_FORCE_PULL":
+            text, result = "⚡ 솔레노이드를 켰어요. 4초 동안 걸쇠가 풀려 있으니 지금 뚜껑을 당기세요.", "금고가 받음"
+        else:
+            text, result = f"잠김일 때만 돼요 (지금 {STATE_KO.get(state, state)}).", f"거절 — 금고 상태 {state}"
+        st, err = _webhook("PATCH", app_id, token, data={"content": text, "components": [], "allowed_mentions": NO_MENTIONS})
+        log(f"[인터랙션 결과] action=FORCE_PULL {result} broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
+            f"디스코드={st}" + (f" 이유={err}" if err else ""))
         return
     if row:
         result = f"금고 응답 {row.get('state')} broker={row.get('broker')}"
@@ -880,7 +903,7 @@ def handle_discord_interaction(raw_bytes, headers):
         log(f"[알림 설정] {name}={prefs[name]} user_id={user_id} 이름={who} 발행={ok}")
         # 버튼 달린 메시지를 그 자리에서 고친다 (고칠 때는 «나에게만» 플래그를 다시 주지 않는다)
         return 200, {"type": R_UPDATE, "data": _settings_message(prefs, ephemeral=False, admin=(grade == "관리자"))}
-    if action in ("ADV_SETTINGS", "CONFIRM_REBOOT", "REBOOT") and grade != "관리자":
+    if action in ("ADV_SETTINGS", "CONFIRM_REBOOT", "REBOOT", "CONFIRM_FORCE_PULL", "FORCE_PULL") and grade != "관리자":
         log(f"[세부 설정] 거부 — 관리자 아님 action={action} user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _eph("세부 설정은 디스코드 관리자 권한이 있는 사람만 쓸 수 있어요.")}
     if action == "ADV_SETTINGS":
@@ -889,14 +912,18 @@ def handle_discord_interaction(raw_bytes, headers):
     if action == "CONFIRM_REBOOT":
         log(f"[세부 설정] 재부팅 확인 물음 user_id={user_id} 이름={who}")
         return 200, {"type": R_MESSAGE, "data": _reboot_confirm_message()}
+    if action == "CONFIRM_FORCE_PULL":   # ⚠ 임시 — 솔레노이드 강제 작동
+        log(f"[세부 설정] 강제 작동 확인 물음 user_id={user_id} 이름={who}")
+        return 200, {"type": R_MESSAGE, "data": _forcepull_confirm_message()}
 
     mode = ("confirm" if key == "safe:unlock_confirm" else "reboot" if key == "safe:reboot_confirm"
-            else ("slash" if itype == 2 else "card"))
-    if mode in ("confirm", "reboot"):
+            else "forcepull" if key == "safe:forcepull_confirm" else ("slash" if itype == 2 else "card"))
+    if mode in ("confirm", "reboot", "forcepull"):
         msg_id = str((inter.get("message") or {}).get("id", ""))
         if not _remember_once(_used_confirm_messages, msg_id):
             log(f"[인터랙션 거부] 이미 누른 확인 버튼 action={action} message_id={msg_id} user_id={user_id}")
-            again = "다시 열려면 조작 카드에서 열기를" if mode == "confirm" else "다시 켜려면 세부 설정에서 재부팅을"
+            again = {"confirm": "다시 열려면 조작 카드에서 열기를", "reboot": "다시 켜려면 세부 설정에서 재부팅을",
+                     "forcepull": "다시 하려면 세부 설정에서 강제 작동을"}[mode]
             return 200, {"type": R_UPDATE, "data": {"content": f"이미 누른 확인이에요. {again} 눌러 주세요.",
                                                     "components": [], "allowed_mentions": NO_MENTIONS}}
 
@@ -907,14 +934,14 @@ def handle_discord_interaction(raw_bytes, headers):
     log(f"[인터랙션] {key} → {action} mode={mode} nonce={payload['nonce']} user_id={user_id} 이름={who} 등급={grade}")
     if not publish_mqtt(TOPIC_CMD, json.dumps(payload)):
         fail = "명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요."
-        if mode in ("confirm", "reboot"):
+        if mode in ("confirm", "reboot", "forcepull"):
             return 200, {"type": R_UPDATE, "data": {"content": fail, "components": [], "allowed_mentions": NO_MENTIONS}}
         return 200, {"type": R_MESSAGE, "data": _eph(fail)}
     threading.Thread(target=_after_command, daemon=True,
                      args=(app_id, token, mode, action, start_offset, sent_at, payload["nonce"])).start()
-    if mode in ("confirm", "reboot"):
-        return 200, {"type": R_UPDATE, "data": {"content": "🔓 여는 중…" if mode == "confirm" else "🔁 다시 켜라고 보내는 중…",
-                                                "components": [], "allowed_mentions": NO_MENTIONS}}
+    if mode in ("confirm", "reboot", "forcepull"):
+        sending = {"confirm": "🔓 여는 중…", "reboot": "🔁 다시 켜라고 보내는 중…", "forcepull": "⚡ 솔레노이드를 켜라고 보내는 중…"}[mode]
+        return 200, {"type": R_UPDATE, "data": {"content": sending, "components": [], "allowed_mentions": NO_MENTIONS}}
     if mode == "card":
         return 200, {"type": R_DEFER_UPDATE}          # 카드는 리스너가 고친다 — 여기서는 받았다는 표시만
     return 200, {"type": R_DEFER_MESSAGE, "data": {"flags": EPHEMERAL}}

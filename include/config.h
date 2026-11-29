@@ -14,6 +14,12 @@ const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
 // ⚠ 임시 — 뚜껑 스위치 없이 열던 시절의 길(인증되면 곧바로 솔레노이드 · 잠김 중 풀림을 경보로 안 봄). 사유·경과는 main.cpp lidPoll 위 주석.
 //   지금은 false = 계획대로(당겨서 스위치가 풀리면 솔레노이드). 키패드(tempPullNow·# 길게)와 뚜껑 처리가 같이 본다.
 const bool TEMP_LOCK_NO_LID = false;
+// ⚠ 임시 — 디스코드 «⚙️ 세부 설정» 의 «⚡ 솔레노이드 강제 작동» (명령 FORCE_PULL · main.cpp processIncomingCommand).
+//   2026-11-30 00시쯤 테이프가 뚜껑 스위치를 반쯤 눌러 두어 인증해도 «당김» 이 안 잡혀 금고가 안 열렸다. 시연 중에 그러면 무선 업로드 없이
+//   디스코드에서 바로 걸쇠를 풀려고 넣었다 (사용자 2026-11-30 «그거 하나 넣어놔줘 임시로 디코에 강제 재부팅 밑에 강제 솔레노이드 작동 하는걸로
+//   넣어둬줘 코드도 임시로 만들어서 넣고 시연하다가 이런 불상사가 생기면 안되니까»). false 면 금고가 명령을 거절한다.
+//   뺄 때는 «FORCE_PULL» 로 찾아 펌웨어·두 서버·리스너·사용설명서에서 한 번에 지운다.
+const bool TEMP_REMOTE_FORCE_PULL = true;
 // 임시 걸쇠 잠금(main.cpp STATE_OPEN 의 TEMP_LOCK_NO_LID 블록)이 쓰는 값 — 키패드 절 «임시 잠금» 주석에서 함께 옮김
 const unsigned long TEMP_OT_SETTLE_MS  = 300;    // 열림이 된 뒤 OT 를 안 보는 시간 (임시값 — 에이전트 판단 · ⑥ 에서 1.5초 → 0.3초)
 const unsigned long TEMP_OT_HELD_MS    = 2000;   // ⑤ 걸쇠가 «들어감» 인 채 이만큼 그대로면 닫혀 눌린 것으로 본다 (임시값 — 에이전트 판단:

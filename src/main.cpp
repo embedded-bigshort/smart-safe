@@ -1006,6 +1006,23 @@ void processIncomingCommand(const char* jsonStr) {
             Serial.printf("[안내] 원격 재부팅은 잠김일 때만 받습니다 (지금 %s) — 다시 켜지 않았습니다\n", stateCode(currentState));
             publishEvent(stateCode(currentState), "REMOTE_REBOOT_REFUSED");
         }
+    } else if (strcmp(cmd, "FORCE_PULL") == 0) {
+        // ⚠ 임시 — 디스코드 «⚡ 솔레노이드 강제 작동» (사유·뺄 때 = include/config.h TEMP_REMOTE_FORCE_PULL 주석).
+        //   뚜껑 스위치와 상관없이 tempPullNow 와 같은 길로 솔레노이드 SOLENOID_PULSE_MS → 뒤는 기존대로(통전 끝 → 열림 → 걸쇠 → 닫는 중 → 잠김).
+        //   잠김·열림 대기일 때만 받는다 — 그 밖의 상태(열림·닫는 중·경보 중)에는 걸쇠를 풀 까닭이 없다. 안전 상한 SOLENOID_MAX_ON_MS 는 그대로.
+        //   «받았다» 를 지금 상태 그대로 먼저 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
+        if (TEMP_REMOTE_FORCE_PULL && (currentState == STATE_LOCKED || currentState == STATE_OPENING_WINDOW)) {
+            publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL");
+            Serial.printf("[명령 집행] ⚠ 임시 — 디스코드 강제 솔레노이드: 뚜껑 스위치 없이 %lu초 켭니다\n", SOLENOID_PULSE_MS / 1000);
+            if (currentState == STATE_LOCKED) changeState(STATE_OPENING_WINDOW, "REMOTE_FORCE_PULL");
+            lidClosedSince = 0;
+            solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+            changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+        } else {
+            Serial.printf("[안내] 강제 솔레노이드는 잠김·열림 대기일 때만 (지금 %s)%s\n", stateCode(currentState),
+                          TEMP_REMOTE_FORCE_PULL ? "" : " · TEMP_REMOTE_FORCE_PULL 꺼짐");
+            publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL_REFUSED");
+        }
     } else if (strcmp(cmd, "FP_SYNC") == 0) {
         // 서버가 목록을 다시 달라고 함 (서버가 새로 켜졌을 때 등) — 지문·비번 칸 목록만 보낸다. 서버 표(FP_ROW)는 아직 받지 않는다
         fpSendSlots();

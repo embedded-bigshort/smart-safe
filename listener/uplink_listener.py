@@ -145,7 +145,8 @@ TEMP_PIN_NAME = dp.TEMP_PIN_NAME   # 디스코드에서 발급하는 1회용 번
 OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VERIFIED": "지문인식",
                "FINGERPRINT_AUTH": "지문인식", "KEYPAD_VERIFIED": "비밀번호", "KEYPAD_AUTH": "비밀번호",
                "PIN_VERIFIED": "비밀번호", "TEMP_PIN_VERIFIED": TEMP_PIN_NAME, "TEMP_PIN_AUTH": TEMP_PIN_NAME,
-               "MANUAL_SERIAL_AUTH": "시리얼(시험)"}
+               "MANUAL_SERIAL_AUTH": "시리얼(시험)",
+               "REMOTE_FORCE_PULL": "솔레노이드 강제 작동"}   # ⚠ 임시 — 디스코드 세부 설정의 강제 작동 (뺄 때 «FORCE_PULL»)
 LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
 # 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
@@ -685,6 +686,27 @@ def _flow_reboot(now, control):
     PANEL.show_control(*control)
 
 
+# ⚠ 임시 — 디스코드 «⚡ 솔레노이드 강제 작동» (서버 FORCE_PULL · 사유 = 펌웨어 include/config.h TEMP_REMOTE_FORCE_PULL 주석).
+#   뺄 때 «FORCE_PULL» 로 찾는다. 누른 사람(ACTOR)은 한 번 읽으면 지워지므로, 기록 카드에서 읽은 사람을 여기 두었다가 뒤따르는
+#   열림 카드의 «연 사람» 에 쓴다 (디스코드 원격 열기와 같게). 둘 다 패널 워커가 차례대로 돌리므로 기록 카드가 먼저다.
+_force_pull_by = {"who": None, "at": 0.0}
+
+
+def _flow_force_pull(now, control):
+    """«⚡ 솔레노이드 강제 작동» / «@누른 사람 · 시각» — 재부팅 기록 카드와 같은 꼴."""
+    who = _actor_who("FORCE_PULL", ACTOR_WAIT_SEC) or "알 수 없음"
+    _force_pull_by.update(who=who, at=now)
+    PANEL.post_record("⚡ 솔레노이드 강제 작동", f"{who} · {dp.ts_short(now)}", dp.GRAY)
+    PANEL.show_control(*control)
+
+
+def _flow_force_open(title, now, ping):
+    """강제 작동으로 잠김 → 열림 — 연 사람 = 바로 앞 기록 카드의 누른 사람."""
+    by = _force_pull_by
+    who = by["who"] if by["who"] and now - by["at"] <= ACTOR_KEEP_SEC else "누른 사람 모름"
+    _flow_open(title, now, ping, None, who)
+
+
 def _panel_event(d, prev, state, detail):
     """금고 사건 → 채널 카드 (_lock 안에서 부른다 — 디스코드 호출은 패널 워커가 차례대로 한다)."""
     now = time.time()
@@ -697,7 +719,17 @@ def _panel_event(d, prev, state, detail):
         return
     if detail == "REMOTE_REBOOT_REFUSED":    # 잠김이 아니라 금고가 거절 — 누른 사람에게만 서버가 알린다, 채널 카드는 그대로
         return
+    # ⚠ 임시 — 솔레노이드 강제 작동: 금고는 지금 상태 그대로 «받았다» 를 먼저 보내고(state == prev → 기록 카드 한 장),
+    #   잠김이었으면 같은 detail 로 열림 대기가 된다(아래 OPENING_WINDOW → 열림 카드). 거절은 재부팅 거절처럼 채널에 안 올린다.
+    if detail == "REMOTE_FORCE_PULL" and state == prev:
+        PANEL.submit("솔레노이드 강제 작동", _flow_force_pull, now, _control_args(d))
+        return
+    if detail == "REMOTE_FORCE_PULL_REFUSED":
+        return
     if state == prev and state != "LOCKED":
+        return
+    if state == "OPENING_WINDOW" and detail == "REMOTE_FORCE_PULL":
+        PANEL.submit("열림", _flow_force_open, f"🔓 열림 · {OPEN_METHOD[detail]}", now, _ping("activity"))
         return
     if state == "OPENING_WINDOW":
         method = OPEN_METHOD.get(detail, "확인 안 된 방법")
