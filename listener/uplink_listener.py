@@ -151,6 +151,7 @@ LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED":
 # 이름이 FP_ 로 시작하는 것은 다 여기에 든다(서버↔금고 지문 메시지의 FP_SLOTS·FP_DENIED 등 포함).
 NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED", "FP_ENROLLED",
                     "FP_ENROLL_FAIL", "FP_CLEARED", "POWER_LOST", "POWER_RESTORED", "BATT_REPLACED"}
+# 이름이 PIN_ 로 시작하는 것(비번 칸 목록 PIN_SLOTS · 비번 일치 PIN_MATCH «id=칸»)도 «일어난 일» 이다
 # 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV> batt_s=<누적 초>»
 #   · «12V_BACK mv=<IO36 mV> slept_s=<이번 비상 모드 초> batt_s=<누적 초>» — batt_s 는 2026-11-28 펌웨어부터)
 POWER_EVENTS = {"POWER_LOST", "POWER_RESTORED"}
@@ -232,6 +233,7 @@ class DeviceState:
         self.offline_epoch = None     # OFFLINE 을 받은 시각 (epoch — 카드 «연결 끊김 · N분 전»)
         self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
         self.last_fp = None           # 마지막 지문 일치 (지문 번호, 받은 시각 epoch) — 지문으로 연 사람 적기
+        self.last_pin = None          # 마지막 비번 일치 (비번 칸, 받은 시각 epoch) — 비번으로 연 사람 적기 (0 = 로컬 관리자)
         self.power_lost_at = None     # POWER_LOST 가 일어난 시각 (epoch) — 있는 동안 이어지는 끊김은 «예상된 끊김»
         self.power_lost_mv = None     # 그때 IO36 mV
         self.power_back_mono = None   # 전원 끊김 뒤 금고가 다시 실시간 신호를 보낸 시각 (monotonic) — POWER_RESTORED 기다림
@@ -681,8 +683,12 @@ def _panel_event(d, prev, state, detail):
             # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다
             fp = d.last_fp
             fixed = _slot_who(int(fp[0])) if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름"
+        elif method == "비밀번호":
+            # «비밀번호 · @이름» — 금고는 칸 번호(PIN_MATCH)만 알린다, 이름은 원장 pw 에서 붙인다
+            pin = d.last_pin
+            fixed = _pin_who(int(pin[0])) if pin and now - pin[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
         else:
-            fixed = "금고 앞"      # 비밀번호·시리얼은 누가 쳤는지 금고가 모른다
+            fixed = "금고 앞"      # 시리얼·임시 비번은 누가 쳤는지 금고가 모른다
         PANEL.submit("열림", _flow_open, f"🔓 열림 · {method}", now, _ping("activity"), action, fixed)
     elif state in ("SOLENOID_ACTIVE", "OPEN"):
         if prev not in ("SOLENOID_ACTIVE", "OPEN"):
@@ -724,6 +730,16 @@ def _slot_who(slot):
     if r:
         return f"@{r.get('name') or r.get('handle') or r.get('id')}"
     return FINGER_NAMES.get(str(slot), f"주인 없는 지문 {slot}번")
+
+
+def _pin_who(slot):
+    """비번으로 연 «누가» — 0 = 로컬 관리자, 원장 pw 로 묶였으면 «@이름», 아니면 «주인 없는 비번 N번». _lock 안에서 부른다."""
+    if slot == 0:
+        return "로컬 관리자"
+    for r in _users.values():
+        if r.get("pw") and int(r["pw"]) == slot:
+            return f"@{r.get('name') or r.get('handle') or r.get('id')}"
+    return f"주인 없는 비번 {slot}번"
 
 
 def _flow_fp_limit(state, detail, now, control):
@@ -832,7 +848,8 @@ def _role_watch_once(people):
             with _lock:
                 control = _control_args(_dev(DEFAULT_TARGET_DSN))
             PANEL.post_gone(f"⚠️ «{DISCORD_USER_ROLE_NAME}» 역할이 빠져 {who} 님의 열쇠를 껐어요. 지울지 정해 주세요.",
-                            f"⚠️ 열쇠 꺼짐 · {who}", f"지문 {slots or '-'}번 · {dp.ts_short(now)}", uid, _resolve_ping("warn"))
+                            f"⚠️ 열쇠 꺼짐 · {who}", f"지문 {slots or '-'}번 · 비번 {new.get('pw') or '-'}번 · {dp.ts_short(now)}",
+                            uid, _resolve_ping("warn"))
             PANEL.show_control(*control)
         elif grade and r.get("state") == "off" and r.get("off_why") == "ROLE_LOST":
             new.update(state="active", off_why=None, off_at=None, grade=grade, off_kept_by=None)
@@ -1120,11 +1137,13 @@ def on_event(broker, payload, raw, retained):
         if state in POWER_EVENTS:
             _on_power(d, device, state, detail, broker, retained, payload.get("ts"))
             return
-        if state in NON_STATE_EVENTS or str(state).startswith("FP_"):
+        if state in NON_STATE_EVENTS or str(state).startswith(("FP_", "PIN_")):
             # 지문 일치·불일치 같은 «일어난 일» — 금고 상태는 그대로 두고, 일치면 번호만 기억한다
             m = re.search(r"id=(\d+)", str(detail))
             if state == "FP_MATCH" and m:
                 d.last_fp = (m.group(1), time.time())
+            if state == "PIN_MATCH" and m:
+                d.last_pin = (m.group(1), time.time())
             mine = not retained and broker == LOCAL_BROKER_NAME and PANEL is not None
             if state == "BATT_REPLACED":
                 record("INFO", device, "새 9V 배터리로 바꿈 (금고 안 관리자 메뉴 5)", detail=detail, broker=broker,
