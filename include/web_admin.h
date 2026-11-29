@@ -8,6 +8,9 @@
 //   3. 그 뒤 요청마다 세션 열쇠로 서명하고 번호를 붙인다 — 엿본 요청을 다시 보내거나 가로채 쓸 수 없다. 새 Wi-Fi 비번은 가려서 보낸다.
 //   코드는 평소에는 디스코드가 준다(서버가 만들어 서명된 명령 WEB_CODE_SET 으로 보냄 — 범위 «설정만» · «열기 포함» 이 코드에 붙는다).
 //   설정 모드는 Wi-Fi 가 끊긴 때라 디스코드가 닿지 않는다 — 금고 LCD 에 코드를 띄운다(범위 «설정만»).
+//   처음 설정 = 설정 모드 + 관리자 비번이 아직 출고값(0000): 코드 없이 비번만으로 들어와 Wi-Fi 만 정한다(범위 «처음 설정»).
+//     평소 화면에서는 출고 비번을 받지 않는다 — 키패드에서 바꾼 뒤 디스코드 코드로 들어온다.
+//   설정 모드에서 Wi-Fi 를 저장하면 설정용 Wi-Fi 를 닫지 않고 붙어 본다 — 화면이 «집 Wi-Fi 의 IP · 서버 연결» 을 보고 «마치기» 로 닫는다.
 //   틀린 횟수·제한·봉인은 키패드와 같이 센다(keypad.cpp pinWebAdminCheck). 같은 코드로 3번 틀리면 코드를 지운다.
 //
 // 태스크 (docs/tasks.md 규칙):
@@ -31,8 +34,8 @@ void webSafeStep();                      // loop() 에서 매번 — 웹이 넘�
 //   timestamp·nonce = 그 명령 자신의 값 (암호문을 푸는 데 쓴다). 서버로 PIN_WEB_CODE_SET 또는 PIN_WEB_CODE_BAD 를 보낸다
 void webCodeSetCommand(const char* args, long timestamp, const char* nonce);
 
-// 웹이 금고 태스크에 넘기는 일 — webCommand 의 인자 (LOGIN·LCD 는 web_admin.cpp 가 직접 처리)
-enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD };
+// 웹이 금고 태스크에 넘기는 일 — webCommand 의 인자 (LOGIN·LCD·SETUP_DONE 은 web_admin.cpp 가 직접 처리)
+enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD, WEB_JOB_SETUP_DONE };
 // webCommand 의 답
 enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1 };
 int webCommand(uint8_t job);             // main.cpp 가 정의 — 열기·잠그기·다시 켜기 판정은 상태 머신 쪽에 둔다

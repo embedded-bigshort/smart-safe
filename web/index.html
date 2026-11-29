@@ -71,11 +71,15 @@ details{border-top:1px solid var(--ln);margin-top:14px;padding-top:12px}
 summary{cursor:pointer;font-weight:600}
 .bar{height:8px;border-radius:99px;background:var(--sf2);overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;width:0;background:var(--ac);transition:width .2s}
 .login{max-width:380px;margin:9vh auto 0}
-.steps{display:none;list-style:none;margin:0 0 4px;padding:0;gap:8px;font-size:13px;color:var(--mu)}
-.steps li{flex:1;padding-bottom:6px;border-bottom:2px solid var(--ln)}.steps li.on{color:var(--tx);border-bottom-color:var(--ac);font-weight:600}
-.b-only{display:none!important}
-#vLogin[data-lay=b] .steps{display:flex}#vLogin[data-lay=b] .b-only{display:flex!important}
-#vLogin[data-lay=b][data-step="1"] #lgP2,#vLogin[data-lay=b][data-step="2"] #lgP1{display:none}
+.where{margin-top:12px;background:var(--sf2);border-radius:12px;padding:10px 12px}
+.where .wk{display:block;font-size:12px;color:var(--mu);margin-bottom:6px}
+.path{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;font-size:14px;font-weight:600}
+.path b{white-space:nowrap}.path i{font-style:normal;color:var(--mu);font-weight:400}
+.ck .v{display:inline-flex;align-items:center;gap:8px;text-align:right}
+.todo{list-style:none;margin:6px 0 0;padding:0;counter-reset:t}
+.todo li{counter-increment:t;padding:10px 0 0 30px;position:relative}
+.todo li:before{content:counter(t);position:absolute;left:0;top:10px;width:20px;height:20px;border-radius:50%;background:var(--sf2);font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.todo li>span{font-weight:600}.todo .where{margin-top:8px}
 .otp{letter-spacing:.45em;font-size:22px;text-align:center;font-variant-numeric:tabular-nums;padding-left:.45em}
 .hint{font-size:13px;color:var(--mu);margin:8px 0 0}
 .lnk{background:none;border:0;color:var(--mu);margin-top:10px;cursor:pointer;width:100%;justify-content:center;font-size:14px}
@@ -95,29 +99,26 @@ body.hasdraft{padding-bottom:84px}
 <svg width="0" height="0" style="position:absolute"><symbol id="safe" viewBox="0 0 48 48"><rect x="5" y="6" width="38" height="34" rx="6" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="24" cy="23" r="7" fill="none" stroke="currentColor" stroke-width="3"/><path d="M24 16v3M24 27v3M17 23h3M28 23h3" stroke="currentColor" stroke-width="2.4"/><path d="M11 40v3M37 40v3" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol></svg>
 
 <!-- 1. 로그인 (메인 접속 페이지) — 관리자 비밀번호 + 인증 코드 (평소 = 디스코드 · 설정 모드 = 금고 LCD) -->
-<section id="vLogin" class="wrap hide" data-lay="a" data-step="1">
+<section id="vLogin" class="wrap hide">
   <div class="login">
     <div class="hd">
       <svg width="56" height="56"><use href="#safe"/></svg>
       <div style="font-size:20px;font-weight:700">스마트 금고</div>
       <div class="muted small" id="lgSub">ss-esp32.local</div>
     </div>
-    <div class="banner hide" id="lgSetup">설정 모드예요. 금고가 저장된 Wi-Fi 에 붙지 못해 직접 Wi-Fi 를 열었어요. 여기서는 Wi-Fi 설정만 할 수 있어요. <b id="lgLeft"></b></div>
+    <div class="banner hide" id="lgSetup"><span id="lgSetupT"></span> <b id="lgLeft"></b></div>
     <form class="card" id="fLogin" autocomplete="off">
-      <ol class="steps"><li id="st1" class="on">1 비밀번호</li><li id="st2">2 인증 코드</li></ol>
-      <div id="lgP1">
-        <label for="pin">관리자 비밀번호</label>
-        <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="숫자 4~8자리">
-        <button type="button" class="btn pri wide b-only" id="bNext" style="margin-top:14px">다음</button>
-      </div>
-      <div id="lgP2">
-        <label for="code">인증 코드 <span id="codeFrom">· 디스코드</span></label>
+      <label for="pin">관리자 비밀번호</label>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="숫자 4~8자리">
+      <div class="where hide" id="pinWhere"><span class="wk">처음 비밀번호 (키패드에서 바꾸기 전까지)</span><div class="path"><b>0000</b></div></div>
+      <div id="codeBox">
+        <label for="code">인증 코드 6자리</label>
         <input id="code" class="otp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="······">
-        <p class="hint" id="codeHint"></p>
+        <div class="where"><span class="wk">코드 받는 곳</span><div class="path" id="codePath"></div></div>
         <button type="button" class="btn wide hide" id="bLcd" style="margin-top:10px">금고 화면에 코드 띄우기</button>
-        <button class="btn pri wide" id="bLogin" style="margin-top:14px">로그인</button>
-        <button type="button" class="lnk b-only" id="bBack">← 비밀번호 다시 넣기</button>
+        <p class="hint" id="codeHint"></p>
       </div>
+      <button class="btn pri wide" id="bLogin" style="margin-top:14px">로그인</button>
       <div class="msg" id="lgMsg"></div>
     </form>
     <p class="foot">🔒 비밀번호와 코드는 금고로 보내지 않아요. 브라우저와 금고가 그 자리에서 맞춘 열쇠로 확인값만 주고받아요. 틀린 횟수는 키패드와 같이 세요.</p>
@@ -136,7 +137,7 @@ body.hasdraft{padding-bottom:84px}
     <button class="btn" id="bOut" style="padding:6px 12px">로그아웃</button>
   </header>
   <div class="wrap">
-    <div class="banner hide" id="mSetup">설정 모드 — 쓸 Wi-Fi 를 저장하면 금고가 그 Wi-Fi 로 다시 붙어요. 남은 시간 <b id="mLeft"></b></div>
+    <div class="banner hide" id="mSetup"><span id="mSetupT"></span> 남은 시간 <b id="mLeft"></b></div>
     <nav class="tabs" id="tabs">
       <button data-t="st" class="on">상태</button><button data-t="wf">Wi-Fi</button><button data-t="dv">기기 설정</button><button data-t="fw">펌웨어</button>
     </nav>
@@ -166,28 +167,51 @@ body.hasdraft{padding-bottom:84px}
 
     <!-- Wi-Fi -->
     <div id="tWf" class="grid two hide">
-      <div class="card">
+      <div class="card hide" id="firstCard">
+        <h2>처음 설정</h2>
+        <p class="muted small" style="margin-top:0">여기서는 금고를 집 Wi-Fi 에 붙이는 것만 해요. 열기·펌웨어는 설정을 마치고 관리자 비번을 바꾼 뒤에 돼요.</p>
+        <div class="where"><span class="wk">기기 번호</span><div class="path"><b id="fDsn">—</b></div></div>
+        <p class="hint">서버가 이 번호로 금고를 알아봐요. 디스코드와 이어지려면 이 번호가 서버에 등록돼 있어야 해요.</p>
+      </div>
+      <div class="card" id="wfNow">
         <h2>지금 연결</h2>
         <div class="row"><span class="k">Wi-Fi 이름</span><span class="v" id="wSsid">—</span></div>
         <div class="row"><span class="k">신호</span><span class="v" id="wRssi">—</span></div>
-        <div class="row"><span class="k">IP 주소</span><span class="v" id="wIp">—</span></div>
-        <div class="row"><span class="k">주소</span><span class="v">ss-esp32.local</span></div>
+        <div class="row"><span class="k">주소</span><span class="v" id="wAddr">—</span></div>
         <details><summary>저장된 Wi-Fi 지우기</summary>
           <p class="muted small">지우면 금고가 다시 켜지고 설정 모드가 열려요. 그동안에도 키패드·지문으로는 열 수 있어요.</p>
           <button class="btn bad" id="bForget">지우고 다시 켜기</button>
           <p class="muted small sc-note hide">지우면 디스코드와도 끊겨서 «열기 포함» 코드로 로그인했을 때만 돼요.</p>
         </details>
       </div>
-      <div class="card">
-        <h2>다른 Wi-Fi 로 바꾸기</h2>
+      <div class="card" id="wfPick">
+        <h2 id="wfPickT">다른 Wi-Fi 로 바꾸기</h2>
         <button class="btn" id="bScan">주변 Wi-Fi 찾기</button>
         <ul class="net" id="nets" style="margin-top:10px"></ul>
         <form id="fWifi" class="hide">
           <label>고른 Wi-Fi</label><input type="text" id="wfSsid" readonly>
           <label for="wfPass">비밀번호</label><input type="password" id="wfPass" autocomplete="off">
-          <button class="btn pri wide" style="margin-top:14px">저장하고 다시 붙기</button>
+          <button class="btn pri wide" style="margin-top:14px" id="bWfSave">저장하고 다시 붙기</button>
         </form>
         <div class="msg" id="wfMsg"></div>
+      </div>
+      <!-- 설정 모드 — 새 Wi-Fi 에 붙어 본 결과 (설정용 Wi-Fi 는 «마치기» 까지 열어 둔다) -->
+      <div class="card hide" id="ckCard" style="grid-column:1/-1">
+        <h2>연결 확인</h2>
+        <div class="row ck"><span class="k">집 Wi-Fi</span><span class="v" id="ckWifi">—</span></div>
+        <div class="row ck"><span class="k">금고 주소</span><span class="v" id="ckAddr">—</span></div>
+        <div class="row ck"><span class="k">서버 · 디스코드</span><span class="v" id="ckSrv">—</span></div>
+        <p class="hint" id="ckHint"></p>
+        <button class="btn pri wide" id="bFinish" style="margin-top:14px" disabled>마치기</button>
+        <div class="msg" id="ckMsg"></div>
+        <div class="hide" id="ckNext">
+          <p style="margin:14px 0 0;font-weight:700">이제 할 일</p>
+          <ol class="todo">
+            <li id="todoPin"><span>금고 키패드에서 관리자 비번 바꾸기</span><div class="where"><span class="wk">키패드</span><div class="path"><b>* 2초</b><i>›</i><b>0000 #</b><i>›</i><b>새 비번 # 두 번</b></div></div></li>
+            <li><span>디스코드에서 인증 코드 받기</span><div class="where"><span class="wk">받는 곳</span><div class="path"><b>디스코드 금고 채널</b><i>›</i><b>🔔 알림 설정</b><i>›</i><b>🌐 웹 관리 코드</b></div></div></li>
+            <li><span>휴대폰을 집 Wi-Fi 로 돌리고 열기</span><div class="where"><span class="wk">주소</span><div class="path"><b id="todoAddr">—</b></div></div></li>
+          </ol>
+        </div>
       </div>
     </div>
 
@@ -240,7 +264,7 @@ body.hasdraft{padding-bottom:84px}
 <script>
 var Q=new URLSearchParams(location.search),MOCK=location.protocol=='file:'||Q.has('draft'),$=function(s){return document.querySelector(s)},H=document.documentElement;
 var ST={LOCKED:['잠김','ok','걸쇠가 걸려 있어요.'],OPENING_WINDOW:['열 수 있음','wa','뚜껑을 당기면 열려요.',15],SOLENOID_ACTIVE:['걸쇠 푸는 중','wa','뚜껑을 살짝 밀었다가 당겨 주세요.',4],OPEN:['열림','wa','뚜껑이 열려 있어요.'],CLOSING:['닫는 중','in','스위치가 3초 눌려 있으면 잠겨요.',15],AJAR_WARNING:['덜 닫힘','ba','하이박스 잠금고리를 걸어 주세요.'],FORCED_ENTRY:['강제 개방','ba','풀지 않았는데 뚜껑이 열렸어요.']};
-var S={view:'login',mode:'normal',via:'discord',st:null,sess:null,dv:''};
+var S={view:'login',mode:'normal',via:'discord',first:false,name:'ss-esp32',ip:'',st:null,sess:null,dv:'',okAt:0,done:null};
 /* ==CRYPTO== 암호 도구 — HTTP 화면에서는 브라우저가 crypto.subtle 을 주지 않아(보안 연결에서만 줌) 직접 둔다.
    SHA-256 · HMAC-SHA256 · PBKDF2(32바이트) · X25519(RFC 7748). 금고 쪽은 mbedtls 의 같은 함수를 쓴다 (src/web_admin.cpp). */
 var C=(function(){
@@ -336,12 +360,17 @@ var M={pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Dat
 function mock(p,b,h,txt,opt){
   var r=function(o){return new Promise(function(f){setTimeout(function(){f(o)},250)})};
   var sec=Math.round((Date.now()-M.since)/1000);
-  if(p=='/api/hello')return r({_code:200,mode:M.mode,via:M.mode=='setup'?'lcd':'discord',name:'ss-esp32',build:'2026-11-29 17:40',lock:M.lockLeft,sealed:M.sealed,setupLeft:M.left});
+  var first=M.mode=='setup'&&M.factory,linked=M.mode!='setup'||M.try=='ok',ipNow=linked?'192.168.0.37':'192.168.4.1';
+  if(M.try=='run'&&Date.now()-M.tryAt>2500){M.try=M.tryPass=='12345678'?'fail':'ok';linked=M.try=='ok';ipNow=linked?'192.168.0.37':'192.168.4.1'}
+  if(p=='/api/hello')return r({_code:200,mode:M.mode,first:first,via:first?'first':M.mode=='setup'?'lcd':'discord',ip:ipNow,dsn:first?'SSPI-SAFE-E2DC70':undefined,name:'ss-esp32',build:'2026-11-29 17:40',lock:M.lockLeft,sealed:M.sealed,setupLeft:M.left});
   if(p=='/api/login/start'){if(M.sealed)return r({_code:423,err:'sealed'});if(M.lockLeft)return r({_code:423,err:'locked',wait:M.lockLeft});
     var bk=C.rnd(32),B=C.x25519(bk,C.BASE),n=C.rnd(16);M.hs={b:bk,B:B,n:n};return r({_code:200,b:C.hex(B),n:C.hex(n),salt:C.hex(M.salt),rounds:M.rounds})}
-  if(p=='/api/login/finish'){var hs=M.hs;M.hs=null;if(!hs)return r({_code:409,err:'hs'});if(!M.code)return r({_code:401,err:'nocode'});
-    var A=C.unhex(b.a),Z=C.x25519(hs.b,A);M.dk=M.dk||C.pbkdf2(C.utf8(M.pin),M.salt,M.rounds);
-    var K=C.hmac(M.dk,C.cat(C.utf8('SSPI-WEB-v1'),Z,A,hs.B,hs.n,C.utf8(M.code)));
+  if(p=='/api/login/finish'){var hs=M.hs;M.hs=null;if(!hs)return r({_code:409,err:'hs'});if(!first&&!M.code)return r({_code:401,err:'nocode'});
+    var A=C.unhex(b.a),Z=C.x25519(hs.b,A);M.dk=M.dk||C.pbkdf2(C.utf8(first?'0000':M.pin),M.salt,M.rounds);
+    var K=C.hmac(M.dk,C.cat(C.utf8('SSPI-WEB-v1'),Z,A,hs.B,hs.n,C.utf8(first?'':M.code)));
+    if(first&&C.hex(C.hmac(K,C.utf8('login')))==b.p){M.sess={sid:C.hex(C.rnd(8)),k:K,ctr:0,scope:'init',start:Date.now()};
+      return r({_code:200,ok:true,sid:M.sess.sid,scope:'init',via:'first',idle:600,max:1800,conf:C.hex(C.hmac(K,C.utf8('device')))})}
+    if(first){M.pinFails++;var nf=[5,10,15,20,25,30].filter(function(x){return x>M.pinFails})[0];return r({_code:401,err:'wrong',fails:M.pinFails,next:nf-M.pinFails})}
     if(C.hex(C.hmac(K,C.utf8('login')))==b.p){var sc=M.mode=='setup'?'set':M.scope;M.code=null;if(M.factory)return r({_code:403,err:'factory'});
       M.sess={sid:C.hex(C.rnd(8)),k:K,ctr:0,scope:sc,start:Date.now()};return r({_code:200,ok:true,sid:M.sess.sid,scope:sc,via:M.mode=='setup'?'lcd':'discord',idle:600,max:1800,conf:C.hex(C.hmac(K,C.utf8('device')))})}
     M.pinFails++;M.tries++;var left=Math.max(0,3-M.tries);if(!left)M.code=null;var nx=[5,10,15,20,25,30].filter(function(x){return x>M.pinFails})[0];
@@ -349,16 +378,20 @@ function mock(p,b,h,txt,opt){
   if(p=='/api/login/lcd'){if(M.mode!='setup')return r({_code:409,err:'mode'});M.code='482913';M.tries=0;return r({_code:200,ok:true,life:180})}
   // 여기서부터 서명 확인 — 금고의 sessionOk 와 같은 식
   var ss=M.sess,ctr=+h['X-SS-Ctr'];
-  if(!ss||h['X-SS-Sid']!=ss.sid||!(ctr>ss.ctr)||h['X-SS-Mac']!=C.hex(C.hmac(ss.k,C.utf8(ss.sid+'|'+h['X-SS-Ctr']+'|'+(Object.keys(b).length||opt.blob||p=='/api/logout'||p=='/api/reboot'?'POST':'GET')+'|'+p+'|'+(opt.file||txt)))))return r({_code:401,err:'login'});
+  if(!ss||h['X-SS-Sid']!=ss.sid||!(ctr>ss.ctr)||h['X-SS-Mac']!=C.hex(C.hmac(ss.k,C.utf8(ss.sid+'|'+h['X-SS-Ctr']+'|'+(Object.keys(b).length||opt.blob||p=='/api/logout'||p=='/api/reboot'||p=='/api/setup/finish'?'POST':'GET')+'|'+p+'|'+(opt.file||txt)))))return r({_code:401,err:'login'});
   ss.ctr=ctr;
   var all=ss.scope=='all';
+  if(ss.scope=='init'&&!/^\/api\/(logout|status|wifi\/scan|wifi\/save|setup\/finish)$/.test(p))return r({_code:403,err:'scope'});   // 금고의 문과 같은 선
   if(p=='/api/logout'){M.sess=null;return r({_code:200,ok:true})}
-  if(p=='/api/status')return r({_code:200,state:M.state,stateSec:sec,lid:/OPEN$|FORCED|AJAR/.test(M.state)?1:0,ot:0,sol:M.state=='SOLENOID_ACTIVE',v12:true,ssid:M.mode=='setup'?'':'BigShort-Lab',rssi:M.mode=='setup'?0:-52,ip:M.mode=='setup'?'192.168.4.1':'192.168.0.37',mqtt:M.mode!='setup',kpFails:M.pinFails,kpLock:M.lockLeft,kpSealed:M.sealed,fp:true,up:sec+812,scope:ss.scope,sessLeft:Math.round(1800-(Date.now()-ss.start)/1000)});
+  if(p=='/api/status')return r({_code:200,state:M.state,stateSec:sec,lid:/OPEN$|FORCED|AJAR/.test(M.state)?1:0,ot:0,sol:M.state=='SOLENOID_ACTIVE',v12:true,ssid:linked?'BigShort-Lab':'',rssi:linked?-52:0,ip:ipNow,ap:M.mode=='setup',apIp:M.mode=='setup'?'192.168.4.1':undefined,dsn:'SSPI-SAFE-E2DC70',
+    try:M.try||'',trySsid:M.trySsid,tryWhy:M.try=='fail'?'pass':undefined,mqtt:M.mode!='setup'||(M.try=='ok'&&M.tryOk!='nosrv'&&Date.now()-M.tryAt>4500),kpFails:M.pinFails,kpLock:M.lockLeft,kpSealed:M.sealed,fp:true,up:sec+812,scope:ss.scope,sessLeft:Math.round(1800-(Date.now()-ss.start)/1000)});
   if(p=='/api/cmd'){if(b.c=='UNLOCK'){if(!all)return r({_code:403,err:'scope'});if(M.state!='LOCKED')return r({_code:409,err:'state'});M.state='OPENING_WINDOW';M.since=Date.now();return r({_code:200,ok:true})}
     if(b.c=='SEAL'){M.state='LOCKED';M.since=Date.now();return r({_code:200,ok:true})}}
   if(p=='/api/reboot')return r(M.state=='LOCKED'?{_code:200,ok:true}:{_code:409,err:'state'});
   if(p=='/api/wifi/scan')return r({_code:200,list:[{s:'BigShort-Lab',r:-52,l:1},{s:'SSPI-Hotspot',r:-61,l:1},{s:'iptime5G',r:-70,l:1},{s:'Guest',r:-83,l:0}]});
-  if(p=='/api/wifi/save'){var pw=new TextDecoder().decode(C.seal(ss.k,ctr,C.unhex(b.pe)));return r({_code:200,ok:true,_passLen:pw.length})}
+  if(p=='/api/wifi/save'){var pw=new TextDecoder().decode(C.seal(ss.k,ctr,C.unhex(b.pe)));
+    if(M.mode=='setup'){M.try='run';M.tryAt=Date.now();M.trySsid=b.ssid;M.tryPass=pw}return r({_code:200,ok:true,try:M.mode=='setup',_passLen:pw.length})}
+  if(p=='/api/setup/finish'){if(M.mode!='setup'||M.try!='ok')return r({_code:409,err:'state'});M.sess=null;M.mode='normal';M.try='';return r({_code:200,ok:true,ip:'192.168.0.37',mqtt:M.tryOk!='nosrv'})}
   if(p=='/api/wifi/forget'||p=='/api/fw/upload')return r(all?{_code:200,ok:true}:{_code:403,err:'scope'});
   if(p=='/api/fw/check')return r({_code:200,current:'2026-11-29 17:40',latest:null,note:'서버에서 새 판을 찾는 기능은 아직 없어요. 지금은 파일로 올리기만 돼요.'});
   return r({_code:404});
@@ -371,27 +404,37 @@ function unmsg(id){$(id).className='msg'}
 function mmss(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
 function dur(s){if(s<60)return s+'초';if(s<3600)return Math.floor(s/60)+'분';return Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분'}
 function confirmBox(t,b,y){$('#mdT').textContent=t;$('#mdB').textContent=b;$('#modal').classList.remove('hide');$('#mdNo').onclick=function(){$('#modal').classList.add('hide')};$('#mdYes').onclick=function(){$('#modal').classList.add('hide');y()}}
-function step(n){var v=$('#vLogin');v.dataset.step=n;$('#st1').classList.toggle('on',n==1);$('#st2').classList.toggle('on',n==2);if(v.dataset.lay=='b')(n==2?$('#code'):$('#pin')).focus()}
-function codeUi(){var lcd=S.via=='lcd';$('#codeFrom').textContent=lcd?'· 금고 화면':'· 디스코드';$('#bLcd').classList.toggle('hide',!lcd);
-  $('#codeHint').textContent=lcd?'아래 단추를 누르면 금고 LCD 아랫줄에 6자리가 3분 동안 떠요. 이 코드로는 Wi-Fi 설정까지만 돼요.'
-    :'디스코드 금고 채널의 «🔔 알림 설정 → 🌐 웹 관리 코드» 에서 받아요. 받을 때 «설정만» 과 «열기 포함» 중 하나를 고르고, 5분 안에 한 번 쓸 수 있어요.'}
-function scopeUi(){var all=S.sess&&S.sess.scope=='all';[].forEach.call(document.querySelectorAll('.sc-note'),function(e){e.classList.toggle('hide',all)});
-  $('#bForget').disabled=!all;$('#bUp').disabled=!all}
+function step(n){var e=n==2&&!S.first?$('#code'):$('#pin');if(e.offsetParent)e.focus()}
+function addr(ip){return S.name+'.local'+(ip?' ('+ip+')':'')}
+/* 코드 받는 곳은 글과 떼어 따로 한 줄로 (사용자 «들어가는 지점을 … 글과 섞이지 않게») */
+function codeUi(){var first=S.first,lcd=S.via=='lcd';
+  $('#codeBox').classList.toggle('hide',first);$('#pinWhere').classList.toggle('hide',!first);
+  $('#bLogin').textContent=first?'처음 설정 시작':'로그인';$('#bLcd').classList.toggle('hide',!lcd);
+  $('#codePath').innerHTML=lcd?'<b>금고 LCD 아랫줄</b>':'<b>디스코드 금고 채널</b><i>›</i><b>🔔 알림 설정</b><i>›</i><b>🌐 웹 관리 코드</b>';
+  $('#codeHint').textContent=lcd?'단추를 누르면 3분 동안 떠요. 이 코드로는 Wi-Fi 설정까지만 돼요.':'5분 안에 한 번만 써요. 열기까지 하려면 «열기 포함» 으로 받아 주세요.'}
+function scopeUi(){var sc=S.sess&&S.sess.scope,all=sc=='all',init=sc=='init';
+  [].forEach.call(document.querySelectorAll('.sc-note'),function(e){e.classList.toggle('hide',all||init)});
+  $('#bForget').disabled=!all;$('#bUp').disabled=!all;
+  $('#tabs').classList.toggle('hide',init);$('#firstCard').classList.toggle('hide',!init);$('#wfNow').classList.toggle('hide',init);
+  $('#wfPickT').textContent=S.mode=='setup'?'집 Wi-Fi 고르기':'다른 Wi-Fi 로 바꾸기';$('#bWfSave').textContent=S.mode=='setup'?'저장하고 붙어 보기':'저장하고 다시 붙기';
+  $('#mSetupT').textContent=init?'처음 설정 — 집 Wi-Fi 를 고르고 붙어 본 뒤 «마치기» 를 눌러 주세요.':'설정 모드 — 집 Wi-Fi 를 저장하면 붙어 보고 결과를 보여 드려요.'}
 
 function hello(){return api('/api/hello',null,{open:true}).then(function(h){
-  S.mode=h.mode;S.via=h.via||'discord';codeUi();
-  $('#lgSub').textContent=(h.name||'ss-esp32')+'.local · 펌웨어 '+(h.build||'');
-  $('#hdSub').textContent=(h.name||'ss-esp32')+'.local';
+  S.mode=h.mode;S.via=h.via||'discord';S.first=!!h.first;S.name=h.name||'ss-esp32';S.ip=h.ip||'';codeUi();
+  $('#lgSub').textContent=(S.first?'처음 설정 · ':'')+addr(S.ip)+' · 펌웨어 '+(h.build||'');
+  $('#hdSub').textContent=addr(S.ip);if(h.dsn)$('#fDsn').textContent=h.dsn;
+  $('#lgSetupT').textContent=S.first?'처음 설정이에요. 비밀번호만으로 들어와 금고를 집 Wi-Fi 에 붙이는 것만 할 수 있어요.':'설정 모드예요. 금고가 저장된 Wi-Fi 에 붙지 못해 직접 Wi-Fi 를 열었어요. 여기서는 Wi-Fi 설정만 할 수 있어요.';
   $('#fwCur').textContent=h.build||'—';
   var setup=h.mode=='setup';$('#lgSetup').classList.toggle('hide',!setup);$('#mSetup').classList.toggle('hide',!setup);
   $('#lgLeft').textContent=setup?'남은 시간 '+mmss(h.setupLeft):'';$('#mLeft').textContent=mmss(h.setupLeft);
   if(S.sess){enterMain();return}
   show('login');if(h.sealed)loginErr({err:'sealed'});else if(h.lock)loginErr({err:'locked',wait:h.lock});
 })}
-function enterMain(){show('main');scopeUi();if(S.mode=='setup')tab('wf');refresh()}
+function enterMain(){show('main');scopeUi();if(S.mode=='setup')tab('wf');else tab('st');refresh()}
 
 function loginErr(j){
-  if(j.err=='wrong')msg('#lgMsg','bad','비밀번호나 코드가 맞지 않아요.'+(j.tries===0?' 이 코드는 3번 틀려서 지웠어요. 새 코드를 받아 주세요.':j.tries?' 이 코드로 '+j.tries+'번 더 해 볼 수 있어요.':'')+(j.next?' '+j.next+'번 더 틀리면 키패드까지 잠시 막혀요.':''));
+  if(j.err=='wrong'&&S.first)msg('#lgMsg','bad','비밀번호가 맞지 않아요.'+(j.next?' '+j.next+'번 더 틀리면 키패드까지 잠시 막혀요.':''));
+  else if(j.err=='wrong')msg('#lgMsg','bad','비밀번호나 코드가 맞지 않아요.'+(j.tries===0?' 이 코드는 3번 틀려서 지웠어요. 새 코드를 받아 주세요.':j.tries?' 이 코드로 '+j.tries+'번 더 해 볼 수 있어요.':'')+(j.next?' '+j.next+'번 더 틀리면 키패드까지 잠시 막혀요.':''));
   else if(j.err=='nocode')msg('#lgMsg','wa',S.via=='lcd'?'금고 화면에 코드를 먼저 띄워 주세요.':'쓸 수 있는 코드가 없어요. 디스코드에서 새로 받아 주세요. 받은 지 5분이 지나면 사라져요.');
   else if(j.err=='locked')msg('#lgMsg','wa','여러 번 틀려서 막혔어요. '+mmss(j.wait)+' 뒤에 다시 해 주세요.');
   else if(j.err=='sealed')msg('#lgMsg','bad','30번 틀려 비밀번호 입력이 봉인됐어요. 디스코드에서 원격으로 열면 풀려요.');
@@ -400,16 +443,14 @@ function loginErr(j){
   else if(j.err=='conf')msg('#lgMsg','bad','금고의 답이 맞지 않아요. 같은 Wi-Fi 의 다른 기기가 끼어들었을 수 있어요. 디스코드에 로그인 알림이 왔는지 봐 주세요.');
   else if(j.err=='slow')msg('#lgMsg','in','너무 빨리 눌렀어요. 잠시 뒤 다시 해 주세요.');
   else msg('#lgMsg','in','금고가 바빠서 확인하지 못했어요. 잠시 뒤 다시 해 주세요.')}
-function submitLogin(){var p=$('#pin').value,c=$('#code').value.replace(/\D/g,'');
+function submitLogin(){var p=$('#pin').value,c=S.first?'':$('#code').value.replace(/\D/g,'');   // 처음 설정은 코드 없이 비번만
   if(!/^\d{4,8}$/.test(p)){step(1);msg('#lgMsg','bad','비밀번호는 숫자 4~8자리예요.');return Promise.resolve()}
-  if(!/^\d{6}$/.test(c)){step(2);msg('#lgMsg','bad','인증 코드 6자리를 넣어 주세요.');return Promise.resolve()}
+  if(!S.first&&!/^\d{6}$/.test(c)){step(2);msg('#lgMsg','bad','인증 코드 6자리를 넣어 주세요.');return Promise.resolve()}
   $('#bLogin').disabled=true;msg('#lgMsg','in','금고와 열쇠를 맞추는 중이에요…');
   return login(p,c).then(function(j){$('#bLogin').disabled=false;$('#pin').value='';$('#code').value='';
     if(j._code==200){unmsg('#lgMsg');step(1);enterMain();return}
     step(1);loginErr(j)})}
 $('#fLogin').onsubmit=function(e){e.preventDefault();submitLogin()};
-$('#bNext').onclick=function(){if(!/^\d{4,8}$/.test($('#pin').value)){msg('#lgMsg','bad','비밀번호는 숫자 4~8자리예요.');return}unmsg('#lgMsg');step(2)};
-$('#bBack').onclick=function(){unmsg('#lgMsg');step(1)};
 $('#code').oninput=function(){this.value=this.value.replace(/\D/g,'').slice(0,6)};
 $('#bLcd').onclick=function(){api('/api/login/lcd',{},{open:true}).then(function(j){
   if(j._code==200)msg('#lgMsg','ok','금고 LCD 아랫줄에 «WEB CODE» 와 6자리가 떴어요. 3분 안에 넣어 주세요.');
@@ -421,6 +462,19 @@ $('#tabs').onclick=function(e){var t=e.target.dataset.t;if(t)tab(t)};
 function tab(t){[].forEach.call($('#tabs').children,function(b){b.classList.toggle('on',b.dataset.t==t)});
   ['st','wf','dv','fw'].forEach(function(k){$('#t'+k[0].toUpperCase()+k[1]).classList.toggle('hide',k!=t)});draftSync()}
 
+/* 설정 모드 — 새 Wi-Fi 에 붙어 본 결과 (집 Wi-Fi · 금고 주소 · 서버) */
+function ckSet(id,k,t){var e=$(id);e.innerHTML='<i class="dot '+k+'"></i><span></span>';e.lastChild.textContent=t}
+function ckUi(s){var c=$('#ckCard'),t=s.try;if(!s.ap||!t)return;c.classList.remove('hide');
+  var why={pass:'비밀번호가 맞지 않는 것 같아요',nossid:'이 Wi-Fi 가 안 보여요',other:'붙지 못했어요'};
+  ckSet('#ckWifi',t=='ok'?'ok':t=='fail'?'bad':'',t=='ok'?s.trySsid+' 에 붙었어요':t=='fail'?why[s.tryWhy]||why.other:s.trySsid+' 에 붙는 중이에요…');
+  ckSet('#ckAddr',t=='ok'?'ok':'',t=='ok'?addr(s.ip):'—');
+  if(t=='ok'&&!S.okAt)S.okAt=Date.now();var late=t=='ok'&&!s.mqtt&&Date.now()-S.okAt>30000;
+  ckSet('#ckSrv',t!='ok'?'':s.mqtt?'ok':late?'wa':'',t!='ok'?'—':s.mqtt?'연결됐어요':late?'아직 못 붙었어요':'붙는 중이에요…');
+  $('#ckHint').textContent=t=='fail'?'비밀번호를 확인하고 다시 저장해 주세요. 설정용 Wi-Fi 는 그대로 열려 있어요.'
+    :t!='ok'?'설정용 Wi-Fi 는 열어 둔 채 붙어 봐요. 붙는 순간 휴대폰이 잠깐 끊겼다 다시 붙을 수 있어요.'
+    :s.mqtt?'서버에 붙어 디스코드와 이어졌어요. «마치기» 를 누르면 설정용 Wi-Fi 를 닫아요.'
+    :late?'집 인터넷이 되는지, 위 기기 번호가 서버에 등록돼 있는지 봐 주세요. 그래도 마칠 수는 있어요.':'서버에 붙는 데 10~20초쯤 걸려요.';
+  $('#bFinish').disabled=t!='ok'}
 function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(function(s){
   if(s._code==401){endSess('세션이 끝났어요 (10분 안 쓰거나 30분이 지나면 끝나요). 새 코드로 다시 로그인해 주세요.');return}
   if(s._code!=200)return;
@@ -434,8 +488,9 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
   $('#sens').innerHTML=sen.map(function(x){return '<div class="sen"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>'}).join('');
   var w=$('#chWifi');w.querySelector('.dot').className='dot '+(s.ssid?'ok':'wa');w.querySelector('span').textContent=s.ssid?'Wi-Fi '+s.rssi+' dBm':'설정 모드';
   var v=$('#chSrv');v.querySelector('.dot').className='dot '+(s.mqtt?'ok':'bad');v.querySelector('span').textContent=s.mqtt?'서버 연결':'서버 끊김';
-  var all=s.scope=='all',c=$('#chScope');c.querySelector('.dot').className='dot '+(all?'wa':'ok');c.querySelector('span').textContent=(all?'열기 포함':'설정만')+' · '+Math.max(0,Math.ceil(s.sessLeft/60))+'분';
-  $('#wSsid').textContent=s.ssid||'(없음 — 설정 모드)';$('#wRssi').textContent=s.ssid?s.rssi+' dBm':'—';$('#wIp').textContent=s.ip;
+  var all=s.scope=='all',c=$('#chScope');c.querySelector('.dot').className='dot '+(all?'wa':'ok');c.querySelector('span').textContent=(all?'열기 포함':s.scope=='init'?'처음 설정':'설정만')+' · '+Math.max(0,Math.ceil(s.sessLeft/60))+'분';
+  $('#wSsid').textContent=s.ssid||'(없음 — 설정 모드)';$('#wRssi').textContent=s.ssid?s.rssi+' dBm':'—';$('#wAddr').textContent=addr(s.ip);
+  $('#hdSub').textContent=addr(s.ap?s.apIp:s.ip);if(s.dsn)$('#fDsn').textContent=s.dsn;ckUi(s);
   $('#dvFails').textContent=s.kpFails+'번'+(s.kpSealed?' · 봉인':s.kpLock?' · '+mmss(s.kpLock)+' 막힘':'');
   $('#bOpen').disabled=!all||s.state!='LOCKED';$('#bReboot').disabled=s.state!='LOCKED';
 })}
@@ -455,8 +510,17 @@ $('#bScan').onclick=function(){$('#bScan').disabled=true;$('#bScan').textContent
       $('#nets').innerHTML=(j.list||[]).map(function(x){return '<li data-s="'+x.s.replace(/"/g,'&quot;')+'">'+bars(x.r)+'<span class="s">'+x.s.replace(/</g,'&lt;')+'</span><span class="muted small">'+(x.l?'🔒':'열림')+'</span></li>'}).join('')||'<li class="muted">보이는 Wi-Fi 가 없어요.</li>'}
     else setTimeout(function(){poll(n+1)},1000)})})(0)};
 $('#nets').onclick=function(e){var li=e.target.closest('li');if(!li||!li.dataset.s)return;[].forEach.call(this.children,function(x){x.classList.toggle('on',x==li)});$('#fWifi').classList.remove('hide');$('#wfSsid').value=li.dataset.s;$('#wfPass').focus()};
-$('#fWifi').onsubmit=function(e){e.preventDefault();var s=$('#wfSsid').value,p=$('#wfPass').value;
-  confirmBox(s+' 로 바꿀까요?','저장하면 연결이 잠깐 끊겨요. 새 Wi-Fi 에 붙지 못하면 금고를 다시 켤 때 설정 모드가 열려요.',function(){api('/api/wifi/save',{ssid:s},{secret:{pe:p}}).then(function(j){$('#wfPass').value='';j._code==200?msg('#wfMsg','ok','저장했어요. 금고가 '+s+' 로 다시 붙는 중이에요. 휴대폰도 같은 Wi-Fi 에 붙은 뒤 ss-esp32.local 을 다시 열어 주세요.'):msg('#wfMsg','bad','저장하지 못했어요.')})})};
+$('#fWifi').onsubmit=function(e){e.preventDefault();var s=$('#wfSsid').value,p=$('#wfPass').value,setup=S.mode=='setup';
+  confirmBox(s+(setup?' 에 붙어 볼까요?':' 로 바꿀까요?'),setup?'설정용 Wi-Fi 는 열어 둔 채 붙어 보고, 결과(금고 주소·서버 연결)를 이 화면에 보여 드려요.':'저장하면 연결이 잠깐 끊겨요. 새 Wi-Fi 에 붙지 못하면 금고를 다시 켤 때 설정 모드가 열려요.',function(){api('/api/wifi/save',{ssid:s},{secret:{pe:p}}).then(function(j){$('#wfPass').value='';
+    if(j._code!=200){msg('#wfMsg','bad','저장하지 못했어요.');return}
+    if(j.try){unmsg('#wfMsg');S.okAt=0;$('#ckCard').classList.remove('hide');$('#ckMsg').className='msg';ckUi({ap:true,try:'run',trySsid:s});$('#ckCard').scrollIntoView({behavior:'smooth',block:'start'});refresh();return}
+    msg('#wfMsg','ok','저장했어요. 금고가 '+s+' 로 다시 붙는 중이에요. 휴대폰도 같은 Wi-Fi 에 붙은 뒤 '+S.name+'.local 을 다시 열어 주세요.')})})};
+$('#bFinish').onclick=function(){confirmBox('설정을 마칠까요?','설정용 Wi-Fi 를 닫아요. 휴대폰은 집 Wi-Fi 로 돌아가면 돼요.',function(){api('/api/setup/finish',{}).then(function(j){
+  if(j._code!=200){msg('#ckMsg','wa',j._code==401?'세션이 끝났어요. 다시 로그인해 주세요.':'아직 집 Wi-Fi 에 붙지 않았어요.');return}
+  var first=S.sess&&S.sess.scope=='init';S.done={ip:j.ip,first:first};S.sess=null;saveSess();   // 금고 쪽 세션도 설정용 Wi-Fi 와 함께 끝난다
+  $('#bFinish').classList.add('hide');$('#ckHint').textContent='';msg('#ckMsg','ok','마쳤어요. 설정용 Wi-Fi 를 닫았어요.');
+  $('#todoPin').classList.toggle('hide',!first);$('#todoAddr').textContent=addr(j.ip);$('#ckNext').classList.remove('hide');
+  ['#firstCard','#wfNow','#wfPick','#mSetup'].forEach(function(id){$(id).classList.add('hide')});window.scrollTo(0,0)})})};
 $('#bForget').onclick=function(){confirmBox('저장된 Wi-Fi 를 지울까요?','금고가 다시 켜지며 설정 모드가 열려요.',function(){api('/api/wifi/forget',{}).then(function(j){j._code==200?msg('#wfMsg','in','지웠어요. 금고가 다시 켜지는 중이에요.'):msg('#wfMsg','wa',j.err=='scope'?'«열기 포함» 코드로 로그인해야 해요.':'잠김일 때만 지울 수 있어요.')})})};
 
 /* 펌웨어 */
@@ -473,18 +537,23 @@ $('#bUp').onclick=function(){var f=$('#fwFile').files[0];if(!f){msg('#upMsg','wa
 
 /* ---------- 초안 보기 막대 (금고에서는 안 보임) ---------- */
 function draftSync(){var d=$('#draft');if(!d)return;[].forEach.call(d.querySelectorAll('button'),function(b){var k=b.dataset.k,v=b.dataset.v;
-  b.classList.toggle('on',k=='pal'?H.dataset.pal==v:k=='theme'?H.dataset.theme==v:k=='lay'?$('#vLogin').dataset.lay==v:k=='scope'?M.scope==v:k=='view'?S.dv==v:false)})}
+  b.classList.toggle('on',k=='pal'?H.dataset.pal==v:k=='theme'?H.dataset.theme==v:k=='scope'?M.scope==v:k=='view'?S.dv==v:false)})}
 if(MOCK){
-  if(Q.get('pal'))H.dataset.pal=Q.get('pal');if(Q.get('theme'))H.dataset.theme=Q.get('theme');if(Q.get('lay'))$('#vLogin').dataset.lay=Q.get('lay');if(Q.get('scope'))M.scope=Q.get('scope');
+  if(Q.get('pal'))H.dataset.pal=Q.get('pal');if(Q.get('theme'))H.dataset.theme=Q.get('theme');if(Q.get('scope'))M.scope=Q.get('scope');
   var bar=document.createElement('div');bar.id='draft';document.body.classList.add('hasdraft');
   var g=function(t,k,o){return '<span><b>'+t+'</b>'+o.map(function(x){return '<button data-k="'+k+'" data-v="'+x[0]+'">'+x[1]+'</button>'}).join(' ')+'</span>'};
-  bar.innerHTML=g('초안','view',[['login','로그인'],['login2','2단계째'],['wrong','틀림'],['nocode','코드 없음'],['locked','막힘'],['factory','출고 비번'],['setup','설정 모드'],['setup-sent','LCD 코드'],['main-st','상태'],['main-wf','Wi-Fi'],['main-dv','기기 설정'],['main-fw','펌웨어']])+
-    g('로그인 배치','lay',[['a','한 장'],['b','두 단계']])+g('코드 범위','scope',[['all','열기 포함'],['set','설정만']])+
+  bar.innerHTML=g('초안','view',[['login','로그인'],['wrong','틀림'],['nocode','코드 없음'],['locked','막힘'],['factory','출고 비번'],['setup','설정 모드'],['setup-sent','LCD 코드'],['main-st','상태'],['main-wf','Wi-Fi'],['main-dv','기기 설정'],['main-fw','펌웨어']])+
+    g('처음 설정','view',[['first','로그인'],['first-in','Wi-Fi 고르기'],['first-ok','붙음'],['first-late','서버 안 붙음'],['first-done','마침']])+g('코드 범위','scope',[['all','열기 포함'],['set','설정만']])+
     g('색','pal',[['mono','무채색'],['violet','바이올렛'],['glass','글래스'],['discord','디스코드']])+g('','theme',[['light','밝게'],['dark','어둡게']])+
-    '<span class="muted">비번 2468 · 디스코드 코드 135790 · LCD 코드 482913 · 파일로 열면 가짜 금고</span>';
+    '<span class="muted">비번 2468 (처음 설정 0000) · 디스코드 코드 135790 · LCD 코드 482913 · 파일로 열면 가짜 금고</span>';
   document.body.appendChild(bar);
-  var draftView=function(v){S.dv=v;M.mode=v.indexOf('setup')==0?'setup':'normal';M.factory=v=='factory';M.lockLeft=v=='locked'?287:0;M.tries=0;M.sess=null;S.sess=null;saveSess();
-    M.code=v=='nocode'||M.mode=='setup'?null:'135790';unmsg('#lgMsg');$('#pin').value='';$('#code').value='';
+  var refresh2=function(){return new Promise(function(f){setTimeout(function(){refresh();setTimeout(f,400)},50)})};
+  var draftView=function(v){var fi=v.indexOf('first')==0;S.dv=v;M.mode=v.indexOf('setup')==0||fi?'setup':'normal';M.factory=v=='factory'||fi;M.lockLeft=v=='locked'?287:0;M.tries=0;M.sess=null;S.sess=null;saveSess();
+    M.code=v=='nocode'||M.mode=='setup'?null:'135790';M.dk=null;M.try='';M.tryOk=v=='first-late'?'nosrv':'ok';S.okAt=0;S.done=null;unmsg('#lgMsg');$('#pin').value='';$('#code').value='';
+    $('#ckCard').classList.add('hide');$('#ckNext').classList.add('hide');$('#bFinish').classList.remove('hide');$('#wfPick').classList.remove('hide');unmsg('#ckMsg');unmsg('#wfMsg');
+    if(fi&&v!='first')return hello().then(function(){return login('0000','')}).then(function(){enterMain();if(v=='first-in')return;
+      M.try='run';M.trySsid='BigShort-Lab';M.tryPass='';M.tryAt=Date.now()-(v=='first-late'?40000:6000);$('#ckCard').classList.remove('hide');S.okAt=v=='first-late'?Date.now()-40000:0;
+      return refresh2().then(function(){if(v=='first-done')$('#bFinish').click(),setTimeout(function(){$('#mdYes').click()},50)})});
     if(v.indexOf('main')==0)return hello().then(function(){return login(M.pin,M.code)}).then(function(){enterMain();tab(v.slice(5))});
     S.view='login';return hello().then(function(){step(1);
       if(v=='login2'){$('#pin').value='2468';step(2)}

@@ -1045,6 +1045,7 @@ bool keypadLcdText(char* out, size_t len) {
 //   틀리면 금고도 키패드 틀림과 같이 소리·«WRONG PIN» 을 낸다 (금고 앞 사람이 알 수 있게).
 // - 출고 비번(0000)이면 맞아도 받지 않는다 — 누구나 아는 값이라 키패드에서 먼저 바꾸게 한다(관리자 메뉴의 강제 바꾸기와 같은 길).
 //   출고값인지는 맞았을 때만 알려 준다 (먼저 알려 주면 «비번이 0000» 이라고 말하는 셈이다).
+//   단 처음 설정(allowFactory — 설정 모드에서만 web_admin.cpp 가 켠다)에서는 받고 열쇠를 준다 → Wi-Fi 만 되는 세션.
 // - 맞아도 틀린 횟수를 0 으로 만들지 않는다 — 키패드 관리자 로그인과 같다 (0 이 되는 것은 금고가 열릴 때).
 bool pinWebKdf(uint8_t* salt16, uint32_t* rounds) {   // 읽기만 — 소금·횟수는 비밀이 아니다 (브라우저가 같은 해시를 만들려면 필요)
     if (!pinAcc[0].used) return false;
@@ -1053,7 +1054,9 @@ bool pinWebKdf(uint8_t* salt16, uint32_t* rounds) {   // 읽기만 — 소금·�
     return true;
 }
 
-int pinWebAdminCheck(const uint8_t* msg, size_t len, const uint8_t* proof, uint8_t* keyOut, uint32_t* waitSec, uint16_t* fails) {
+bool pinWebFactory() { return pinAcc[0].used && pinAcc[0].factory; }   // 읽기만 — 관리자 비번이 아직 출고값인가 (처음 설정 판정)
+
+int pinWebAdminCheck(const uint8_t* msg, size_t len, const uint8_t* proof, uint8_t* keyOut, uint32_t* waitSec, uint16_t* fails, bool allowFactory) {
     *waitSec = 0;
     *fails = pinFails;
     memset(keyOut, 0, 32);
@@ -1069,6 +1072,13 @@ int pinWebAdminCheck(const uint8_t* msg, size_t len, const uint8_t* proof, uint8
         mbedtls_md_hmac(sha, pinAcc[0].hash, PIN_HASH_LEN, msg, len, k) == 0 &&
         mbedtls_md_hmac(sha, k, sizeof(k), (const unsigned char*)"login", 5, want) == 0) {
         ok = sameBytes(want, proof, sizeof(want));
+    }
+    if (ok && pinAcc[0].factory && allowFactory) {
+        memcpy(keyOut, k, 32);
+        memset(k, 0, sizeof(k));
+        Serial.println("[키패드] 웹 처음 설정 로그인 — 출고 비번 확인값 일치 (Wi-Fi 설정만 되는 세션)");
+        lcdNote("WEB FIRST SETUP");
+        return PIN_WEB_FACTORY;
     }
     if (ok && pinAcc[0].factory) {
         Serial.println("[키패드] 웹 로그인 — 관리자 비번이 출고값이라 받지 않습니다 (키패드에서 먼저 바꿀 것)");

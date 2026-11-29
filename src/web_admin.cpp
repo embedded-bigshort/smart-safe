@@ -26,6 +26,7 @@ extern int otStable;                     // 걸쇠 신호 0 = 나와 있음 · 1
 extern unsigned long solenoidOnAt;       // 0 = 꺼짐
 extern bool v12Present;
 extern char DERIVED_HMAC_KEY[65];        // 기기 고유 서명 키 — 디스코드 코드 암호문을 푸는 열쇠도 여기서 갈라 낸다
+extern char DEVICE_DSN[32];              // 기기 번호(SSPI-SAFE-MAC 뒤 6자리) — 서버가 이 번호로 금고를 알아본다 (처음 설정 화면에 보인다)
 
 // ---------- 값 ---------- (시간 값은 전부 임시값 — 에이전트 판단, 이유는 줄 끝)
 static const char SETUP_AP_SSID[] = "SSPI-SmartSafe-AP";   // 옛 WiFiManager 포털과 같은 이름 (사용 설명서와 맞추려고)
@@ -40,12 +41,14 @@ const uint8_t       CODE_TRIES         = 3;                      // 같은 코�
 static const uint8_t CODE_MINUTES_OK[] = {3, 5, 10};             // 디스코드 코드가 사는 시간으로 받는 값 (서버 기본 5분)
 const unsigned long WEB_JOB_WAIT_MS    = 3000;                   // 금고 태스크 답을 기다리는 상한 (HMAC 두 번 ~수 ms + 여유)
 const unsigned long WEB_APPLY_DELAY_MS = 800;                    // 답을 보낸 뒤 Wi-Fi 바꾸기·다시 켜기까지 (답이 브라우저에 닿을 틈)
+const unsigned long WIFI_TRY_MS        = 20UL * 1000UL;          // 설정 모드에서 새 Wi-Fi 에 붙어 보는 상한 (보통 3~8초 · 느린 공유기 여유)
 
 static const char LOGIN_LABEL[] = "SSPI-WEB-v1";        // 세션 열쇠 msg 맨 앞 — 화면(web/index.html)과 같은 값
 static const char ENC_LABEL[]   = "SSPI-WEB-ENC-v1";    // 요청 안 비밀을 가리는 키 흐름
 static const char CODE_LABEL[]  = "SSPI-WEB-CODE-v1";   // 디스코드 코드 암호문 — 서버와 같은 값 (임시 비밀번호는 SSPI-TEMP-PIN-v1)
-enum : uint8_t { SCOPE_SET = 1, SCOPE_ALL = 2 };        // 설정만 · 열기 포함
-enum : uint8_t { NEED_OPEN = 0, NEED_SET, NEED_ALL };   // 문이 요구하는 것 — 로그인 없이 · 로그인 · 열기 포함 로그인
+enum : uint8_t { SCOPE_SET = 1, SCOPE_ALL = 2, SCOPE_INIT = 3 };   // 설정만 · 열기 포함 · 처음 설정(Wi-Fi 만)
+enum : uint8_t { NEED_OPEN = 0, NEED_ANY, NEED_SET, NEED_ALL };    // 문이 요구하는 것 — 로그인 없이 · 처음 설정 포함 아무 로그인 · 설정 로그인 · 열기 포함 로그인
+enum : uint8_t { TRY_NONE = 0, TRY_RUN, TRY_OK, TRY_FAIL };       // 설정 모드에서 새 Wi-Fi 붙어 보기 — 없음 · 붙는 중 · 붙음 · 못 붙음
 #define LOGIN_MSG_BASE (sizeof(LOGIN_LABEL) - 1 + 32 * 3 + 16)   // 라벨 · 맞춘 열쇠 · 브라우저 열쇠 · 금고 열쇠 · 금고 난수 (코드는 금고 태스크가 붙인다)
 #define WEB_LOGIN_NOCODE 10                              // pinWebAdminCheck 답과 겹치지 않는 값 — 살아 있는 코드가 없음
 
@@ -73,7 +76,9 @@ static QueueHandle_t jobQ = NULL, doneQ = NULL;
 static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 답을 보낸 뒤 이때 다시 켠다
 
 // 통신 태스크 — 답을 보낸 뒤에 할 일
-static bool wifiApplyPending = false, wifiForgetPending = false, restartPending = false;
+static bool wifiApplyPending = false, wifiForgetPending = false, restartPending = false, finishPending = false;
+static uint8_t tryState = TRY_NONE, tryWhy = 0;   // 설정 모드 붙어 보기 — 결과는 상태 화면(/api/status)으로 알린다
+static unsigned long tryAt = 0;
 static unsigned long applyAt = 0;
 static char pendSsid[33], pendPass[65];
 static bool scanOwned = false;           // 이 화면이 시작한 훑기인가 (설정 모드의 «저장된 Wi-Fi 훑기» 와 섞이지 않게)
@@ -205,6 +210,11 @@ static void endSession(const char* why) {
     Serial.printf("[웹] 세션 끝 (%s)\n", why);
     memset(&sess, 0, sizeof(sess));
 }
+static const char* scopeName(uint8_t s) { return s == SCOPE_ALL ? "all" : s == SCOPE_INIT ? "init" : "set"; }
+static const char* scopeKo(uint8_t s) { return s == SCOPE_ALL ? "열기 포함" : s == SCOPE_INIT ? "처음 설정 — Wi-Fi 만" : "설정만"; }
+static String addrNow() {                // 지금 이 금고에 닿는 IP — 집 Wi-Fi 에 붙었으면 그 IP, 아니면 설정용 Wi-Fi 의 IP
+    return WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+}
 
 // 요청 서명 확인 — 머리줄 X-SS-Sid · X-SS-Ctr(늘어나는 번호) · X-SS-Mac = HMAC(세션 열쇠, "sid|번호|방식|경로|몸통")
 //   몸통 = 보낸 text/plain 그대로 (파일 올리기는 X-SS-File 값). 번호가 지난 것 이하면 다시 보낸 요청이라 거절한다
@@ -242,6 +252,7 @@ static const char* guardWhy(uint8_t need, int* code, const char* bodyForMac = NU
     *code = 401;
     if (!sessionOk(bodyForMac)) return "login";
     *code = 403;
+    if (need >= NEED_SET && sess.scope == SCOPE_INIT) return "scope";   // 처음 설정 세션은 Wi-Fi 고르기·저장·붙어 보기·마치기만
     if (need == NEED_ALL && sess.scope != SCOPE_ALL) return "scope";
     return NULL;
 }
@@ -292,7 +303,13 @@ static void handleHello() {
     pinWebStatus(&fails, &lockLeft, &sealed);   // 막힘·봉인은 LCD 에도 뜨는 값이라 로그인 전에 알려 준다 (입력하기 전에 알게)
     JsonDocument d;
     d["mode"] = setupActive ? "setup" : "normal";
-    d["via"] = setupActive ? "lcd" : "discord";   // 코드를 어디서 받나
+    // 처음 설정 = 설정 모드 + 관리자 비번이 아직 출고값(0000) — 비번만으로 들어와 Wi-Fi 만 정한다.
+    //   출고값인지를 로그인 전에 알리는 것은 이때뿐이다 (설정용 Wi-Fi 비밀번호를 아는 사람만 닿는다 · 평소 화면에서는 알리지 않는다)
+    bool first = setupActive && pinWebFactory();
+    d["first"] = first;
+    d["via"] = first ? "first" : setupActive ? "lcd" : "discord";   // 코드를 어디서 받나 (처음 설정은 코드 없음)
+    d["ip"] = addrNow();
+    if (first) d["dsn"] = DEVICE_DSN;    // 서버가 이 번호로 금고를 알아본다 — 처음 설정 화면에 보여 서버 등록과 맞춰 보게
     d["name"] = HOST_NAME;
     d["build"] = buildStamp();
     d["lock"] = lockLeft;
@@ -377,35 +394,36 @@ static void handleLoginFinish() {
     WebDoneMsg done;
     if (!askSafe(&j, &done)) { sendErr(503, "busy"); return; }
     JsonDocument d;
+    bool first = done.code == PIN_WEB_FACTORY && done.scope == SCOPE_INIT;   // 처음 설정 — 출고 비번이 맞았다 (Wi-Fi 만 되는 세션)
+    if (done.code == PIN_WEB_OK || first) {
+        bool replaced = sess.live;
+        memset(&sess, 0, sizeof(sess));
+        uint8_t r[8];
+        esp_fill_random(r, sizeof(r));
+        toHex(r, 8, sess.sid);
+        memcpy(sess.key, done.key, 32);
+        memset(done.key, 0, sizeof(done.key));
+        sess.last = sess.start = millis();
+        sess.scope = done.scope;
+        sess.lcd = done.lcd;
+        sess.live = true;
+        uint8_t conf[32];
+        char confHex[65];
+        hmac256(sess.key, 32, (const uint8_t*)"device", 6, conf);   // 금고도 같은 열쇠를 가졌다는 표시 — 화면이 대조한다
+        toHex(conf, 32, confHex);
+        Serial.printf("[웹] 관리자 로그인 (%s · %s · %s)%s\n", ip.c_str(), scopeKo(sess.scope),
+                      first ? "출고 비번만" : sess.lcd ? "코드 LCD" : "코드 디스코드", replaced ? " — 옛 세션은 끝남" : "");
+        d["ok"] = true;
+        d["sid"] = sess.sid;
+        d["scope"] = scopeName(sess.scope);
+        d["via"] = first ? "first" : sess.lcd ? "lcd" : "discord";
+        d["idle"] = SESSION_IDLE_MS / 1000;
+        d["max"] = SESSION_MAX_MS / 1000;
+        d["conf"] = confHex;
+        sendJson(200, d);
+        return;
+    }
     switch (done.code) {
-        case PIN_WEB_OK: {
-            bool replaced = sess.live;
-            memset(&sess, 0, sizeof(sess));
-            uint8_t r[8];
-            esp_fill_random(r, sizeof(r));
-            toHex(r, 8, sess.sid);
-            memcpy(sess.key, done.key, 32);
-            memset(done.key, 0, sizeof(done.key));
-            sess.last = sess.start = millis();
-            sess.scope = done.scope;
-            sess.lcd = done.lcd;
-            sess.live = true;
-            uint8_t conf[32];
-            char confHex[65];
-            hmac256(sess.key, 32, (const uint8_t*)"device", 6, conf);   // 금고도 같은 열쇠를 가졌다는 표시 — 화면이 대조한다
-            toHex(conf, 32, confHex);
-            Serial.printf("[웹] 관리자 로그인 (%s · %s · 코드 %s)%s\n", ip.c_str(), sess.scope == SCOPE_ALL ? "열기 포함" : "설정만",
-                          sess.lcd ? "LCD" : "디스코드", replaced ? " — 옛 세션은 끝남" : "");
-            d["ok"] = true;
-            d["sid"] = sess.sid;
-            d["scope"] = sess.scope == SCOPE_ALL ? "all" : "set";
-            d["via"] = sess.lcd ? "lcd" : "discord";
-            d["idle"] = SESSION_IDLE_MS / 1000;
-            d["max"] = SESSION_MAX_MS / 1000;
-            d["conf"] = confHex;
-            sendJson(200, d);
-            return;
-        }
         case WEB_LOGIN_NOCODE:
             Serial.printf("[웹] 살아 있는 인증 코드가 없어 로그인을 받지 않았습니다 (%s — 틀린 횟수에 안 셈)\n", ip.c_str());
             sendErr(401, "nocode");
@@ -425,7 +443,7 @@ static void handleLoginFinish() {
             d["err"] = "wrong";
             d["fails"] = done.fails;
             d["next"] = nextLimitIn(done.fails);
-            d["tries"] = done.triesLeft;     // 0 이면 코드를 지웠다
+            if (done.scope != SCOPE_INIT) d["tries"] = done.triesLeft;   // 0 이면 코드를 지웠다 (처음 설정은 코드가 없어 안 보냄)
             sendJson(401, d);
             return;
     }
@@ -452,7 +470,7 @@ static void handleLoginLcd() {
 }
 
 static void handleLogout() {
-    if (!guard(NEED_SET)) return;
+    if (!guard(NEED_ANY)) return;
     endSession("로그아웃");
     JsonDocument d;
     d["ok"] = true;
@@ -460,7 +478,7 @@ static void handleLogout() {
 }
 
 static void handleStatus() {
-    if (!guard(NEED_SET)) return;
+    if (!guard(NEED_ANY)) return;
     bool linked = WiFi.status() == WL_CONNECTED;
     uint16_t fails = 0;
     uint32_t lockLeft = 0;
@@ -475,14 +493,20 @@ static void handleStatus() {
     d["v12"] = v12Present;
     d["ssid"] = linked ? WiFi.SSID() : "";
     d["rssi"] = linked ? WiFi.RSSI() : 0;
-    d["ip"] = linked ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+    d["ip"] = addrNow();
+    d["ap"] = setupActive;
+    if (setupActive) d["apIp"] = WiFi.softAPIP().toString();
+    d["dsn"] = DEVICE_DSN;
+    d["try"] = tryState == TRY_RUN ? "run" : tryState == TRY_OK ? "ok" : tryState == TRY_FAIL ? "fail" : "";
+    if (tryState) d["trySsid"] = pendSsid;
+    if (tryState == TRY_FAIL) d["tryWhy"] = tryWhy == WL_NO_SSID_AVAIL ? "nossid" : tryWhy == WL_CONNECT_FAILED ? "pass" : "other";
     d["mqtt"] = (bool)mqttConnected;
     d["kpFails"] = fails;
     d["kpLock"] = lockLeft;
     d["kpSealed"] = sealed;
     d["fp"] = fpAvailable;
     d["up"] = millis() / 1000;
-    d["scope"] = sess.scope == SCOPE_ALL ? "all" : "set";
+    d["scope"] = scopeName(sess.scope);
     d["sessLeft"] = (SESSION_MAX_MS - (millis() - sess.start)) / 1000;
     sendJson(200, d);
 }
@@ -516,7 +540,7 @@ static void handleReboot() {
 }
 
 static void handleScan() {
-    if (!guard(NEED_SET)) return;
+    if (!guard(NEED_ANY)) return;
     int16_t n = WiFi.scanComplete();
     if (n == WIFI_SCAN_RUNNING) {
         JsonDocument d;
@@ -569,7 +593,7 @@ static bool unseal(const String& hex, char* out, size_t outLen) {
 }
 
 static void handleWifiSave() {
-    if (!guard(NEED_SET)) return;
+    if (!guard(NEED_ANY)) return;
     String s = bodyArg("ssid");
     char p[65];
     if (!unseal(bodyArg("pe"), p, sizeof(p))) { sendErr(400, "form"); return; }
@@ -581,10 +605,35 @@ static void handleWifiSave() {
     memset(p, 0, sizeof(p));
     wifiApplyPending = true;
     applyAt = millis() + WEB_APPLY_DELAY_MS;
-    Serial.printf("[웹] Wi-Fi 를 '%s' 로 바꿉니다 (비밀번호 %u자 — 값은 찍지 않음)\n", pendSsid, (unsigned)strlen(pendPass));
+    Serial.printf("[웹] Wi-Fi 를 '%s' 로 %s (비밀번호 %u자 — 값은 찍지 않음)\n", pendSsid,
+                  setupActive ? "붙어 봅니다 — 설정용 Wi-Fi 는 열어 둠" : "바꿉니다", (unsigned)strlen(pendPass));
+    if (setupActive) { tryState = TRY_RUN; tryAt = millis(); }   // 화면이 바로 «붙는 중» 을 보게 (실제 시작은 webStep)
     JsonDocument d;
     d["ok"] = true;
+    d["try"] = setupActive;              // 설정 모드면 붙어 본다 — 결과는 /api/status 의 try
     sendJson(200, d);
+}
+
+// 설정 모드 마치기 — 새 Wi-Fi 에 붙은 것을 화면에서 본 뒤 누른다. 디스코드에 «설정 마침 · IP» 를 남기고 설정용 Wi-Fi 를 닫는다
+//   (서버에 아직 못 붙었어도 마칠 수 있다 — 사건은 금고가 보관했다가 붙으면 보낸다)
+static void handleSetupFinish() {
+    if (!guard(NEED_ANY)) return;
+    if (!setupActive || tryState != TRY_OK || WiFi.status() != WL_CONNECTED) { sendErr(409, "state"); return; }
+    String ip = WiFi.localIP().toString();
+    WebJobMsg j;
+    memset(&j, 0, sizeof(j));
+    j.kind = WEB_JOB_SETUP_DONE;
+    strlcpy(j.ip, ip.c_str(), sizeof(j.ip));
+    WebDoneMsg done;
+    askSafe(&j, &done);                  // 바빠서 못 남겨도 마치기는 한다 (로그는 통신 태스크가 남긴다)
+    Serial.printf("[웹] 설정 모드를 마칩니다 — '%s' · IP %s · 서버 %s\n", WiFi.SSID().c_str(), ip.c_str(), mqttConnected ? "연결됨" : "아직 못 붙음");
+    JsonDocument d;
+    d["ok"] = true;
+    d["ip"] = ip;
+    d["mqtt"] = (bool)mqttConnected;
+    sendJson(200, d);
+    finishPending = true;
+    applyAt = millis() + WEB_APPLY_DELAY_MS;
 }
 
 static void handleWifiForget() {
@@ -700,12 +749,13 @@ void webBegin() {
     server.on("/api/wifi/scan", HTTP_GET, handleScan);
     server.on("/api/wifi/save", HTTP_POST, handleWifiSave);
     server.on("/api/wifi/forget", HTTP_POST, handleWifiForget);
+    server.on("/api/setup/finish", HTTP_POST, handleSetupFinish);
     server.on("/api/fw/check", HTTP_GET, handleFwCheck);
     server.on("/api/fw/upload", HTTP_POST, handleUploadDone, handleUploadChunk);
     server.onNotFound(handleNotFound);
     server.begin();
     serverStarted = true;
-    Serial.printf("[웹] 관리 화면을 열었습니다 (80번 · 화면 gzip %u B · 로그인 = 관리자 비번 + 인증 코드)\n", (unsigned)WEB_PAGE_GZ_LEN);
+    Serial.printf("[웹] 관리 화면을 열었습니다 (80번 · 화면 gzip %u B · 로그인 = 관리자 비번 + 인증 코드 · 처음 설정은 출고 비번만)\n", (unsigned)WEB_PAGE_GZ_LEN);
 }
 
 void webSetupBegin(unsigned long sec) {
@@ -722,7 +772,7 @@ void webSetupBegin(unsigned long sec) {
     setupActive = true;
     setupLimitMs = sec * 1000UL;
     setupLastTouchMs = millis();
-    Serial.printf("[웹] 설정 모드를 열었습니다 — Wi-Fi '%s' (%s) · http://%s/ · 마지막 손길 뒤 %lu초까지 · 로그인 = 관리자 비번 + LCD 코드\n",
+    Serial.printf("[웹] 설정 모드를 열었습니다 — Wi-Fi '%s' (%s) · http://%s/ · 마지막 손길 뒤 %lu초까지 · 로그인 = 관리자 비번 + LCD 코드 (출고 비번이면 비번만 — 처음 설정)\n",
                   SETUP_AP_SSID, locked ? "비밀번호 있음" : "비밀번호 없음 — src/.env 에 SETUP_AP_PASS 가 없거나 8자 미만",
                   WiFi.softAPIP().toString().c_str(), sec);
 }
@@ -731,8 +781,10 @@ void webSetupStop() {
     if (!setupActive) return;
     dns.stop();
     WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
+    WiFi.mode(WIFI_STA);                 // 붙어 보기로 붙은 집 Wi-Fi 는 그대로 둔다 (접속 기능은 켠 채 AP 만 끈다)
     setupActive = false;
+    tryState = TRY_NONE;
+    if (sess.live && sess.scope == SCOPE_INIT) endSession("설정 모드가 닫혀 처음 설정 세션도 끝");   // 처음 설정 세션은 설정용 Wi-Fi 안에서만
 }
 
 bool webSetupActive() { return setupActive; }
@@ -746,13 +798,38 @@ void webStep() {
     }
     if (hsLive && millis() - hsAt > HANDSHAKE_MS) { hsLive = false; memset(hsPriv, 0, sizeof(hsPriv)); }
     server.handleClient();
-    if ((wifiApplyPending || wifiForgetPending || restartPending) && (long)(millis() - applyAt) >= 0) {
+    if (tryState == TRY_RUN && !wifiApplyPending) {
+        wl_status_t w = WiFi.status();
+        if (w == WL_CONNECTED && millis() - tryAt > 1500) {   // 바로 앞 연결의 «붙음» 이 남아 있을 틈을 넘긴 뒤에만
+            tryState = TRY_OK;
+            Serial.printf("[웹] 붙어 보기 성공 — '%s' · IP %s · %lu초 (설정용 Wi-Fi 는 «마치기» 나 시간 한도까지 열어 둠)\n",
+                          pendSsid, WiFi.localIP().toString().c_str(), (millis() - tryAt) / 1000);
+        } else if (millis() - tryAt >= WIFI_TRY_MS) {
+            tryState = TRY_FAIL;
+            tryWhy = (uint8_t)w;
+            WiFi.disconnect(false, false);   // 붙어 보기만 멈춘다 (저장값은 다음 저장이 덮어쓴다)
+            WiFi.enableSTA(false);
+            Serial.printf("[웹] 붙어 보기 실패 — '%s' (%s · %lu초) · 설정용 Wi-Fi 는 그대로\n", pendSsid,
+                          w == WL_NO_SSID_AVAIL ? "이름이 안 보임" : w == WL_CONNECT_FAILED ? "비밀번호가 틀렸을 수 있음" : "답 없음",
+                          WIFI_TRY_MS / 1000);
+        }
+    }
+    if ((wifiApplyPending || wifiForgetPending || restartPending || finishPending) && (long)(millis() - applyAt) >= 0) {
         if (wifiApplyPending) {
             wifiApplyPending = false;
-            webSetupStop();
-            WiFi.begin(pendSsid, pendPass);   // 새 이름·비밀번호를 저장하고 붙는다 (못 붙으면 15초마다 다시 — netStep)
+            if (setupActive) {               // 설정 모드: 설정용 Wi-Fi(AP)를 닫지 않고 접속 기능만 켜서 붙어 본다 — 화면이 결과를 본다
+                WiFi.enableSTA(true);        //   ⚠ 붙으면 AP 가 그 Wi-Fi 의 채널로 옮겨 폰이 잠깐 끊겼다 다시 붙을 수 있다 (보드 시험 때 볼 것)
+                tryAt = millis();
+            } else {
+                webSetupStop();
+            }
+            WiFi.begin(pendSsid, pendPass);   // 새 이름·비밀번호를 저장하고 붙는다 (평소: 못 붙으면 15초마다 다시 — netStep)
             memset(pendPass, 0, sizeof(pendPass));
             Serial.printf("[웹] '%s' 에 붙는 중입니다\n", pendSsid);
+        } else if (finishPending) {
+            finishPending = false;
+            webSetupStop();                  // 처음 설정 세션도 여기서 끝난다
+            Serial.println("[웹] 설정 모드를 닫았습니다 — 집 Wi-Fi 로 계속 붙어 있습니다");
         } else {
             Serial.flush();
             if (wifiForgetPending) WiFi.disconnect(true, true);   // 저장된 이름·비밀번호를 지운다
@@ -843,7 +920,22 @@ void webSafeStep() {
     if (xQueueReceive(jobQ, &j, 0) != pdTRUE) return;
     WebDoneMsg d;
     memset(&d, 0, sizeof(d));
-    if (j.kind == WEB_JOB_LOGIN) {
+    if (j.kind == WEB_JOB_LOGIN && webSetupActive() && pinWebFactory()) {
+        // 처음 설정 — 설정 모드 + 출고 비번: 코드 없이 비번 확인값만 대조하고, 맞으면 Wi-Fi 만 되는 세션 (사용자 «최초 접속시에는 관리자 비번(초기 0000 으로)으로만 접속하고 와이파이 설정만 가능하게»)
+        //   틀린 횟수·제한·봉인은 그대로 키패드와 같이 센다
+        uint16_t before; uint32_t w2; bool s2;
+        pinWebStatus(&before, &w2, &s2);
+        d.code = (int8_t)pinWebAdminCheck(j.msg, LOGIN_MSG_BASE, j.proof, d.key, &d.wait, &d.fails, true);
+        d.scope = SCOPE_INIT;
+        char detail[48];
+        if (d.code == PIN_WEB_FACTORY) {
+            snprintf(detail, sizeof(detail), "tag=first,scope=init,ip=%s", j.ip);
+            publishEvent("PIN_WEB_LOGIN", detail);   // 설정 모드라 서버에 안 닿아 있으면 보관했다 보낸다
+        } else if (d.fails > before) {
+            snprintf(detail, sizeof(detail), "tag=first,fails=%u,ip=%s", d.fails, j.ip);
+            publishEvent("PIN_WEB_LOGIN_FAIL", detail);
+        }
+    } else if (j.kind == WEB_JOB_LOGIN) {
         if (!codeLive()) {
             d.code = WEB_LOGIN_NOCODE;
         } else {
@@ -852,14 +944,14 @@ void webSafeStep() {
             memcpy(msg + LOGIN_MSG_BASE, wcode.code, 6);
             uint16_t before; uint32_t w2; bool s2;
             pinWebStatus(&before, &w2, &s2);
-            d.code = (int8_t)pinWebAdminCheck(msg, sizeof(msg), j.proof, d.key, &d.wait, &d.fails);
+            d.code = (int8_t)pinWebAdminCheck(msg, sizeof(msg), j.proof, d.key, &d.wait, &d.fails, false);
             memset(msg, 0, sizeof(msg));
             char detail[64];
             if (d.code == PIN_WEB_OK || d.code == PIN_WEB_FACTORY) {
                 d.scope = wcode.scope;
                 d.lcd = wcode.lcd;
                 if (d.code == PIN_WEB_OK) {
-                    snprintf(detail, sizeof(detail), "tag=%s,scope=%s,ip=%s", wcode.lcd ? "lcd" : wcode.tag, wcode.scope == SCOPE_ALL ? "all" : "set", j.ip);
+                    snprintf(detail, sizeof(detail), "tag=%s,scope=%s,ip=%s", wcode.lcd ? "lcd" : wcode.tag, scopeName(wcode.scope), j.ip);
                     publishEvent("PIN_WEB_LOGIN", detail);   // 디스코드에 «웹 관리자 로그인» — 모르는 로그인이면 바로 알게
                 }
                 codeClear();                 // 한 번 쓰면 끝
@@ -889,6 +981,11 @@ void webSafeStep() {
         lcdNote(note, LCD_CODE_MS);
         memset(note, 0, sizeof(note));
         Serial.printf("[웹] 설정 모드 — LCD 에 로그인 코드를 띄웠습니다 (%lu초 · 값은 찍지 않음)\n", LCD_CODE_MS / 1000);
+        d.code = WEB_DONE;
+    } else if (j.kind == WEB_JOB_SETUP_DONE) {
+        char detail[48];
+        snprintf(detail, sizeof(detail), "ip=%s,first=%d", j.ip, pinWebFactory() ? 1 : 0);
+        publishEvent("PIN_WEB_SETUP_DONE", detail);   // 디스코드에 «설정을 마쳤어요 · 집 IP» — 카드는 서버 몫 (지금 리스너는 기록만)
         d.code = WEB_DONE;
     } else {
         d.code = (int8_t)webCommand(j.kind);
