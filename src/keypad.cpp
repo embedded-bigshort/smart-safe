@@ -1033,3 +1033,58 @@ bool keypadLcdText(char* out, size_t len) {
 }
 
 
+
+// ---------- 웹 관리 화면 로그인 (src/web_admin.cpp 가 금고 태스크에서 부른다 — webSafeStep) ----------
+// - 관리자 계정(0번)만 대조한다. 사용자 비번을 넣어도 «틀림» 으로 센다 — 웹이 «이건 사용자 비번» 이라고 알려 주면
+//   같은 Wi-Fi 의 누구든 금고를 열 수 있는 비번을 골라낼 수 있어서다 (키패드의 «NOT ADMIN PIN» 과 다르다 — 에이전트 판단).
+// - 틀린 횟수·제한·봉인은 키패드와 같은 칸(pinFails)을 쓴다 — 웹으로 대입해도 키패드와 합쳐 5번이면 5분 막힌다.
+//   틀리면 금고도 키패드 틀림과 같이 소리·«WRONG PIN» 을 낸다 (금고 앞 사람이 알 수 있게).
+// - 출고 비번(0000)이면 맞아도 받지 않는다 — 누구나 아는 값이라 키패드에서 먼저 바꾸게 한다(관리자 메뉴의 강제 바꾸기와 같은 길).
+// - 맞아도 틀린 횟수를 0 으로 만들지 않는다 — 키패드 관리자 로그인과 같다 (0 이 되는 것은 금고가 열릴 때).
+int pinWebAdminCheck(const char* pin, uint32_t* waitSec, uint16_t* fails) {
+    *waitSec = 0;
+    *fails = pinFails;
+    if (pinSealed) return PIN_WEB_SEALED;
+    if (pinLocked && (long)(pinLockUntil - millis()) > 0) {
+        *waitSec = (pinLockUntil - millis() + 999) / 1000;
+        return PIN_WEB_LOCKED;
+    }
+    size_t n = strlen(pin);
+    bool digits = n >= PIN_MIN_LEN && n <= PIN_MAX_LEN;
+    for (size_t i = 0; digits && i < n; i++) digits = pin[i] >= '0' && pin[i] <= '9';
+    bool ok = false;
+    unsigned long t0 = millis();
+    if (digits && pinAcc[0].used) {
+        uint8_t h[PIN_HASH_LEN];
+        ok = pinDerive(pin, pinAcc[0].salt, pinAcc[0].rounds, h) && sameBytes(h, pinAcc[0].hash, PIN_HASH_LEN);
+        memset(h, 0, sizeof(h));
+    }
+    unsigned long ms = millis() - t0;
+    if (ok && pinAcc[0].factory) {
+        Serial.printf("[키패드] 웹 로그인 — 관리자 비번이 출고값이라 받지 않습니다 (키패드에서 먼저 바꿀 것 · 확인 %lu ms)\n", ms);
+        lcdNote("CHANGE ADMIN PIN");
+        return PIN_WEB_FACTORY;
+    }
+    if (ok) {
+        Serial.printf("[키패드] 웹 관리자 로그인 — 비번 일치 (확인 %lu ms)\n", ms);
+        lcdNote("WEB ADMIN LOGIN");
+        return PIN_WEB_OK;
+    }
+    Serial.printf("[키패드] 웹 로그인 비번 틀림 — 키패드 틀린 횟수에 같이 셉니다 (확인 %lu ms)\n", ms);
+    pinFail();
+    *fails = pinFails;
+    if (pinSealed) return PIN_WEB_SEALED;
+    if (pinLocked) {
+        *waitSec = (pinLockUntil - millis() + 999) / 1000;
+        return PIN_WEB_LOCKED;
+    }
+    return PIN_WEB_WRONG;
+}
+
+// 웹 상태 화면 — 읽기만 한다 (통신 태스크에서 불려도 값을 바꾸지 않는다)
+void pinWebStatus(uint16_t* fails, uint32_t* lockLeftSec, bool* sealed) {
+    *fails = pinFails;
+    *sealed = pinSealed;
+    long left = (long)(pinLockUntil - millis());
+    *lockLeftSec = (pinLocked && left > 0) ? (uint32_t)((left + 999) / 1000) : 0;
+}

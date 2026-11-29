@@ -3,7 +3,6 @@
 #include <esp_wifi.h>         // 저장된 Wi-Fi 이름 읽기 (포털 중 훑기)
 #include <WiFiClientSecure.h> // TLS 클라이언트 진단용
 #include <ESPmDNS.h>          // 로컬 mDNS (ss-esp32.local)
-#include <WiFiManager.h>      // 캡티브 포털 웹 설정 (비밀번호 하드코딩 불필요)
 #include <ArduinoOTA.h>        // 기본 무선 펌웨어 업로드
 #include <ArduinoJson.h>       // JSON 파싱/생성
 #include <time.h>             // NTP 시간 동기화
@@ -26,6 +25,7 @@
 #include "fingerprint.h"
 #include "notify.h"
 #include "keypad.h"
+#include "web_admin.h"
 void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
 
 // ==========================================
@@ -271,13 +271,12 @@ int pendingDropped = 0; // 칸이 넘쳐 버린 개수 (다음 접속 때 알린
 // 강제 개방 경보를 재부팅(전원 끊김) 뒤에도 유지하기 위한 NVS 저장소
 Preferences alarmStore;
 
-// Wi-Fi 상태 — 포털을 loop() 에서 처리하려고 전역으로 둔다
-WiFiManager wifiManager;
+// Wi-Fi 상태 — 설정 모드(웹 관리 화면이 여는 Wi-Fi — src/web_admin.cpp)는 통신 태스크가 처리한다
 bool networkStarted = false;              // OTA·NTP·MQTT 를 시작했는지 (Wi-Fi 가 처음 붙을 때 한 번)
 unsigned long lastWifiRetryMs = 0;
 const unsigned long WIFI_RETRY_MS = 15000; // Wi-Fi 가 끊겨 있을 때 저장된 네트워크 재시도 간격 (2026-11-28 30초 → 15초 — 핫스팟을 켜고 붙기까지 기다리는 시간을 줄이려고, 에이전트 판단)
 const unsigned long WIFI_PORTAL_SCAN_MS = 15000; // 설정 포털이 열린 동안 저장된 Wi-Fi 가 보이는지 훑는 간격 (wifiPortalScanStep)
-const unsigned long WIFI_PORTAL_SEC = 180;       // 설정 포털을 열어 두는 시간
+const unsigned long WIFI_PORTAL_SEC = 180;       // 설정 모드를 열어 두는 시간 (폰이 붙어 있으면 그동안은 닫지 않는다)
 String wifiSavedSsid;                     // 부팅 때 읽어 둔 저장된 Wi-Fi 이름 (없으면 포털 중 훑기를 안 한다)
 unsigned long lastWifiScanMs = 0;
 bool wifiScanRunning = false;
@@ -308,7 +307,7 @@ unsigned long stateTimer = 0;
 void changeState(SafeState newState, const char* reason);
 void handleSerialMockInput();
 void publishEvent(const char* eventType, const char* detail);
-void setupWiFiManager();
+void setupWiFi();
 void setupOTA();
 void initNTP();
 void initMqtt();
@@ -1011,6 +1010,32 @@ void processIncomingCommand(const char* jsonStr) {
     }
 }
 
+// 웹 관리 화면이 넘긴 명령 (금고 태스크 — src/web_admin.cpp webSafeStep 이 부른다). 판정은 원격 명령과 같은 자리에 둔다
+//   ⚠ 초안 — 보드 시험 전. 열기·강제 잠금은 include/config.h WEB_REMOTE_CONTROL 이 켜져 있을 때만 (정하지 않음 — 기본 꺼 둠).
+//   다시 켜기는 잠김일 때만 받는다(원격 재부팅과 같은 이유). 서버로 사건은 보내지 않는다 — 리스너가 모르는 이유 이름이라
+//   «잠김 · 기타» 카드가 뜬다. 다시 켜지면 서버가 다시 붙는 것만 본다 (시리얼 기록은 서버로 간다).
+int webCommand(uint8_t job) {
+    if (job == WEB_JOB_REBOOT) {
+        if (currentState != STATE_LOCKED) return WEB_REFUSED_STATE;
+        Serial.println("[웹] 관리자가 «금고 다시 켜기» 를 눌렀습니다 — 잠김이라 1.5초 뒤 다시 켭니다");
+        lcdNote("REBOOTING...", 10000);
+        notifyAllOff();
+        return WEB_DONE;
+    }
+    if (!WEB_REMOTE_CONTROL) return WEB_REFUSED_OFF;
+    if (job == WEB_JOB_UNLOCK) {
+        if (currentState != STATE_LOCKED) return WEB_REFUSED_STATE;
+        changeState(STATE_OPENING_WINDOW, "WEB_ADMIN_UNLOCK");
+        tempPullNow("웹 관리 화면");   // ⚠ 임시 ③ — TEMP_LOCK_NO_LID 일 때만
+        return WEB_DONE;
+    }
+    if (job == WEB_JOB_SEAL) {
+        changeState(STATE_LOCKED, "WEB_ADMIN_SEAL");   // 통전 중이었으면 changeState 가 끈다
+        return WEB_DONE;
+    }
+    return WEB_REFUSED_STATE;
+}
+
 // ==========================================
 // 8. setup() 및 loop()
 // ==========================================
@@ -1194,6 +1219,9 @@ void loop() {
         }
     }
 
+    // 0-0. 웹 관리 화면이 넘긴 일 — 로그인 확인·열기·잠그기·다시 켜기 (통신 태스크 → 금고 태스크, src/web_admin.cpp)
+    webSafeStep();
+
     // 0-1. 무선 업로드가 시작됐으면(통신 태스크가 otaActive 를 세움) 출력을 끄고 LCD 에 안내한 뒤, 끝날 때까지 금고 동작을 멈춘다
     //      — 전에 loop 하나일 때도 업로드 중에는 아무것도 안 돌았다(같은 동작). 부품은 금고 태스크만 만진다 (docs/tasks.md 규칙 4)
     static bool otaShown = false;
@@ -1367,10 +1395,10 @@ static void netStep() {
 
     // Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
     //        처음 붙는 순간 네트워크 기능 시작
-    wifiManager.process();
-    bool portalNow = wifiManager.getConfigPortalActive();
+    webStep();   // 웹 관리 화면 요청 · 설정 모드 시간 한도 (src/web_admin.cpp)
+    bool portalNow = webSetupActive();
     if (wifiPortalWas && !portalNow && WiFi.status() != WL_CONNECTED) {
-        Serial.printf("[WiFi] 설정 포털이 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
+        Serial.printf("[WiFi] 설정 모드가 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
                       WIFI_PORTAL_SEC, WIFI_RETRY_MS / 1000);
     }
     wifiPortalWas = portalNow;
@@ -1395,7 +1423,7 @@ static void netStep() {
 
 void netTask(void* arg) {
     // 처음 한 번: 저장된 Wi-Fi 로 붙어 보기(최대 10초) · 붙었으면 OTA·시간 맞추기(최대 15초)·MQTT — 이 기다림은 통신 태스크만 한다
-    setupWiFiManager();
+    setupWiFi();
     if (WiFi.status() == WL_CONNECTED) {
         startNetworkServices(true);
     }
@@ -1405,12 +1433,10 @@ void netTask(void* arg) {
     }
 }
 
-void setupWiFiManager() {
-    // 포털을 «막지 않는» 방식으로 연다 — 예전에는 붙을 때까지 180초 동안 멈췄다가 실패하면 재부팅해서,
+void setupWiFi() {
+    // 설정 모드를 «막지 않는» 방식으로 연다 — 예전에는 붙을 때까지 180초 동안 멈췄다가 실패하면 재부팅해서,
     // Wi-Fi 가 없으면 금고가 아무 동작도 못 하고 재부팅만 되풀이했다 (통신이 없어도 금고는 동작해야 한다)
-    wifiManager.setConfigPortalBlocking(false);
-    wifiManager.setConfigPortalTimeout(WIFI_PORTAL_SEC);
-    wifiManager.setConnectTimeout(10);   // 저장된 Wi-Fi 시도는 10초까지만 기다린다 (부팅이 오래 멈추지 않게)
+    // 2026-11-29 초안: WiFiManager 기본 포털(비밀번호 없는 Wi-Fi · 인증 없는 /update)을 빼고 웹 관리 화면의 설정 모드로 바꿨다 (보드 시험 전).
 
     // 저장된 Wi-Fi 이름을 먼저 읽어 둔다 — 포털이 열린 동안 그 이름이 보이는지 훑는 데 쓴다 (wifiPortalScanStep).
     // Wi-Fi 를 켜야 저장값을 읽을 수 있다. autoConnect 도 STA 로 켜고 시작하므로 동작은 같다.
@@ -1422,16 +1448,23 @@ void setupWiFiManager() {
         wifiSavedSsid = ssid;
     }
 
+    webBegin();   // 웹 관리 화면 — 설정 모드·평소 화면이 같은 서버를 쓴다 (WiFi.mode 를 정한 뒤에 연다)
     Serial.printf("[WiFi] 저장된 네트워크 '%s' 에 연결 시도 중...\n", wifiSavedSsid.length() ? wifiSavedSsid.c_str() : "(없음)");
-    if (wifiManager.autoConnect("SSPI-SmartSafe-AP")) {
+    if (wifiSavedSsid.length()) {
+        WiFi.begin();
+        unsigned long t0 = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);   // 10초까지만 (옛 setConnectTimeout(10) 과 같음) — 통신 태스크만 기다린다
+    }
+    if (WiFi.status() == WL_CONNECTED) {
         Serial.println("\n[WiFi] 연결 성공!");
         Serial.printf("[WiFi] 할당된 IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
-        Serial.printf("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 포털 SSPI-SmartSafe-AP %lu초 열림 · 그동안 %lu초마다 "
-                      "저장된 Wi-Fi 가 보이는지 훑어 보이면 바로 붙음 · 포털이 닫힌 뒤엔 %lu초마다 재시도)\n",
+        Serial.printf("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 모드 %lu초 열림 · 그동안 %lu초마다 "
+                      "저장된 Wi-Fi 가 보이는지 훑어 보이면 바로 붙음 · 설정 모드가 닫힌 뒤엔 %lu초마다 재시도)\n",
                       WIFI_PORTAL_SEC, WIFI_PORTAL_SCAN_MS / 1000, WIFI_RETRY_MS / 1000);
+        webSetupBegin(WIFI_PORTAL_SEC);
     }
-    wifiPortalWas = wifiManager.getConfigPortalActive();
+    wifiPortalWas = webSetupActive();
 }
 
 // 포털이 열린 동안에도 저장된 Wi-Fi 가 다시 보이는지 훑는다
@@ -1475,12 +1508,12 @@ void wifiPortalScanStep() {
     }
     WiFi.scanDelete();
     if (!seen) {
-        WiFi.enableSTA(false);   // 포털을 열 때 WiFiManager 가 둔 상태(AP 만)로 되돌린다
+        WiFi.enableSTA(false);   // 설정 모드를 열 때 둔 상태(AP 만)로 되돌린다
         return;
     }
     Serial.printf("[WiFi] 포털이 열린 중에 저장된 '%s' 가 보입니다 (신호 %ld dBm · 켜진 지 %lu초) — 포털을 닫고 붙습니다\n",
                   wifiSavedSsid.c_str(), (long)rssi, now / 1000);
-    wifiManager.stopConfigPortal();   // 라이브러리가 1초 기다린 뒤 AP 를 끄고 STA 로 돌린다
+    webSetupStop();   // AP 를 끄고 STA 로 돌린다
     wifiPortalWas = false;
     WiFi.begin();
     lastWifiRetryMs = millis();
@@ -1748,11 +1781,8 @@ void handleSerialMockInput() {
                 break;
 
             case 'w': // Reset WiFi (웹 포털 모드 진입)
-                Serial.println("\n[WiFi] 설정을 초기화하고 재부팅합니다... (웹 포털 모드)");
-                {
-                    WiFiManager wm;
-                    wm.resetSettings();
-                }
+                Serial.println("\n[WiFi] 설정을 초기화하고 재부팅합니다... (설정 모드)");
+                WiFi.disconnect(true, true);   // 저장된 이름·비밀번호를 지운다 (옛 WiFiManager resetSettings 와 같은 일)
                 delay(1000);
                 ESP.restart();
                 break;

@@ -40,6 +40,18 @@ if env.GetProjectOption("upload_protocol", "") == "espota":  # noqa: F821
     else:
         print("[비밀값] src/.env 에 OTA_PASSWORD 가 없어 무선 업로드 인증을 붙일 수 없습니다")
 
+# 설정 모드 Wi-Fi(SSPI-SmartSafe-AP) 비밀번호 — 없어도 빌드한다(빠진 키 목록에 안 넣음).
+#   없거나 8자 미만이면 설정 모드 Wi-Fi 가 열린 Wi-Fi 가 되고, 그래도 설정은 관리자 로그인 뒤에만 된다 (src/web_admin.cpp)
+OPTIONAL_KEYS = {
+    "SETUP_AP_PASS": "SECRET_SETUP_AP_PASS",      # 설정 모드 Wi-Fi 비밀번호 (8자 이상)
+}
+for key, macro in OPTIONAL_KEYS.items():
+    value = values.get(key, "")
+    if value:
+        env.Append(CPPDEFINES=[(macro, env.StringifyMacro(value))])  # noqa: F821
+    else:
+        print(f"[비밀값] src/.env 에 {key} 가 없어 설정 모드 Wi-Fi 를 비밀번호 없이 엽니다 (설정은 관리자 로그인 뒤에만)")
+
 if missing:
     print(f"[비밀값] src/.env 에 {', '.join(missing)} 가 없어 자리표시 값으로 빌드합니다 "
           "— 서버 접속·원격 명령 검증은 안 됩니다 (src/.env.example 참고)")

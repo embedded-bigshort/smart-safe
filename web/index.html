@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ko" data-pal="mono" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>스마트 금고</title>
+<style>
+/* 색 후보 넷 × 밝게·어둡게 — 고른 것만 남기고 나머지는 지운다 */
+html[data-pal=mono][data-theme=light]{--bg:#f4f4f5;--sf:#fff;--sf2:#f0f0f2;--ln:#e2e2e6;--tx:#18181b;--mu:#6b6b74;--ac:#18181b;--act:#fff}
+html[data-pal=mono][data-theme=dark]{--bg:#111113;--sf:#1b1b1f;--sf2:#232328;--ln:#2f2f36;--tx:#ececef;--mu:#9b9ba4;--ac:#ececef;--act:#111113}
+html[data-pal=violet][data-theme=light]{--bg:#f6f5fb;--sf:#fff;--sf2:#f1eff9;--ln:#e4e1f2;--tx:#1d1b26;--mu:#6c6880;--ac:#6d5bd0;--act:#fff}
+html[data-pal=violet][data-theme=dark]{--bg:#12111a;--sf:#1b1a26;--sf2:#24222f;--ln:#312e42;--tx:#ecebf5;--mu:#a29eb9;--ac:#a99bf0;--act:#15131f}
+html[data-pal=glass][data-theme=light]{--bg:linear-gradient(160deg,#e7ebf5,#f3eefa);--sf:rgba(255,255,255,.62);--sf2:rgba(255,255,255,.45);--ln:rgba(20,22,40,.10);--tx:#1b1d2b;--mu:#626781;--ac:#2d3150;--act:#fff}
+html[data-pal=glass][data-theme=dark]{--bg:linear-gradient(160deg,#0f1220,#1b1531);--sf:rgba(255,255,255,.06);--sf2:rgba(255,255,255,.04);--ln:rgba(255,255,255,.12);--tx:#eef0f7;--mu:#a3a8bd;--ac:#d6dbf7;--act:#12142a}
+html[data-pal=discord][data-theme=light]{--bg:#f2f3f5;--sf:#fff;--sf2:#ebedef;--ln:#e3e5e8;--tx:#060607;--mu:#5c5e66;--ac:#5865f2;--act:#fff}
+html[data-pal=discord][data-theme=dark]{--bg:#1e1f22;--sf:#2b2d31;--sf2:#313338;--ln:#3f4147;--tx:#f2f3f5;--mu:#b5bac1;--ac:#5865f2;--act:#fff}
+/* 상태 색은 후보와 무관하게 고정 — 잠김 초록 · 열린 쪽 노랑 · 경보 빨강 · 정보 회색 (파스텔 바탕 + 진한 글자) */
+html[data-theme=light]{--okb:#e3f4e8;--okf:#1f6b3a;--wab:#fdf1d8;--waf:#83560a;--bab:#fde4e1;--baf:#a3261b;--inb:#eceef1;--inf:#4a4f57}
+html[data-theme=dark]{--okb:#1d3426;--okf:#8fd6a6;--wab:#3a2f17;--waf:#f2c66d;--bab:#3d1f1c;--baf:#f4a49a;--inb:#2a2d33;--inf:#b9bec7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);background-attachment:fixed;color:var(--tx);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;min-height:100vh}
+html[data-pal=glass] .card,html[data-pal=glass] .top{backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+button,input,select{font:inherit;color:inherit}
+.wrap{max-width:980px;margin:0 auto;padding:16px}
+.top{display:flex;align-items:center;gap:12px;padding:12px 16px;background:var(--sf);border-bottom:1px solid var(--ln);position:sticky;top:0;z-index:5}
+.top .nm{font-weight:700;font-size:17px}.top .sub{color:var(--mu);font-size:13px}
+.top .sp{flex:1}
+@media(max-width:600px){.top{flex-wrap:wrap;gap:8px}.top .sp{flex-basis:100%;height:0}.top .chip{font-size:12px;padding:2px 8px}#bOut{margin-left:auto}}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:13px;background:var(--sf2);border:1px solid var(--ln);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}.dot.ok{background:#3fa66a}.dot.bad{background:#d9534a}.dot.wa{background:#e0a526}
+.tabs{display:flex;gap:4px;margin:12px 0 16px;border-bottom:1px solid var(--ln);overflow-x:auto}
+.tabs button{background:none;border:0;padding:10px 14px;color:var(--mu);cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+.tabs button.on{color:var(--tx);border-bottom-color:var(--ac);font-weight:600}
+.grid{display:grid;gap:14px;grid-template-columns:1fr}
+@media(min-width:760px){.grid.two{grid-template-columns:1.1fr 1fr}}
+.card{background:var(--sf);border:1px solid var(--ln);border-radius:16px;padding:18px}
+.card h2{font-size:15px;margin:0 0 12px;font-weight:700}
+.card h2 small{color:var(--mu);font-weight:400;margin-left:6px}
+.muted{color:var(--mu)}.small{font-size:13px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:12px;padding:11px 18px;border:1px solid var(--ln);background:var(--sf2);cursor:pointer;font-weight:600}
+.btn.pri{background:var(--ac);color:var(--act);border-color:transparent}
+.btn.bad{background:var(--bab);color:var(--baf);border-color:transparent}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.btn.wide{width:100%}
+.row{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--ln)}
+.row:first-of-type{border-top:0}.row .k{flex:1}.row .v{font-weight:600;text-align:right}
+input[type=password],input[type=text],select{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--sf2);outline:none}
+input:focus{border-color:var(--ac)}
+label{display:block;font-size:13px;color:var(--mu);margin:12px 0 6px}
+.msg{margin-top:12px;padding:10px 12px;border-radius:12px;font-size:14px;display:none}
+.msg.show{display:block}.msg.bad{background:var(--bab);color:var(--baf)}.msg.wa{background:var(--wab);color:var(--waf)}.msg.ok{background:var(--okb);color:var(--okf)}.msg.in{background:var(--inb);color:var(--inf)}
+/* 상태 고리 */
+.stw{display:flex;align-items:center;gap:20px}
+.ring{position:relative;width:148px;height:148px;flex:none}
+.ring svg{transform:rotate(-90deg)}
+.ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+.ring .c b{font-size:22px}.ring .c span{font-size:13px;color:var(--mu)}
+.st-ok{--sb:var(--okb);--sfg:var(--okf)}.st-wa{--sb:var(--wab);--sfg:var(--waf)}.st-ba{--sb:var(--bab);--sfg:var(--baf)}.st-in{--sb:var(--inb);--sfg:var(--inf)}
+.pill{display:inline-block;padding:3px 10px;border-radius:999px;background:var(--sb);color:var(--sfg);font-size:13px;font-weight:600}
+.sens{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media(min-width:560px){.sens{grid-template-columns:repeat(4,1fr)}}
+.sen{background:var(--sf2);border:1px solid var(--ln);border-radius:12px;padding:10px 12px}
+.sen .k{font-size:12px;color:var(--mu)}.sen .v{font-weight:700;margin-top:2px}
+.ctl{display:flex;gap:10px;flex-wrap:wrap}
+.ctl .btn{flex:1;min-width:140px}
+.net{list-style:none;margin:0;padding:0}
+.net li{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:12px;cursor:pointer}
+.net li:hover,.net li.on{background:var(--sf2)}
+.net li .s{flex:1}.bars{display:inline-flex;gap:2px;align-items:flex-end;height:14px}.bars i{width:3px;background:var(--ln);border-radius:1px}.bars i.f{background:var(--tx)}
+details{border-top:1px solid var(--ln);margin-top:14px;padding-top:12px}
+summary{cursor:pointer;font-weight:600}
+.bar{height:8px;border-radius:99px;background:var(--sf2);overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;width:0;background:var(--ac);transition:width .2s}
+.login{max-width:380px;margin:9vh auto 0}
+.login .hd{display:flex;flex-direction:column;align-items:center;gap:8px;margin-bottom:8px;text-align:center}
+.banner{background:var(--wab);color:var(--waf);border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:14px}
+.hide{display:none!important}
+.foot{color:var(--mu);font-size:12px;text-align:center;margin:18px 0}
+/* 초안 보기 막대 — 파일로 열었을 때와 ?draft 일 때만 */
+#draft{position:fixed;left:0;right:0;bottom:0;background:#222;color:#eee;font-size:12px;padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px 14px;z-index:20}
+#draft b{color:#fff;margin-right:4px}#draft button{background:#3a3a3a;border:1px solid #555;color:#eee;border-radius:6px;padding:2px 8px;cursor:pointer}#draft button.on{background:#eee;color:#111}
+body.hasdraft{padding-bottom:84px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;z-index:30;padding:16px}
+.modal .card{max-width:380px;width:100%}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute"><symbol id="safe" viewBox="0 0 48 48"><rect x="5" y="6" width="38" height="34" rx="6" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="24" cy="23" r="7" fill="none" stroke="currentColor" stroke-width="3"/><path d="M24 16v3M24 27v3M17 23h3M28 23h3" stroke="currentColor" stroke-width="2.4"/><path d="M11 40v3M37 40v3" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol></svg>
+
+<!-- 1. 로그인 (메인 접속 페이지) -->
+<section id="vLogin" class="wrap hide">
+  <div class="login">
+    <div class="hd">
+      <svg width="56" height="56"><use href="#safe"/></svg>
+      <div style="font-size:20px;font-weight:700">스마트 금고</div>
+      <div class="muted small" id="lgSub">ss-esp32.local</div>
+    </div>
+    <div class="banner hide" id="lgSetup">설정 모드예요. 금고가 저장된 Wi-Fi 에 붙지 못해 직접 Wi-Fi 를 열었어요. 로그인하면 쓸 Wi-Fi 를 고를 수 있어요. <b id="lgLeft"></b></div>
+    <form class="card" id="fLogin">
+      <label for="pin" style="margin-top:0">관리자 비밀번호</label>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="숫자 4~8자리">
+      <button class="btn pri wide" style="margin-top:14px">로그인</button>
+      <div class="msg" id="lgMsg"></div>
+    </form>
+    <p class="foot">같은 Wi-Fi 안에서만 열리는 화면이에요. 틀린 횟수는 키패드와 같이 세요.</p>
+  </div>
+</section>
+
+<!-- 2. 관리 화면 -->
+<section id="vMain" class="hide">
+  <header class="top">
+    <svg width="28" height="28"><use href="#safe"/></svg>
+    <div><div class="nm">스마트 금고</div><div class="sub" id="hdSub">ss-esp32.local</div></div>
+    <div class="sp"></div>
+    <span class="chip" id="chWifi"><i class="dot"></i><span></span></span>
+    <span class="chip" id="chSrv"><i class="dot"></i><span></span></span>
+    <button class="btn" id="bOut" style="padding:6px 12px">로그아웃</button>
+  </header>
+  <div class="wrap">
+    <div class="banner hide" id="mSetup">설정 모드 — 쓸 Wi-Fi 를 저장하면 금고가 그 Wi-Fi 로 다시 붙어요. 남은 시간 <b id="mLeft"></b></div>
+    <nav class="tabs" id="tabs">
+      <button data-t="st" class="on">상태</button><button data-t="wf">Wi-Fi</button><button data-t="dv">기기 설정</button><button data-t="fw">펌웨어</button>
+    </nav>
+
+    <!-- 상태 -->
+    <div id="tSt" class="grid two">
+      <div class="card">
+        <h2>금고 상태</h2>
+        <div class="stw" id="stBox">
+          <div class="ring"><svg width="148" height="148"><circle cx="74" cy="74" r="64" fill="var(--sb)" stroke="var(--ln)" stroke-width="8"/><circle id="stArc" cx="74" cy="74" r="64" fill="none" stroke="var(--sfg)" stroke-width="8" stroke-linecap="round" stroke-dasharray="402" stroke-dashoffset="402"/></svg>
+            <div class="c"><b id="stName" style="color:var(--sfg)">—</b><span id="stTime"></span></div></div>
+          <div><span class="pill" id="stPill">—</span><p id="stDesc" style="margin:10px 0 0"></p><p class="muted small" id="stSince" style="margin:6px 0 0"></p></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>원격 조작</h2>
+        <div id="ctlA">
+          <p class="muted small" style="margin-top:0">열기를 누르면 15초 동안 열 수 있는 시간이 시작돼요. 그 안에 뚜껑을 당기면 걸쇠가 풀려요.</p>
+          <div class="ctl"><button class="btn pri" id="bOpen">열기</button><button class="btn bad" id="bSeal">강제 잠금</button></div>
+          <div class="msg" id="ctlMsg"></div>
+        </div>
+        <div id="ctlB" class="hide">
+          <p style="margin-top:0">웹에서는 금고를 열지 않아요.</p>
+          <p class="muted small">이 화면은 같은 Wi-Fi 안에서 암호화 없이 오가서, 열기는 키패드·지문·디스코드로만 해요. 잠그기는 뚜껑을 닫으면 저절로 돼요.</p>
+        </div>
+      </div>
+      <div class="card" style="grid-column:1/-1">
+        <h2>센서와 연결</h2>
+        <div class="sens" id="sens"></div>
+      </div>
+    </div>
+
+    <!-- Wi-Fi -->
+    <div id="tWf" class="grid two hide">
+      <div class="card">
+        <h2>지금 연결</h2>
+        <div class="row"><span class="k">Wi-Fi 이름</span><span class="v" id="wSsid">—</span></div>
+        <div class="row"><span class="k">신호</span><span class="v" id="wRssi">—</span></div>
+        <div class="row"><span class="k">IP 주소</span><span class="v" id="wIp">—</span></div>
+        <div class="row"><span class="k">주소</span><span class="v">ss-esp32.local</span></div>
+        <details><summary>저장된 Wi-Fi 지우기</summary>
+          <p class="muted small">지우면 금고가 다시 켜지고 설정 모드가 열려요. 그동안에도 키패드·지문으로는 열 수 있어요.</p>
+          <button class="btn bad" id="bForget">지우고 다시 켜기</button>
+        </details>
+      </div>
+      <div class="card">
+        <h2>다른 Wi-Fi 로 바꾸기</h2>
+        <button class="btn" id="bScan">주변 Wi-Fi 찾기</button>
+        <ul class="net" id="nets" style="margin-top:10px"></ul>
+        <form id="fWifi" class="hide">
+          <label>고른 Wi-Fi</label><input type="text" id="wfSsid" readonly>
+          <label for="wfPass">비밀번호</label><input type="password" id="wfPass" autocomplete="off">
+          <button class="btn pri wide" style="margin-top:14px">저장하고 다시 붙기</button>
+        </form>
+        <div class="msg" id="wfMsg"></div>
+      </div>
+    </div>
+
+    <!-- 기기 설정 -->
+    <div id="tDv" class="grid two hide">
+      <div class="card">
+        <h2>열고 닫는 시간 <small>펌웨어 상수 — 웹에서 바꾸기는 다음 단계</small></h2>
+        <div class="row"><span class="k">열 수 있는 시간<br><span class="muted small">인증된 뒤 뚜껑을 당길 수 있는 시간</span></span><span class="v">15초</span></div>
+        <div class="row"><span class="k">걸쇠 푸는 시간<br><span class="muted small">솔레노이드에 전기를 주는 시간</span></span><span class="v">4초</span></div>
+        <div class="row"><span class="k">닫힘 확인<br><span class="muted small">스위치가 이만큼 눌려 있으면 잠김</span></span><span class="v">3초</span></div>
+        <div class="row"><span class="k">덜 닫힘 알림<br><span class="muted small">이 안에 잠기지 않으면 주의음</span></span><span class="v">15초</span></div>
+      </div>
+      <div class="card">
+        <h2>비밀번호와 계정</h2>
+        <div class="row"><span class="k">관리자 비밀번호</span><span class="v muted small">금고 키패드에서 바꿔요<br>(* 2초 → 관리자 메뉴)</span></div>
+        <div class="row"><span class="k">틀린 횟수</span><span class="v" id="dvFails">—</span></div>
+        <div class="row"><span class="k">제한</span><span class="v small">5·10·20·25번 5분 · 15번 30분 · 30번 봉인</span></div>
+        <h2 style="margin-top:18px">다시 켜기</h2>
+        <p class="muted small" style="margin-top:0">잠김일 때만 받아요. 열린 채로 다시 켜면 뚜껑이 열린 채 «잠김» 으로 시작하기 때문이에요.</p>
+        <button class="btn" id="bReboot">금고 다시 켜기</button>
+        <div class="msg" id="dvMsg"></div>
+      </div>
+    </div>
+
+    <!-- 펌웨어 -->
+    <div id="tFw" class="grid two hide">
+      <div class="card">
+        <h2>업데이트</h2>
+        <div class="row"><span class="k">지금 판</span><span class="v" id="fwCur">—</span></div>
+        <div class="row"><span class="k">서버의 새 판</span><span class="v" id="fwNew">확인 전</span></div>
+        <div class="ctl" style="margin-top:12px"><button class="btn" id="bCheck">업데이트 확인</button><button class="btn pri" id="bUpd" disabled>지금 업데이트</button></div>
+        <div class="bar hide" id="fwBar1"><i></i></div>
+        <div class="msg" id="fwMsg"></div>
+      </div>
+      <div class="card">
+        <h2>파일로 올리기 <small>서버에 닿지 않을 때</small></h2>
+        <p class="muted small" style="margin-top:0">빌드한 <code>firmware.bin</code> 을 골라 올려요. 잠김일 때만 받고, 올리는 동안 키패드·지문은 멈춰요.</p>
+        <input type="file" id="fwFile" accept=".bin">
+        <button class="btn" id="bUp" style="margin-top:10px">올리기</button>
+        <div class="bar hide" id="fwBar2"><i></i></div>
+        <div class="msg" id="upMsg"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="modal" class="modal hide"><div class="card"><h2 id="mdT"></h2><p id="mdB" class="muted"></p><div class="ctl"><button class="btn" id="mdNo">그만두기</button><button class="btn bad" id="mdYes">확인</button></div></div></div>
+
+<script>
+var Q=new URLSearchParams(location.search),MOCK=location.protocol=='file:'||Q.has('draft'),$=function(s){return document.querySelector(s)},H=document.documentElement;
+var ST={LOCKED:['잠김','ok','걸쇠가 걸려 있어요.'],OPENING_WINDOW:['열 수 있음','wa','뚜껑을 당기면 열려요.',15],SOLENOID_ACTIVE:['걸쇠 푸는 중','wa','뚜껑을 살짝 밀었다가 당겨 주세요.',4],OPEN:['열림','wa','뚜껑이 열려 있어요.'],CLOSING:['닫는 중','in','스위치가 3초 눌려 있으면 잠겨요.',15],AJAR_WARNING:['덜 닫힘','ba','하이박스 잠금고리를 걸어 주세요.'],FORCED_ENTRY:['강제 개방','ba','풀지 않았는데 뚜껑이 열렸어요.']};
+var S={view:'login',mode:'normal',control:false,st:null};
+
+/* ---------- 서버(금고) 부르기 — 파일로 열면 가짜 값 ---------- */
+var M={pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Date.now()-3*3600e3-12*60e3,mode:'normal',left:161};
+function api(path,body){
+  if(MOCK)return mock(path,body);
+  var o={method:body?'POST':'GET',headers:{'X-SS':'1'},credentials:'same-origin'};
+  if(body){o.headers['Content-Type']='application/x-www-form-urlencoded';o.body=new URLSearchParams(body).toString()}
+  return fetch(path,o).then(function(r){return r.json().catch(function(){return{}}).then(function(j){j._code=r.status;return j})});
+}
+function mock(p,b){
+  var r=function(o){return new Promise(function(f){setTimeout(function(){f(o)},250)})};
+  var sec=Math.round((Date.now()-M.since)/1000);
+  if(p=='/api/hello')return r({_code:200,mode:M.mode,name:'ss-esp32',build:'2026-11-29 17:40',login:S.view!='login',control:S.control,setupLeft:M.left});
+  if(p=='/api/login'){
+    if(M.sealed)return r({_code:423,err:'sealed'});
+    if(M.lockLeft)return r({_code:423,err:'locked',wait:M.lockLeft});
+    if(M.factory)return r({_code:403,err:'factory'});
+    if(b.pin=='2468')return r({_code:200,ok:true});
+    M.pinFails++;var nx=[5,10,15,20,25,30].filter(function(n){return n>M.pinFails})[0];
+    return r({_code:401,err:'wrong',fails:M.pinFails,next:nx-M.pinFails});
+  }
+  if(p=='/api/status')return r({_code:200,state:M.state,stateSec:sec,lid:/OPEN$|FORCED|AJAR/.test(M.state)?1:0,ot:0,sol:M.state=='SOLENOID_ACTIVE',v12:true,ssid:M.mode=='setup'?'':'BigShort-Lab',rssi:M.mode=='setup'?0:-52,ip:M.mode=='setup'?'192.168.4.1':'192.168.0.37',mqtt:M.mode!='setup',kpFails:M.pinFails,kpLock:M.lockLeft,kpSealed:M.sealed,fp:true,up:sec+812});
+  if(p=='/api/cmd'){if(!S.control)return r({_code:403,err:'disabled'});
+    if(b.c=='UNLOCK'){if(M.state!='LOCKED')return r({_code:409,err:'state'});M.state='OPENING_WINDOW';M.since=Date.now();return r({_code:200,ok:true})}
+    if(b.c=='SEAL'){M.state='LOCKED';M.since=Date.now();return r({_code:200,ok:true})}
+  }
+  if(p=='/api/reboot')return r(M.state=='LOCKED'?{_code:200,ok:true}:{_code:409,err:'state'});
+  if(p=='/api/wifi/scan')return r({_code:200,list:[{s:'BigShort-Lab',r:-52,l:1},{s:'SSPI-Hotspot',r:-61,l:1},{s:'iptime5G',r:-70,l:1},{s:'Guest',r:-83,l:0}]});
+  if(p=='/api/wifi/save'||p=='/api/wifi/forget'||p=='/api/logout')return r({_code:200,ok:true});
+  if(p=='/api/fw/check')return r({_code:200,current:'2026-11-29 17:40',latest:'v14 · 2026-12-01',url:true});
+  return r({_code:404});
+}
+
+/* ---------- 화면 ---------- */
+function show(v){S.view=v;$('#vLogin').classList.toggle('hide',v!='login');$('#vMain').classList.toggle('hide',v!='main');draftSync()}
+function msg(id,k,t){var e=$(id);e.className='msg show '+k;e.textContent=t}
+function unmsg(id){$(id).className='msg'}
+function mmss(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
+function dur(s){if(s<60)return s+'초';if(s<3600)return Math.floor(s/60)+'분';return Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분'}
+function confirmBox(t,b,y){$('#mdT').textContent=t;$('#mdB').textContent=b;$('#modal').classList.remove('hide');$('#mdNo').onclick=function(){$('#modal').classList.add('hide')};$('#mdYes').onclick=function(){$('#modal').classList.add('hide');y()}}
+
+function hello(){return api('/api/hello').then(function(h){
+  S.mode=h.mode;S.control=!!h.control;
+  $('#lgSub').textContent=(h.name||'ss-esp32')+'.local · 펌웨어 '+(h.build||'');
+  $('#hdSub').textContent=(h.name||'ss-esp32')+'.local';
+  $('#fwCur').textContent=h.build||'—';
+  var setup=h.mode=='setup';$('#lgSetup').classList.toggle('hide',!setup);$('#mSetup').classList.toggle('hide',!setup);
+  $('#lgLeft').textContent=setup?'남은 시간 '+mmss(h.setupLeft):'';$('#mLeft').textContent=mmss(h.setupLeft);
+  $('#ctlA').classList.toggle('hide',!S.control);$('#ctlB').classList.toggle('hide',S.control);
+  if(h.login){show('main');if(setup)tab('wf');refresh()}else show('login');
+})}
+
+$('#fLogin').onsubmit=function(e){e.preventDefault();var p=$('#pin').value;
+  if(!/^\d{4,8}$/.test(p)){msg('#lgMsg','bad','숫자 4~8자리로 넣어 주세요.');return}
+  api('/api/login',{pin:p}).then(function(j){$('#pin').value='';
+    if(j._code==200){unmsg('#lgMsg');show('main');if(S.mode=='setup')tab('wf');refresh();return}
+    if(j.err=='wrong')msg('#lgMsg','bad','비밀번호가 맞지 않아요.'+(j.next?' '+j.next+'번 더 틀리면 키패드까지 잠시 막혀요.':''));
+    else if(j.err=='locked')msg('#lgMsg','wa','여러 번 틀려서 막혔어요. '+mmss(j.wait)+' 뒤에 다시 해 주세요.');
+    else if(j.err=='sealed')msg('#lgMsg','bad','30번 틀려 비밀번호 입력이 봉인됐어요. 디스코드에서 원격으로 열면 풀려요.');
+    else if(j.err=='factory')msg('#lgMsg','wa','관리자 비밀번호가 아직 출고값(0000)이라 웹 로그인을 받지 않아요. 금고 키패드에서 * 를 2초 눌러 먼저 바꿔 주세요.');
+    else msg('#lgMsg','in','금고가 바빠서 확인하지 못했어요. 잠시 뒤 다시 해 주세요.');
+  })};
+$('#bOut').onclick=function(){api('/api/logout',{}).then(function(){show('login')})};
+
+$('#tabs').onclick=function(e){var t=e.target.dataset.t;if(t)tab(t)};
+function tab(t){[].forEach.call($('#tabs').children,function(b){b.classList.toggle('on',b.dataset.t==t)});
+  ['st','wf','dv','fw'].forEach(function(k){$('#t'+k[0].toUpperCase()+k[1]).classList.toggle('hide',k!=t)});draftSync()}
+
+function refresh(){if(S.view!='main')return;api('/api/status').then(function(s){
+  if(s._code==401){show('login');return}
+  S.st=s;var d=ST[s.state]||['—','in',''],box=$('#stBox').parentNode;
+  box.className='card st-'+d[1];$('#stName').textContent=d[0];$('#stPill').textContent=s.state;$('#stDesc').textContent=d[2];
+  var arc=402;if(d[3]){var left=Math.max(0,d[3]-s.stateSec);arc=402*(1-left/d[3]);$('#stTime').textContent=left+'초 남음'}else $('#stTime').textContent='';
+  $('#stArc').style.strokeDashoffset=d[3]?arc:0;
+  $('#stSince').textContent=dur(s.stateSec)+'째 이 상태예요.';
+  var sen=[['뚜껑 스위치',s.lid<0?'모름':s.lid?'떨어짐':'눌림'],['걸쇠',s.ot<0?'모름':s.ot?'들어감':'나와 있음'],['솔레노이드',s.sol?'켜짐':'꺼짐'],['전원',s.v12?'12V 어댑터':'9V 비상'],
+    ['키패드',s.kpSealed?'봉인':s.kpLock?mmss(s.kpLock)+' 막힘':'틀린 '+s.kpFails+'번'],['지문 센서',s.fp?'연결됨':'없음'],['Wi-Fi',s.ssid?s.rssi+' dBm':'설정 모드'],['켜진 지',dur(s.up)]];
+  $('#sens').innerHTML=sen.map(function(x){return '<div class="sen"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>'}).join('');
+  var w=$('#chWifi');w.querySelector('.dot').className='dot '+(s.ssid?'ok':'wa');w.querySelector('span').textContent=s.ssid?'Wi-Fi '+s.rssi+' dBm':'설정 모드';
+  var v=$('#chSrv');v.querySelector('.dot').className='dot '+(s.mqtt?'ok':'bad');v.querySelector('span').textContent=s.mqtt?'서버 연결':'서버 끊김';
+  $('#wSsid').textContent=s.ssid||'(없음 — 설정 모드)';$('#wRssi').textContent=s.ssid?s.rssi+' dBm':'—';$('#wIp').textContent=s.ip;
+  $('#dvFails').textContent=s.kpFails+'번'+(s.kpSealed?' · 봉인':s.kpLock?' · '+mmss(s.kpLock)+' 막힘':'');
+  $('#bOpen').disabled=s.state!='LOCKED';$('#bReboot').disabled=s.state!='LOCKED';
+})}
+setInterval(refresh,2000);
+
+function cmd(c,ok){api('/api/cmd',{c:c}).then(function(j){
+  if(j._code==200){msg('#ctlMsg','ok',ok);refresh()}else if(j.err=='state')msg('#ctlMsg','wa','지금 상태에서는 받지 않아요.');else if(j.err=='disabled')msg('#ctlMsg','bad','이 펌웨어는 웹 열기·잠금을 꺼 두었어요.');else msg('#ctlMsg','in','금고가 답하지 않았어요.')})}
+$('#bOpen').onclick=function(){confirmBox('금고를 열까요?','15초 동안 열 수 있는 시간이 시작돼요. 그 안에 아무도 당기지 않으면 다시 잠겨요.',function(){cmd('UNLOCK','열 수 있는 시간이 시작됐어요.')})};
+$('#bSeal').onclick=function(){confirmBox('강제로 잠글까요?','열려 있어도 상태를 «잠김» 으로 돌려요. 뚜껑이 열려 있으면 닫힌 것으로 보지 않으니 뚜껑부터 닫아 주세요.',function(){cmd('SEAL','잠갔어요.')})};
+$('#bReboot').onclick=function(){confirmBox('금고를 다시 켤까요?','10초쯤 화면이 끊겼다가 돌아와요.',function(){api('/api/reboot',{}).then(function(j){j._code==200?msg('#dvMsg','ok','다시 켜는 중이에요. 잠시 뒤 새로 고쳐 주세요.'):msg('#dvMsg','wa','잠김일 때만 다시 켤 수 있어요.')})})};
+
+/* Wi-Fi */
+function bars(r){var n=r>-55?4:r>-65?3:r>-75?2:1,h='';for(var i=1;i<=4;i++)h+='<i class="'+(i<=n?'f':'')+'" style="height:'+(i*3+2)+'px"></i>';return '<span class="bars">'+h+'</span>'}
+$('#bScan').onclick=function(){$('#bScan').disabled=true;$('#bScan').textContent='찾는 중…';
+  (function poll(n){api('/api/wifi/scan').then(function(j){
+    if(j.list||n>8){$('#bScan').disabled=false;$('#bScan').textContent='다시 찾기';
+      $('#nets').innerHTML=(j.list||[]).map(function(x){return '<li data-s="'+x.s.replace(/"/g,'&quot;')+'">'+bars(x.r)+'<span class="s">'+x.s.replace(/</g,'&lt;')+'</span><span class="muted small">'+(x.l?'🔒':'열림')+'</span></li>'}).join('')||'<li class="muted">보이는 Wi-Fi 가 없어요.</li>'}
+    else setTimeout(function(){poll(n+1)},1000)})})(0)};
+$('#nets').onclick=function(e){var li=e.target.closest('li');if(!li||!li.dataset.s)return;[].forEach.call(this.children,function(x){x.classList.toggle('on',x==li)});$('#fWifi').classList.remove('hide');$('#wfSsid').value=li.dataset.s;$('#wfPass').focus()};
+$('#fWifi').onsubmit=function(e){e.preventDefault();var s=$('#wfSsid').value,p=$('#wfPass').value;
+  confirmBox(s+' 로 바꿀까요?','저장하면 연결이 잠깐 끊겨요. 새 Wi-Fi 에 붙지 못하면 금고를 다시 켤 때 설정 모드가 열려요.',function(){api('/api/wifi/save',{ssid:s,pass:p}).then(function(j){$('#wfPass').value='';j._code==200?msg('#wfMsg','ok','저장했어요. 금고가 '+s+' 로 다시 붙는 중이에요. 휴대폰도 같은 Wi-Fi 에 붙은 뒤 ss-esp32.local 을 다시 열어 주세요.'):msg('#wfMsg','bad','저장하지 못했어요.')})})};
+$('#bForget').onclick=function(){confirmBox('저장된 Wi-Fi 를 지울까요?','금고가 다시 켜지며 설정 모드가 열려요.',function(){api('/api/wifi/forget',{}).then(function(){msg('#wfMsg','in','지웠어요. 금고가 다시 켜지는 중이에요.')})})};
+
+/* 펌웨어 */
+$('#bCheck').onclick=function(){api('/api/fw/check').then(function(j){
+  if(j.latest){$('#fwNew').textContent=j.latest;$('#bUpd').disabled=!j.url;msg('#fwMsg','in','새 판이 있어요. 받는 데 1~2분 걸리고, 끝나면 금고가 다시 켜져요.')}
+  else{$('#fwNew').textContent='없음';msg('#fwMsg','in',j.note||'지금 판이 최신이에요.')}})};
+$('#bUpd').onclick=function(){confirmBox('지금 업데이트할까요?','잠김일 때만 받아요. 받는 동안 키패드·지문은 멈춰요.',function(){var b=$('#fwBar1'),i=b.firstChild,n=0;b.classList.remove('hide');
+  var t=setInterval(function(){n+=7;i.style.width=Math.min(n,100)+'%';if(n>=100){clearInterval(t);msg('#fwMsg','ok','다 받았어요. 금고가 다시 켜지는 중이에요.')}},150)})};
+$('#bUp').onclick=function(){var f=$('#fwFile').files[0];if(!f){msg('#upMsg','wa','파일을 먼저 골라 주세요.');return}
+  var b=$('#fwBar2'),i=b.firstChild;b.classList.remove('hide');
+  if(MOCK){var n=0,t=setInterval(function(){n+=9;i.style.width=Math.min(n,100)+'%';if(n>=100){clearInterval(t);msg('#upMsg','ok','올렸어요. 금고가 다시 켜지는 중이에요.')}},150);return}
+  var x=new XMLHttpRequest(),fd=new FormData();fd.append('f',f,f.name);x.open('POST','/api/fw/upload');x.setRequestHeader('X-SS','1');
+  x.upload.onprogress=function(e){if(e.lengthComputable)i.style.width=(e.loaded/e.total*100)+'%'};
+  x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}
+    x.status==200?msg('#upMsg','ok','올렸어요. 금고가 다시 켜지는 중이에요.'):msg('#upMsg','bad',j.err=='state'?'잠김일 때만 올릴 수 있어요.':'올리지 못했어요 ('+(j.err||x.status)+').')};
+  x.send(fd)};
+
+/* ---------- 초안 보기 막대 (금고에서는 안 보임) ---------- */
+function draftSync(){var d=$('#draft');if(!d)return;[].forEach.call(d.querySelectorAll('button'),function(b){var k=b.dataset.k,v=b.dataset.v;
+  b.classList.toggle('on',k=='pal'?H.dataset.pal==v:k=='theme'?H.dataset.theme==v:k=='ctl'?(S.control?'a':'b')==v:k=='view'?curView()==v:false)})}
+function curView(){if(S.view=='login')return M.mode=='setup'?'setup':(M.factory?'factory':M.sealed?'sealed':M.lockLeft?'locked':'login');return 'main-'+(document.querySelector('#tabs .on')||{dataset:{}}).dataset.t}
+if(MOCK){
+  if(Q.get('pal'))H.dataset.pal=Q.get('pal');if(Q.get('theme'))H.dataset.theme=Q.get('theme');S.control=Q.get('ctl')=='a';
+  var bar=document.createElement('div');bar.id='draft';document.body.classList.add('hasdraft');
+  var g=function(t,k,o){return '<span><b>'+t+'</b>'+o.map(function(x){return '<button data-k="'+k+'" data-v="'+x[0]+'">'+x[1]+'</button>'}).join(' ')+'</span>'};
+  bar.innerHTML=g('초안','view',[['login','로그인'],['setup','설정 모드'],['locked','막힘'],['factory','출고 비번'],['main-st','상태'],['main-wf','Wi-Fi'],['main-dv','기기 설정'],['main-fw','펌웨어']])+
+    g('웹 열기','ctl',[['a','안 A 둠'],['b','안 B 뺌']])+g('색','pal',[['mono','무채색'],['violet','바이올렛'],['glass','글래스'],['discord','디스코드']])+g('','theme',[['light','밝게'],['dark','어둡게']])+
+    '<span class="muted">비번 2468 · 파일로 열면 가짜 값</span>';
+  document.body.appendChild(bar);
+  var draftView=function(v){M.mode=v=='setup'?'setup':'normal';M.factory=v=='factory';M.lockLeft=v=='locked'?287:0;
+    if(v.indexOf('main')==0){S.view='main';return hello().then(function(){tab(v.slice(5))})}
+    S.view='login';return hello().then(function(){if(v=='locked'||v=='factory'){$('#pin').value='1111';$('#fLogin').onsubmit(new Event('submit'))}else unmsg('#lgMsg')})};
+  bar.onclick=function(e){var b=e.target.closest('button');if(!b)return;var k=b.dataset.k,v=b.dataset.v;
+    if(k=='pal')H.dataset.pal=v;if(k=='theme')H.dataset.theme=v;
+    if(k=='ctl'){S.control=v=='a';hello()}
+    if(k=='view')draftView(v);
+    draftSync()};
+  if(Q.get('state')){M.state=Q.get('state');M.since=Date.now()-4000}
+  if(Q.has('clean'))bar.style.display='none',document.body.classList.remove('hasdraft');
+  if(Q.has('fwcheck'))setTimeout(function(){$('#bCheck').click()},600);
+}
+(MOCK&&Q.get('view')?draftView(Q.get('view')):hello()).then(draftSync);
+</script>
+</body>
+</html>
