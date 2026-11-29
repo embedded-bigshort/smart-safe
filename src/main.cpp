@@ -332,7 +332,7 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 // 동작:
 //   - 열림 대기(OPENING_WINDOW) 중 닫힘→열림 = 사용자가 뚜껑을 당김 → 솔레노이드 + SOLENOID_ACTIVE("DOOR_PULLED") (시리얼 'o' 와 같다)
 //   - 잠김(LOCKED) 중 닫힘→열림 = 강제 개방 → FORCED_ENTRY("ILLEGAL_OPEN_ATTEMPT")
-//     — 단 사람이 닫아 잠근 지 LOCK_SETTLE_MS(15초) 안이면 덜 닫힘 → AJAR_WARNING("LIFTED_AFTER_LOCK") (lidLiftedWhileLocked)
+//     — 잠근 직후라도 강제 개방이다 (lidLiftedWhileLocked — 잠근 뒤 15초 유예는 2026-11-30 걷어냄, 그 함수 위 주석)
 //   - 열림(OPEN) → 닫는 중(CLOSING)은 스위치가 아니라 «걸쇠 체결» 로만 간다 — 혀가 눌렸다 펴짐 (loop STATE_OPEN ·
 //     사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에 스위치가 눌림이 일정 시간 되면 잠김처리»). 스위치만 눌려서는 닫는 중으로 안 간다.
 //   - 경보 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제는 지금까지와 같다)
@@ -368,17 +368,6 @@ const unsigned long LID_DEBOUNCE_MS = 200;
 //   한 5초 뒤부터는 덜닫힘으로 판정해서 알림음이랑 lcd 문구가 떠야 할것 같은데?» · 기준 시점은 사용자가 고른 «걸쇠 체결부터»).
 //   닫힘 3초가 차야 잠기니 여유는 2초다. 11-29 10:49 뒤 닫는 10번은 모두 체결 1초 안에 눌려 3초에 잠겼다(서버 기록 실측).
 const unsigned long AJAR_AFTER_MS   = 5000;
-// 잠근 뒤 «자리 잡는 시간» — 사람이 닫아 잠근(CLOSED_CONFIRMED) 뒤 이 시간 안에 뚜껑이 들리면 강제 개방이 아니라 덜 닫힘으로 본다.
-//   LCD 는 3초에 «LOCKED» 로 바뀌고, 그 뒤 15초 동안만 «다시 들릴 수 있다» 고 보고 판정한다 (2026-11-29, 사용자 «lcd 는 3초 를 기점으로
-//   잠김으로 바뀌지만 백엔드에서 15초 간은 다시 열릴가능성을 두고 판정해서 화면도 바꾸고 불빛이랑 부저를 울리는 걸 해두는게 낫지 않을까 …
-//   사람이 닫고 1초만에 침입이 발생한다는 상황자체가 말이 안되는데» — 값은 사용자 안, 원리 대조와 실측은 아래).
-//   원리 = 경보 패널 표준(ANSI/SIA CP-01)의 «출구 지연»(켠 뒤 45~255초 동안 문 열림을 침입으로 안 봄) · «출구 오류»(그 사이 문이 안 닫히면
-//   경보가 아니라 사용자 실수로 따로 알림) · «최근 잠금»(켠 지 2분 안의 경보에 표시를 붙임). 표준의 45초는 사람이 건물 밖으로 걸어
-//   나가는 시간이라 금고 앞에 선 이 경우보다 길다. 실측: 사람이 닫아 잠근 직후 «강제 개방» 은 3번(11-28 17:05 · 20:49 · 11-29 22:27)이고
-//   잠근 지 1·4·1초였다 — 모두 잠금고리를 안 건 채 손으로 눌러 3초가 찬 뒤 손을 뗀 경우. 15초는 그 최댓값의 3배 넘는 여유다.
-//   자동 잠금(열림 유예 15초 지남)·원격 잠금·재부팅 뒤 잠김에는 적용하지 않는다 — 사람이 막 닫은 경우가 아니다.
-const unsigned long LOCK_SETTLE_MS  = 15000;
-unsigned long lockSettleFrom = 0;             // 사람이 닫아 잠근 시각 (0 = 자리 잡는 시간 아님 — 들리면 곧바로 강제 개방)
 // 걸쇠 체결 (loop STATE_OPEN) — 값은 임시 ⑤⑥ 에서 보드로 본 것 그대로 (에이전트 판단)
 const unsigned long LATCH_SETTLE_MS = 300;    // 열림이 된 뒤 걸쇠 신호를 안 보는 시간 — 솔레노이드를 끈 직후 혀가 튀어나오는 것을 «눌림 → 펴짐» 으로 잘못 보지 않게
 // 솔레노이드가 놓인 뒤 «다시 걸렸다»(LATCH_AT_CUTOFF·LATCH_HELD)로 보기 전의 갭 — 그동안은 열림으로 둔다 (2026-11-30, 사용자 «솔레노이드가
@@ -434,20 +423,16 @@ static unsigned long lidWinOpenNow(unsigned long now) {
     return now - from;
 }
 
-// 잠김 중 뚜껑이 들림 (lidPoll · 시리얼 'o') — 잠근 지 LOCK_SETTLE_MS 안이면 덜 닫힘, 아니면 강제 개방.
-//   이슈 #3 으로 판정이 옮겨 가도 이 함수 하나를 부르면 된다.
+// 잠김 중 뚜껑이 들림 (lidPoll · 시리얼 'o') — 언제든 강제 개방. 이슈 #3 으로 판정이 옮겨 가도 이 함수 하나를 부르면 된다.
+//   잠근 직후라도 덜 닫힘으로 바꾸지 않는다 (2026-11-30, 사용자 «강제 개방일떄 덜닫혔다고 알리는 로직은 잘못되었다 그부분만 개선 하면 될듯?»).
+//   11-29 밤에 «사람이 닫아 잠근 지 15초 안 들림 = 덜 닫힘» 을 넣었는데(22:27 처럼 잠금고리 없이 손으로 눌러 잠근 뒤 손을 떼면 경보가 나서),
+//   센서로는 그 경우와 진짜 강제 개방을 가를 수 없어 경보 뒤 다시 닫아 잠근 직후 든 것까지 덜 닫힘이 됐다(11-30 01:06:16 · 01:07:09 실측).
+//   그래서 유예는 걷어내고, 잠근 지 2분 안의 경보에는 기록에 «최근 잠금» 만 붙인다 (경보 패널 표준 CP-01 «Recent Closing» 과 같은 생각).
 void lidLiftedWhileLocked(unsigned long now) {
     unsigned long sinceLock = now - stateTimer;   // 잠김에 들어선 뒤 지난 시간 (changeState 가 stateTimer 를 맞춘다)
-    if (lockSettleFrom != 0 && now - lockSettleFrom < LOCK_SETTLE_MS) {
-        Serial.printf("[뚜껑] 잠근 지 %lu ms 만에 들림 — 사람이 닫은 뒤 %lu초 안이라 강제 개방이 아니라 덜 닫힘으로 봅니다 (잠금고리를 안 건 채 손을 뗀 경우)\n",
-                      now - lockSettleFrom, LOCK_SETTLE_MS / 1000);
-        changeState(STATE_AJAR_WARNING, "LIFTED_AFTER_LOCK");
-    } else {
-        // 최근 잠금(CP-01 «Recent Closing» 2분)이면 기록에 남긴다 — 오경보를 가려 볼 근거
-        Serial.printf("[뚜껑] 잠김 중 들림 — 잠김에 들어선 지 %lu초%s → 강제 개방 경보\n",
-                      sinceLock / 1000, sinceLock < 120000UL ? " (최근 잠금 · 2분 안)" : "");
-        changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
-    }
+    Serial.printf("[뚜껑] 잠김 중 들림 — 잠김에 들어선 지 %lu초%s → 강제 개방 경보\n",
+                  sinceLock / 1000, sinceLock < 120000UL ? " (최근 잠금 · 2분 안)" : "");
+    changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
 }
 
 // loop() 에서 부른다 — 확정값이 바뀔 때만 동작하고 기록한다
@@ -1509,14 +1494,6 @@ void loop() {
             }
             break;
 
-        case STATE_LOCKED:
-            // 사람이 닫아 잠근 뒤 자리 잡는 시간이 끝남 — 이제부터 뚜껑이 들리면 강제 개방 (한 번만 적는다)
-            if (lockSettleFrom != 0 && now - lockSettleFrom >= LOCK_SETTLE_MS) {
-                Serial.printf("[잠김] 잠근 뒤 %lu초 동안 닫힌 채 그대로 — 이제부터 뚜껑이 들리면 강제 개방 경보\n", LOCK_SETTLE_MS / 1000);
-                lockSettleFrom = 0;
-            }
-            break;
-
         default:
             break;
     }
@@ -1866,8 +1843,6 @@ void changeState(SafeState newState, const char* reason) {
     if (newState == STATE_OPENING_WINDOW) pinOnSafeOpened(reason);
     currentState = newState;
     stateTimer = millis();
-    // 사람이 닫아 잠갔을 때만 자리 잡는 시간을 연다 (LOCK_SETTLE_MS 주석) — 다른 전이는 모두 닫는다
-    lockSettleFrom = (newState == STATE_LOCKED && strcmp(reason, "CLOSED_CONFIRMED") == 0) ? (stateTimer ? stateTimer : 1) : 0;
 
     // 강제 개방 경보는 NVS 에 걸어 두고, 잠김으로 돌아가야 푼다 (재부팅으로 경보가 지워지지 않게)
     if (newState == STATE_FORCED_ENTRY) {
@@ -1904,7 +1879,7 @@ void handleSerialMockInput() {
                     solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
-                    lidLiftedWhileLocked(millis());   // 잠근 지 15초 안이면 덜 닫힘, 아니면 강제 개방
+                    lidLiftedWhileLocked(millis());   // 강제 개방 (잠근 지 2분 안이면 기록에 «최근 잠금»)
                 }
                 break;
 

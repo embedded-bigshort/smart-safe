@@ -102,7 +102,7 @@ LCD, 키패드, 지문 센서, 부저, RGB LED, 솔레노이드, 걸쇠 신호(O
 | 키 | 시뮬레이션 동작 | FSM 전이 및 하드웨어 동작 |
 |---|---|---|
 | `'u'` | 키패드나 지문, 또는 디스코드 원격 인증에 성공한 것으로 처리 | `STATE_OPENING_WINDOW` (15초 카운트다운 시작) |
-| `'o'` | 사용자가 손잡이를 당겨 뚜껑 스위치가 풀린 것으로 처리 (실제 스위치 IO34 가 열림으로 바뀔 때와 같음) | `STATE_SOLENOID_ACTIVE` (IO33 솔레노이드 4초 통전 후 차단 — 통전 중 LCD 에 «PUSH LID IN» 이나 혀가 들어가면 «PULL NOW» 와 남은 초). 통전하는 동안 걸쇠 신호 OT(IO35)로 걸쇠가 들어갔는지 기록한 뒤 `STATE_OPEN` 으로 넘어감. 잠김 상태면 `STATE_FORCED_ENTRY` (사람이 닫아 잠근 지 15초 안이면 `STATE_AJAR_WARNING`) |
+| `'o'` | 사용자가 손잡이를 당겨 뚜껑 스위치가 풀린 것으로 처리 (실제 스위치 IO34 가 열림으로 바뀔 때와 같음) | `STATE_SOLENOID_ACTIVE` (IO33 솔레노이드 4초 통전 후 차단 — 통전 중 LCD 에 «PUSH LID IN» 이나 혀가 들어가면 «PULL NOW» 와 남은 초). 통전하는 동안 걸쇠 신호 OT(IO35)로 걸쇠가 들어갔는지 기록한 뒤 `STATE_OPEN` 으로 넘어감. 잠김 상태면 `STATE_FORCED_ENTRY` |
 | `'c'` | 뚜껑을 닫아 스위치가 눌린 것으로 처리 | `STATE_CLOSING` (3초간 유지되면 `STATE_LOCKED` 로 돌아감 · 5초 안에 안 되면 `STATE_AJAR_WARNING`). 덜 닫힘에서는 닫는 중으로 가지 않고 3초 유지되면 바로 `STATE_LOCKED` |
 | `'f'` | 인증 없이 뚜껑을 강제로 연 것으로 처리 | `STATE_FORCED_ENTRY` (경보 이벤트 발행) |
 | `'r'` | 시스템 리셋 | 바로 `STATE_LOCKED` 로 초기화 |

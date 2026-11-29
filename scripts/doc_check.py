@@ -67,14 +67,11 @@ CONSTANTS = [
     ("README.md", r"솔레노이드 ([\d.]+)초", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
     ("README.md", r"닫힘 확인 ([\d.]+)초", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
     ("README.md", r"([\d.]+)초 뒤 잠김", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
-    # 덜 닫힘 판정·잠근 뒤 자리 잡는 시간 (2026-11-30 — 덜 닫힘 15초 → 5초를 바꿀 때 이 값을 보는 줄이 없어 문서 세 곳이 따로 남을 뻔했다)
+    # 덜 닫힘 판정 (2026-11-30 — 덜 닫힘 15초 → 5초를 바꿀 때 이 값을 보는 줄이 없어 문서 세 곳이 따로 남을 뻔했다)
     ("README.md", r"\(([\d.]+)초 안에 안 되면\)", FIRMWARE, r"AJAR_AFTER_MS\s*=\s*(\d+)", 1000),
     ("README.md", r"걸쇠가 체결된 뒤 ([\d.]+)초 안에", FIRMWARE, r"AJAR_AFTER_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"닫아 잠근 지 ([\d.]+)초 안", FIRMWARE, r"LOCK_SETTLE_MS\s*=\s*(\d+)", 1000),
     ("docs/user-guide.md", r"닫은 뒤 ([\d.]+)초 안에", FIRMWARE, r"AJAR_AFTER_MS\s*=\s*(\d+)", 1000),
-    ("docs/user-guide.md", r"잠근 지 ([\d.]+)초 안에", FIRMWARE, r"LOCK_SETTLE_MS\s*=\s*(\d+)", 1000),
     ("docs/esp32-development.md", r"([\d.]+)초 안에 안 되면 `STATE_AJAR_WARNING`", FIRMWARE, r"AJAR_AFTER_MS\s*=\s*(\d+)", 1000),
-    ("docs/esp32-development.md", r"닫아 잠근 지 ([\d.]+)초 안", FIRMWARE, r"LOCK_SETTLE_MS\s*=\s*(\d+)", 1000),
     ("README.md", r"시각\(([\d.]+)초\)", FIRMWARE, r"if \(diff > (\d+)\)", 1),
     ("README.md", r"OFFLINE\(LWT\)을 받으면 ([\d.]+)초", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("README.md", r"([\d.]+)초 넘은 끊김", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
