@@ -45,7 +45,7 @@ body:
     attributes:
       label: 펌웨어 판
       description: 아는 만큼만 적어 주세요. 커밋 번호(앞 7자리)나 올린 날짜면 됩니다.
-      placeholder: 예) 284273e · 11-29 오전에 무선으로 올린 판
+      placeholder: 예) d3c26c0 · 11-29 오전에 무선으로 올린 판
   - type: textarea
     id: logs
     attributes:
