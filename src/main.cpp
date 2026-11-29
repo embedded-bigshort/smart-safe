@@ -336,7 +336,7 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   - 열림(OPEN) → 닫는 중(CLOSING)은 스위치가 아니라 «걸쇠 체결» 로만 간다 — 혀가 눌렸다 펴짐 (loop STATE_OPEN ·
 //     사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에 스위치가 눌림이 일정 시간 되면 잠김처리»). 스위치만 눌려서는 닫는 중으로 안 간다.
 //   - 경보 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제는 지금까지와 같다)
-//   - CLOSING 에서 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED"). 5초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
+//   - CLOSING 에서 날값이 흔들림 없이 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED") (2026-11-30 — 예전엔 0.2초 거른 값으로 셌다). 5초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
 //     — 닫힘이 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
 //   - 덜 닫힘(AJAR_WARNING)에서도 3초 이어서 눌리면 곧바로 LOCKED("CLOSED_CONFIRMED") — 닫는 중으로 되돌아가지 않는다(loop STATE_AJAR_WARNING).
 //     (2026-11-30 바꿈 — 예전엔 «눌리는 순간» 에 CLOSING 으로 갔는데, 판정이 5초로 짧아지면 닫는 중 4초째에 눌려 덜 닫힘으로 넘어간 뒤
@@ -384,7 +384,7 @@ bool pullSeenOpen = false;   // 이번 통전이 켜진 뒤 스위치가 «풀�
 const unsigned long LATCH_HELD_MS   = 2000;   // 혀가 눌린 채 이만큼 그대로이고 스위치도 눌려 있으면 체결로 본다 (잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾 — 13:33)
 int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
 unsigned long lidRawSince = 0;
-unsigned long lidClosedSince = 0;             // 닫힘이 시작된 시각 (0 = 지금 닫혀 있지 않음) — 시리얼 'c' 도 이 값을 쓴다
+unsigned long lidClosedSince = 0;             // 날값이 흔들림 없이 눌려 온 시작 시각 (0 = 지금 눌려 있지 않음 — lidPoll 이 날값이 바뀔 때마다 맞춘다) — 시리얼 'c' 도 이 값을 쓴다
 
 void lidInit() {
     pinMode(PIN_LID, INPUT);
@@ -479,6 +479,11 @@ void lidPoll() {
         lidRaw = v;
         lidRawSince = now;
         flipped = true;
+        // 닫힘 3초(닫는 중·덜 닫힘 → 잠김)는 «흔들림 없이» 눌린 시간으로 센다 — 날값이 풀림으로 바뀌면 곧바로 지우고, 눌림으로 바뀐 때부터 다시 센다.
+        //   (2026-11-30 01:20, 사용자 «스위치가 안눌렸는데 지금 눌렸다는 판정을 지나서 강제열림 판정으로 들어가 버리는데 고쳐줘».
+        //    뚜껑이 잠금고리 없이 뜬 높이가 스위치 문턱이라 날값이 흔들리면, 0.2초 거른 값(lidStable)은 0.2초 이어진 풀림이 안 생겨
+        //    «눌림» 에 머문다 — 그 값으로 3초를 세 01:20:27 잠김 → 01:20:29 풀림 → 강제 개방이 됐다. 이제는 덜 닫힘으로 간다)
+        lidClosedSince = (v == 0) ? (now ? now : 1) : 0;
     }
     if (window) {
         unsigned long openNow = lidWinOpenNow(now);
@@ -1441,9 +1446,10 @@ void loop() {
                                       (now - stateTimer) / 1000, now - lidRawSince);
                     }
                     if (why) {
-                        Serial.printf("[걸쇠] 체결 (%s · 스위치 %s) — 닫는 중으로 갑니다. 스위치가 %lu초 이어서 눌리면 잠기고, %lu초 안에 안 되면 덜 닫힘\n",
-                                      why, lidStable == 0 ? "눌림" : "풀림", CLOSE_HOLD_MS / 1000, AJAR_AFTER_MS / 1000);
-                        if (lidStable == 0) lidClosedSince = now;   // 3초는 닫는 중에 들어선 때부터 센다 (에이전트 판단)
+                        Serial.printf("[걸쇠] 체결 (%s · 스위치 날값 %s%s) — 닫는 중으로 갑니다. 스위치가 흔들림 없이 %lu초 이어서 눌리면 잠기고, %lu초 안에 안 되면 덜 닫힘\n",
+                                      why, lidRaw == 0 ? "눌림" : "풀림", lidRaw == 0 && now - lidRawSince < 1000 ? " · 방금 바뀜(흔들리는 중일 수 있음)" : "",
+                                      CLOSE_HOLD_MS / 1000, AJAR_AFTER_MS / 1000);
+                        lidClosedSince = (lidRaw == 0) ? now : 0;   // 3초는 닫는 중에 들어선 때부터 센다 (에이전트 판단) — 날값이 눌림일 때만
                         changeState(STATE_CLOSING, why);
                         break;
                     }
@@ -1486,6 +1492,8 @@ void loop() {
                 if (lidClosedSince != 0) {
                     Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → 덜 닫힘\n",
                                   AJAR_AFTER_MS / 1000, now - lidClosedSince, CLOSE_HOLD_MS / 1000);
+                } else if (lidStable == 0) {
+                    Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치 날값이 흔들림 (문턱 — 잠금고리를 안 건 채 뚜껑이 떠 있음) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
                 } else {
                     Serial.printf("[뚜껑] 걸쇠 체결 뒤 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
                 }
