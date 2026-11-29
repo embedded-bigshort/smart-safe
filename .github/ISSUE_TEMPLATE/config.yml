@@ -1,0 +1,7 @@
+# 이슈를 새로 열 때 나오는 «양식 고르기» 화면 설정
+# 빈 이슈는 관리자만 열 수 있게 하고(쓰기 권한부터 «Blank issue» 가 보임), 팀원은 아래 양식 중 하나를 고른다.
+blank_issues_enabled: false
+contact_links:
+  - name: 포크 → PR 기여 안내
+    url: https://github.com/embedded-bigshort/smart-safe/blob/main/docs/fork-pr-guide.md
+    about: 처음 기여한다면 포크 만들기부터 PR 올리기까지 이 문서를 따라 하세요.
