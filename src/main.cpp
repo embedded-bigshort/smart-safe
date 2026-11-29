@@ -1006,6 +1006,9 @@ void processIncomingCommand(const char* jsonStr) {
     } else if (strncmp(cmd, "WEB_CODE_SET:", 13) == 0) {
         // 디스코드 «🔔 알림 설정 → 🌐 웹 관리 코드» — 서버가 만든 6자리를 기기 키로 가려 보낸다 (풀기·범위·시간은 src/web_admin.cpp)
         webCodeSetCommand(cmd + 13, timestamp, nonce);
+    } else if (strncmp(cmd, "LINK_OK:", 8) == 0) {
+        // 디스코드 «/연결» — 서버가 연결 코드를 확인해 이 금고를 그 디코 서버에 묶었다 (저장·LCD 는 src/web_admin.cpp)
+        webLinkCommand(cmd + 8);
     } else if (strcmp(cmd, "FP_SYNC") == 0) {
         // 서버가 목록을 다시 달라고 함 (서버가 새로 켜졌을 때 등) — 지문·비번 칸 목록만 보낸다. 서버 표(FP_ROW)는 아직 받지 않는다
         fpSendSlots();

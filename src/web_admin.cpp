@@ -5,6 +5,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Update.h>
+#include <Preferences.h>      // 디스코드 연결 여부 (NVS 이름공간 "weblink" — on · name)
 #include <ArduinoJson.h>
 #include <esp_system.h>       // esp_fill_random
 #include "mbedtls/md.h"
@@ -41,10 +42,12 @@ const uint8_t       CODE_TRIES         = 3;                      // 같은 코�
 static const uint8_t CODE_MINUTES_OK[] = {3, 5, 10};             // 디스코드 코드가 사는 시간으로 받는 값 (서버 기본 5분)
 const unsigned long WEB_JOB_WAIT_MS    = 3000;                   // 금고 태스크 답을 기다리는 상한 (HMAC 두 번 ~수 ms + 여유)
 const unsigned long WEB_APPLY_DELAY_MS = 800;                    // 답을 보낸 뒤 Wi-Fi 바꾸기·다시 켜기까지 (답이 브라우저에 닿을 틈)
+const unsigned long LINK_CODE_MS       = 10UL * 60UL * 1000UL;   // 디스코드 연결 코드가 사는 시간 (봇 초대·서버 고르기까지 여유)
 const unsigned long WIFI_TRY_MS        = 20UL * 1000UL;          // 설정 모드에서 새 Wi-Fi 에 붙어 보는 상한 (보통 3~8초 · 느린 공유기 여유)
 
 static const char LOGIN_LABEL[] = "SSPI-WEB-v1";        // 세션 열쇠 msg 맨 앞 — 화면(web/index.html)과 같은 값
 static const char ENC_LABEL[]   = "SSPI-WEB-ENC-v1";    // 요청 안 비밀을 가리는 키 흐름
+static const char LINK_LABEL[]  = "SSPI-LINK-v1|";      // 연결 코드 확인값 — 서버가 «/연결» 로 친 코드와 대조한다 (코드 자체는 서버로 안 보냄)
 static const char CODE_LABEL[]  = "SSPI-WEB-CODE-v1";   // 디스코드 코드 암호문 — 서버와 같은 값 (임시 비밀번호는 SSPI-TEMP-PIN-v1)
 enum : uint8_t { SCOPE_SET = 1, SCOPE_ALL = 2, SCOPE_INIT = 3 };   // 설정만 · 열기 포함 · 처음 설정(Wi-Fi 만)
 enum : uint8_t { NEED_OPEN = 0, NEED_ANY, NEED_SET, NEED_ALL };    // 문이 요구하는 것 — 로그인 없이 · 처음 설정 포함 아무 로그인 · 설정 로그인 · 열기 포함 로그인
@@ -71,7 +74,7 @@ static struct { char code[7]; uint8_t scope; bool lcd; unsigned long setAt, life
 
 // 통신 태스크 → 금고 태스크 일 · 답 (한 번에 하나 — 웹 서버가 요청을 하나씩 처리한다)
 struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; };
-struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; };
+struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; char link[7]; };
 static QueueHandle_t jobQ = NULL, doneQ = NULL;
 static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 답을 보낸 뒤 이때 다시 켠다
 
@@ -79,6 +82,11 @@ static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 �
 static bool wifiApplyPending = false, wifiForgetPending = false, restartPending = false, finishPending = false;
 static uint8_t tryState = TRY_NONE, tryWhy = 0;   // 설정 모드 붙어 보기 — 결과는 상태 화면(/api/status)으로 알린다
 static unsigned long tryAt = 0;
+
+// 디스코드 연결 — 통신 태스크가 읽고, 금고 태스크가 LINK_OK 를 받으면 바꾼다
+static volatile bool linkOn = false;
+static char linkName[33] = "";
+static struct { char code[7]; unsigned long setAt; } lcode;   // 금고 태스크 — 지금 살아 있는 연결 코드 (값은 찍지 않는다)
 static unsigned long applyAt = 0;
 static char pendSsid[33], pendPass[65];
 static bool scanOwned = false;           // 이 화면이 시작한 훑기인가 (설정 모드의 «저장된 Wi-Fi 훑기» 와 섞이지 않게)
@@ -307,7 +315,9 @@ static void handleHello() {
     //   출고값인지를 로그인 전에 알리는 것은 이때뿐이다 (설정용 Wi-Fi 비밀번호를 아는 사람만 닿는다 · 평소 화면에서는 알리지 않는다)
     bool first = setupActive && pinWebFactory();
     d["first"] = first;
-    d["via"] = first ? "first" : setupActive ? "lcd" : "discord";   // 코드를 어디서 받나 (처음 설정은 코드 없음)
+    d["via"] = first ? "first" : (setupActive || !linkOn) ? "lcd" : "discord";   // 코드를 어디서 받나 (처음 설정은 코드 없음 · 디스코드에 안 이어진 금고는 LCD)
+    d["link"] = linkOn ? "done" : "none";
+    if (linkOn && linkName[0]) d["linkName"] = linkName;
     d["ip"] = addrNow();
     if (first) d["dsn"] = DEVICE_DSN;    // 서버가 이 번호로 금고를 알아본다 — 처음 설정 화면에 보여 서버 등록과 맞춰 보게
     d["name"] = HOST_NAME;
@@ -452,7 +462,7 @@ static void handleLoginFinish() {
 // 설정 모드 — 금고 LCD 에 6자리 코드를 띄운다 (디스코드가 닿지 않을 때의 두 번째 열쇠 = 금고 앞에 있다는 증거)
 static void handleLoginLcd() {
     if (!guard(NEED_OPEN)) return;
-    if (!setupActive) { sendErr(409, "mode"); return; }
+    if (!setupActive && linkOn) { sendErr(409, "mode"); return; }   // 디스코드에 이어진 금고는 평소엔 디스코드 코드로
     if (lastLcdMs && millis() - lastLcdMs < LCD_GAP_MS) {
         JsonDocument d;
         d["err"] = "slow";
@@ -497,6 +507,8 @@ static void handleStatus() {
     d["ap"] = setupActive;
     if (setupActive) d["apIp"] = WiFi.softAPIP().toString();
     d["dsn"] = DEVICE_DSN;
+    d["link"] = linkOn ? "done" : "none";
+    if (linkOn && linkName[0]) d["linkName"] = linkName;
     d["try"] = tryState == TRY_RUN ? "run" : tryState == TRY_OK ? "ok" : tryState == TRY_FAIL ? "fail" : "";
     if (tryState) d["trySsid"] = pendSsid;
     if (tryState == TRY_FAIL) d["tryWhy"] = tryWhy == WL_NO_SSID_AVAIL ? "nossid" : tryWhy == WL_CONNECT_FAILED ? "pass" : "other";
@@ -614,6 +626,19 @@ static void handleWifiSave() {
     sendJson(200, d);
 }
 
+// 디스코드 연결 코드 새로 받기 — 아직 연결 안 된 금고만 (코드가 시간이 다 됐을 때 · 마치기 뒤 다시 들어와서)
+static void handleLinkCode() {
+    if (!guard(NEED_ANY)) return;
+    if (linkOn) { sendErr(409, "linked"); return; }
+    WebDoneMsg done;
+    if (!askSafeKind(WEB_JOB_LINK_CODE, &done) || done.code != WEB_DONE) { sendErr(503, "busy"); return; }
+    JsonDocument d;
+    d["code"] = done.link;
+    d["life"] = LINK_CODE_MS / 1000;
+    memset(done.link, 0, sizeof(done.link));
+    sendJson(200, d);
+}
+
 // 설정 모드 마치기 — 새 Wi-Fi 에 붙은 것을 화면에서 본 뒤 누른다. 디스코드에 «설정 마침 · IP» 를 남기고 설정용 Wi-Fi 를 닫는다
 //   (서버에 아직 못 붙었어도 마칠 수 있다 — 사건은 금고가 보관했다가 붙으면 보낸다)
 static void handleSetupFinish() {
@@ -626,11 +651,16 @@ static void handleSetupFinish() {
     strlcpy(j.ip, ip.c_str(), sizeof(j.ip));
     WebDoneMsg done;
     askSafe(&j, &done);                  // 바빠서 못 남겨도 마치기는 한다 (로그는 통신 태스크가 남긴다)
+    char link[7] = "";
+    if (!linkOn && askSafeKind(WEB_JOB_LINK_CODE, &done) && done.code == WEB_DONE) strlcpy(link, done.link, sizeof(link));   // 판매 기준 새 금고 — 이어서 디스코드에 연결할 코드
     Serial.printf("[웹] 설정 모드를 마칩니다 — '%s' · IP %s · 서버 %s\n", WiFi.SSID().c_str(), ip.c_str(), mqttConnected ? "연결됨" : "아직 못 붙음");
     JsonDocument d;
     d["ok"] = true;
     d["ip"] = ip;
     d["mqtt"] = (bool)mqttConnected;
+    d["link"] = linkOn ? "done" : "none";
+    if (link[0]) { d["linkCode"] = link; d["linkLife"] = LINK_CODE_MS / 1000; }
+    memset(link, 0, sizeof(link));
     sendJson(200, d);
     finishPending = true;
     applyAt = millis() + WEB_APPLY_DELAY_MS;
@@ -733,6 +763,14 @@ static void handleUploadChunk() {
 // ---------- 밖에서 부르는 것 ----------
 void webBegin() {
     if (serverStarted) return;
+    {   // 디스코드 연결 여부 — 미리 연결된 금고(config.h)거나 LINK_OK 를 받아 적어 둔 금고
+        Preferences p;
+        p.begin("weblink", false);
+        linkOn = DISCORD_LINK_PRESET || p.getBool("on", false);
+        p.getString("name", linkName, sizeof(linkName));
+        p.end();
+        Serial.printf("[웹] 디스코드 연결: %s\n", linkOn ? (DISCORD_LINK_PRESET ? "연결됨 (미리 연결된 금고 — config.h)" : "연결됨") : "아직 안 됨 — 처음 설정을 마치면 연결 코드를 띄웁니다");
+    }
     jobQ = xQueueCreate(1, sizeof(WebJobMsg));
     doneQ = xQueueCreate(1, sizeof(WebDoneMsg));
     static const char* hdrs[] = {"X-SS", "X-SS-Sid", "X-SS-Ctr", "X-SS-Mac", "X-SS-File"};
@@ -750,6 +788,7 @@ void webBegin() {
     server.on("/api/wifi/save", HTTP_POST, handleWifiSave);
     server.on("/api/wifi/forget", HTTP_POST, handleWifiForget);
     server.on("/api/setup/finish", HTTP_POST, handleSetupFinish);
+    server.on("/api/link/code", HTTP_POST, handleLinkCode);
     server.on("/api/fw/check", HTTP_GET, handleFwCheck);
     server.on("/api/fw/upload", HTTP_POST, handleUploadDone, handleUploadChunk);
     server.onNotFound(handleNotFound);
@@ -788,6 +827,28 @@ void webSetupStop() {
 }
 
 bool webSetupActive() { return setupActive; }
+bool webLinked() { return linkOn; }
+
+// 금고 태스크 — 서버가 «/연결» 코드를 확인했다 (서명 검증은 main.cpp 가 이미 했다)
+void webLinkCommand(const char* args) {
+    char name[33];
+    size_t n = 0;
+    for (const char* c = args; *c && n < sizeof(name) - 1; c++) if ((uint8_t)*c >= 0x20) name[n++] = *c;   // 제어 문자만 거른다 (한글 이름 그대로)
+    name[n] = 0;
+    Preferences p;
+    p.begin("weblink", false);
+    p.putBool("on", true);
+    p.putString("name", name);
+    p.end();
+    strlcpy(linkName, name, sizeof(linkName));
+    linkOn = true;
+    memset(&lcode, 0, sizeof(lcode));
+    lcdNote("DISCORD LINKED");
+    char detail[48];
+    snprintf(detail, sizeof(detail), "name=%s", name);
+    publishEvent("PIN_WEB_LINKED", detail);
+    Serial.printf("[웹] 디스코드에 연결됐습니다 — 서버 «%s» (이제 웹 관리 코드는 디스코드에서 받습니다)\n", name);
+}
 
 void webStep() {
     if (!serverStarted) return;
@@ -915,6 +976,10 @@ void webSafeStep() {
         if (!wcode.lcd) publishEvent("PIN_WEB_CODE_EXPIRED", detail);
         codeClear();
     }
+    if (lcode.code[0] && millis() - lcode.setAt >= LINK_CODE_MS) {
+        Serial.println("[웹] 디스코드 연결 코드가 쓰이지 않고 시간이 다 돼 지웠습니다");
+        memset(&lcode, 0, sizeof(lcode));
+    }
     if (!jobQ) return;
     WebJobMsg j;
     if (xQueueReceive(jobQ, &j, 0) != pdTRUE) return;
@@ -982,6 +1047,32 @@ void webSafeStep() {
         memset(note, 0, sizeof(note));
         Serial.printf("[웹] 설정 모드 — LCD 에 로그인 코드를 띄웠습니다 (%lu초 · 값은 찍지 않음)\n", LCD_CODE_MS / 1000);
         d.code = WEB_DONE;
+    } else if (j.kind == WEB_JOB_LINK_CODE) {
+        if (linkOn) {
+            d.code = WEB_REFUSED_STATE;
+        } else {
+            // 연결 코드 — 금고 앞(LCD)·설정한 폰에만 보인다. 서버로는 코드 대신 기기 키로 만든 확인값만 보낸다
+            //   서버는 «/연결 ######» 로 친 값으로 같은 확인값을 만들어 이 금고를 찾는다 (서버 쪽은 아직 — 임시 비밀번호 작업 합친 뒤)
+            uint32_t r = esp_random() % 1000000UL;
+            snprintf(lcode.code, sizeof(lcode.code), "%06lu", (unsigned long)r);
+            lcode.setAt = millis();
+            char m[sizeof(LINK_LABEL) + 6];
+            snprintf(m, sizeof(m), "%s%s", LINK_LABEL, lcode.code);
+            uint8_t h[32];
+            char hx[33], detail[48];
+            hmac256((const uint8_t*)DERIVED_HMAC_KEY, strlen(DERIVED_HMAC_KEY), (const uint8_t*)m, strlen(m), h);
+            toHex(h, 16, hx);
+            memset(m, 0, sizeof(m));
+            snprintf(detail, sizeof(detail), "h=%s,min=%lu", hx, LINK_CODE_MS / 60000UL);
+            publishEvent("PIN_WEB_LINK_REQ", detail);   // 서버에 아직 못 붙었으면 보관했다 보낸다
+            char note[17];
+            snprintf(note, sizeof(note), "LINK CODE %s", lcode.code);
+            lcdNote(note, LINK_CODE_MS);
+            memset(note, 0, sizeof(note));
+            strlcpy(d.link, lcode.code, sizeof(d.link));
+            Serial.printf("[웹] 디스코드 연결 코드를 띄웠습니다 (%lu분 · 값은 찍지 않음)\n", LINK_CODE_MS / 60000UL);
+            d.code = WEB_DONE;
+        }
     } else if (j.kind == WEB_JOB_SETUP_DONE) {
         char detail[48];
         snprintf(detail, sizeof(detail), "ip=%s,first=%d", j.ip, pinWebFactory() ? 1 : 0);
