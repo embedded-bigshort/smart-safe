@@ -381,6 +381,15 @@ const unsigned long LOCK_SETTLE_MS  = 15000;
 unsigned long lockSettleFrom = 0;             // 사람이 닫아 잠근 시각 (0 = 자리 잡는 시간 아님 — 들리면 곧바로 강제 개방)
 // 걸쇠 체결 (loop STATE_OPEN) — 값은 임시 ⑤⑥ 에서 보드로 본 것 그대로 (에이전트 판단)
 const unsigned long LATCH_SETTLE_MS = 300;    // 열림이 된 뒤 걸쇠 신호를 안 보는 시간 — 솔레노이드를 끈 직후 혀가 튀어나오는 것을 «눌림 → 펴짐» 으로 잘못 보지 않게
+// 솔레노이드가 놓인 뒤 «다시 걸렸다»(LATCH_AT_CUTOFF·LATCH_HELD)로 보기 전의 갭 — 그동안은 열림으로 둔다 (2026-11-30, 사용자 «솔레노이드가
+//   놓인다음에 혀가 눌리는지는 갭을 둬야지 지금 오픈구간이 사라졌잖아» — 값은 에이전트 판단).
+//   LATCH_AT_CUTOFF 는 «통전이 끝난 순간 스위치가 눌려 있으면 = 4초 안에 다시 닫았다» 로 봤는데, 그 전제는 «스위치가 풀린 뒤에만 솔레노이드가
+//   켜진다» 였다. 강제 작동(FORCE_PULL)과 열림 대기 흔들림 판정(LID_PULL_SUM_MS)은 스위치가 아직 눌림으로 읽히는 채 켜서, 뚜껑이 문턱에서
+//   떠 있는 동안 통전이 끝나자마자 «체결» → 잠김이 됐다(11-30 00:31·00:46 강제 작동, 00:55·00:57 비밀번호 — 놓인 뒤 4~5초에 열었는데
+//   이미 잠겨 덜 닫힘). 그래서 스위치가 풀린 것을 한 번도 못 본 열림은 이 갭이 지나고, 스위치 날값이 흔들림 없이 CLOSE_HOLD_MS 이어서
+//   눌려 있을 때만 다시 걸린 것으로 본다. 그 사이 스위치가 풀리면 평소처럼 열린 것이고, 닫을 때는 혀 눌림 → 펴짐(LATCH_ENGAGED)으로 간다.
+const unsigned long LATCH_CUTOFF_GAP_MS = 10000;
+bool pullSeenOpen = false;   // 이번 통전이 켜진 뒤 스위치가 «풀림» 으로 읽힌 적이 있다 (loop STATE_SOLENOID_ACTIVE) — 있으면 갭 없이 예전 규칙
 const unsigned long LATCH_HELD_MS   = 2000;   // 혀가 눌린 채 이만큼 그대로이고 스위치도 눌려 있으면 체결로 본다 (잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾 — 13:33)
 int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
 unsigned long lidRawSince = 0;
@@ -1375,6 +1384,16 @@ void loop() {
             break;
 
         case STATE_SOLENOID_ACTIVE:
+            {
+                // 이번 통전에서 스위치가 풀림으로 읽힌 적이 있나 — 예전 길(당겨서 풀린 뒤 켬)이면 처음부터 true,
+                //   흔들림 판정·강제 작동처럼 눌림으로 읽히는 채 켰으면 false 로 시작 (LATCH_CUTOFF_GAP_MS 주석)
+                static unsigned long solAt = 0;
+                if (solAt != stateTimer) {
+                    solAt = stateTimer;
+                    pullSeenOpen = (lidStable == 1);
+                }
+                if (lidStable == 1) pullSeenOpen = true;
+            }
             if (now - stateTimer >= SOLENOID_PULSE_MS) {
                 changeState(STATE_OPEN, "SOLENOID_CUTOFF");   // 통전 종료는 changeState 가 한다
             }
@@ -1386,6 +1405,7 @@ void loop() {
             //   같은 규칙 안에서 실물로 본 두 경우도 체결로 친다 (사용자 2026-11-28 «그렇게 하고» — 안은 에이전트):
             //   · 솔레노이드가 켜진 4초 안에 다시 닫음 — 혀가 들어간 채 닫혀 받이를 타지 않는다. 열림이 된 순간(통전이 끝난 순간) 스위치가 눌려 있었고
             //     그 뒤 한 번도 안 풀린 채 혀가 나와 있으면(받이 구멍에 들어감) 체결 (LATCH_AT_CUTOFF). 뚜껑이 열린 채면 스위치가 풀려 있어 치지 않는다.
+            //     — 2026-11-30 부터는 놓인 뒤 LATCH_CUTOFF_GAP_MS(10초) 갭이 지나고 스위치 날값이 3초 흔들림 없이 눌려 있을 때만 (상수 위 주석)
             //   · 잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾(13:33) — 혀가 LATCH_HELD_MS 넘게 눌린 채이고 스위치도 눌려 있으면 체결 (LATCH_HELD).
             {
                 static unsigned long latchOpenAt = 0;     // 이번 열림이 시작된 시각 — 바뀌면 처음부터
@@ -1397,8 +1417,17 @@ void loop() {
                     latchStage = 0;
                     latchInSince = 0;
                     closedAtCutoff = (lidStable == 0);
+                    if (closedAtCutoff && !pullSeenOpen) {
+                        Serial.printf("[걸쇠] 솔레노이드가 놓임 · 스위치는 아직 눌림으로 읽힘 — %lu초 동안 열림으로 둡니다 (그 사이 스위치가 풀리면 열림 · "
+                                      "%lu초 뒤에도 흔들림 없이 %lu초 이어서 눌려 있고 혀가 나와 있으면 다시 걸린 것으로 봄)\n",
+                                      LATCH_CUTOFF_GAP_MS / 1000, LATCH_CUTOFF_GAP_MS / 1000, CLOSE_HOLD_MS / 1000);
+                    }
                 }
                 if (lidStable == 1) closedAtCutoff = false;
+                // 갭 — 스위치가 풀린 것을 아직 못 본 열림이면 LATCH_CUTOFF_GAP_MS 가 지나고 날값이 흔들림 없이 이어서 눌려 있어야 «다시 걸림» 을 본다
+                bool gapCase = closedAtCutoff && !pullSeenOpen;   // 통전 중 스위치가 한 번도 안 풀림 (예전 길이면 false — 예전 규칙 그대로)
+                bool cutoffGap = gapCase &&
+                                 (now - stateTimer < LATCH_CUTOFF_GAP_MS || lidRaw != 0 || now - lidRawSince < CLOSE_HOLD_MS);
                 if (now - stateTimer >= LATCH_SETTLE_MS) {
                     if (otStable == 1) {
                         if (latchInSince == 0) latchInSince = now;
@@ -1407,14 +1436,18 @@ void loop() {
                     }
                     const char* why = NULL;
                     if (latchStage == 0 && otStable == 0) {
-                        if (closedAtCutoff) why = "LATCH_AT_CUTOFF";
-                        else latchStage = 1;
+                        if (!closedAtCutoff) latchStage = 1;
+                        else if (!cutoffGap) why = "LATCH_AT_CUTOFF";
                     } else if (latchStage == 1 && otStable == 1) {
                         latchStage = 2;
                     } else if (latchStage == 2 && otStable == 0) {
                         why = "LATCH_ENGAGED";
                     }
-                    if (!why && latchInSince != 0 && now - latchInSince >= LATCH_HELD_MS && lidStable == 0) why = "LATCH_HELD";
+                    if (!why && !cutoffGap && latchInSince != 0 && now - latchInSince >= LATCH_HELD_MS && lidStable == 0) why = "LATCH_HELD";
+                    if (why && gapCase) {
+                        Serial.printf("[걸쇠] 놓인 지 %lu초 동안 스위치가 한 번도 안 풀림 · 날값이 %lu ms 이어서 눌림 — 열지 않은 것으로 보고 다시 걸린 것으로 칩니다\n",
+                                      (now - stateTimer) / 1000, now - lidRawSince);
+                    }
                     if (why) {
                         Serial.printf("[걸쇠] 체결 (%s · 스위치 %s) — 닫는 중으로 갑니다. 스위치가 %lu초 이어서 눌리면 잠기고, %lu초 안에 안 되면 덜 닫힘\n",
                                       why, lidStable == 0 ? "눌림" : "풀림", CLOSE_HOLD_MS / 1000, AJAR_AFTER_MS / 1000);
