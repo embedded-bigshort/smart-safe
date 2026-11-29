@@ -66,6 +66,34 @@ CONSTANTS = [
     ("docs/esp32-development.md", r"\(([\d.]+)초 카운트다운", "include/config.h", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
     ("docs/esp32-development.md", r"솔레노이드 ([\d.]+)초 통전", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
     ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
+    # 2026-11-29 추가 — 비상 전원·네트워크 끊김·안전 상한·Wi-Fi 재시도 시간, 핀 번호(문서 ↔ include/pins.h)
+    ("README.md", r"([\d.]+)초마다 깨어 12V", "src/main.cpp", r"EMERGENCY_CHECK_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"([\d.]+)초마다 RGB 빨강", "src/main.cpp", r"EMERGENCY_INDICATE_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"RGB 빨강\(([\d.]+)초\)", "src/main.cpp", r"EMERGENCY_RED_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"짧은 소리\(([\d.]+)초\)", "src/main.cpp", r"EMERGENCY_BEEP_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"([\d.]+)초 넘게 끊기면", "src/main.cpp", r"NET_LOSS_GRACE_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"끊기면 ([\d.]+)초마다", "src/main.cpp", r"NET_LOSS_EVERY_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"켜졌든 ([\d.]+)초를 넘기면", "src/main.cpp", r"SOLENOID_MAX_ON_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"닫힌 뒤에는 ([\d.]+)초마다 다시 연결", "src/main.cpp", r"WIFI_RETRY_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"솔레노이드\(IO(\d+)\)", "include/pins.h", r"PIN_SOLENOID\s*=\s*(\d+)", 1),
+    ("README.md", r"걸쇠 신호\(OT, IO(\d+)\)", "include/pins.h", r"PIN_OT\s*=\s*(\d+)", 1),
+    ("README.md", r"12V 감지\(IO(\d+)\)", "include/pins.h", r"PIN_12V_SENSE\s*=\s*(\d+)", 1),
+    ("README.md", r"뚜껑 스위치\(IO(\d+)", "include/pins.h", r"PIN_LID\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"솔레노이드 제어[^`\n]*`GPIO (\d+)`", "include/pins.h", r"PIN_SOLENOID\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"뚜껑 힌지[^`\n]*`GPIO (\d+)`", "include/pins.h", r"PIN_LID\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"걸쇠 체결 신호[^`\n]*`GPIO (\d+)`", "include/pins.h", r"PIN_OT\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"부저 \(IRLZ44N 경유\)\*\*: `GPIO (\d+)`", "include/pins.h", r"PIN_BUZZER\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"`SDA (\d+)`", "include/pins.h", r"PIN_LCD_SDA\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"`SCL (\d+)`", "include/pins.h", r"PIN_LCD_SCL\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"`R (\d+)`", "include/pins.h", r"PIN_RGB_R\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"`G (\d+)`", "include/pins.h", r"PIN_RGB_G\s*=\s*(\d+)", 1),
+    ("docs/esp32-development.md", r"`B (\d+)`", "include/pins.h", r"PIN_RGB_B\s*=\s*(\d+)", 1),
+]
+
+# 목록 값 (문서 정규식 목록 = 코드 정규식 목록, 쉼표로 나눈 숫자)
+LISTS = [
+    ("docs/esp32-development.md", r"행 `([\d, ]+)`", "include/pins.h", r"KEYPAD_ROW_PINS\[4\]\s*=\s*\{([\d, ]+)\}"),
+    ("docs/esp32-development.md", r"열 `([\d, ]+)`", "include/pins.h", r"KEYPAD_COL_PINS\[4\]\s*=\s*\{([\d, ]+)\}"),
 ]
 
 # 은퇴한 값 — 바꾼 값이 문구만 달리해 남는 것을 잡는다 (2026-11-29: «솔레노이드 2.5초» 를 정해 둔 문구로만 잡아 세 번 고쳤다)
@@ -73,9 +101,16 @@ CONSTANTS = [
 # 점검 보고서(docs/audit-*.md)의 코드 상자는 그 시점 실측 출력이라 뺀다.
 RETIRED = [
     (r"솔레노이드|통전|SOLENOID", r"2\.5 ?(?:초|s\b)", "include/config.h 의 SOLENOID_PULSE_MS(4초) — 2026-11-28 에 2.5초에서 바뀜"),
+    (r"뚜껑|IO34|lid|스위치|AJAR|덜 닫힘", r"실측 전", "뚜껑 스위치는 2026-11-28 조립 뒤 실물로 확인함"),
+    (r"깨어|깨는|비상|딥슬립|잠자기|빨강·소리", r"30 ?초마다|간격 30 ?초", "비상 표시 5초·확인 2초 — src/main.cpp EMERGENCY_INDICATE_MS·EMERGENCY_CHECK_MS (2026-11-28)"),
+    (r"다시 (?:붙|연결)|재시도|재접속", r"30 ?초마다", "Wi-Fi 재시도 15초 — src/main.cpp WIFI_RETRY_MS (2026-11-28)"),
+    (r"", r"SSPI-SAFE-2026-01", "옛 고정 DSN — 지금 SSPI-SAFE-E2DC70 (2026-11-15)"),
+    (r"", r"PubSubClient|WebSocketsClient", "옛 MQTT 구현 — 지금 esp-mqtt (2026-11-13)"),
+    (r"", r"컨테이너 ?3 ?개", "2순위 스택 컨테이너는 4개 (리스너 추가 2026-11-28)"),
 ]
-RETIRED_FILES = ["README.md", "docs/*.md", ".github/**/*.md", ".github/**/*.yml", "src/*.cpp", "include/*.h"]
-RETIRED_HISTORY = r"→|옛 값|때는 "
+RETIRED_FILES = ["README.md", "docs/*.md", ".github/**/*.md", ".github/**/*.yml", "src/*.cpp", "include/*.h",
+                 "listener/*.py", "rpi/*.py", "cloud/**/*.py", "worker/src/*.js"]
+RETIRED_HISTORY = r"→|옛 |예전|때는 |그때|\(지금 |처음 계획|대신|로 바꾸|로 바꿨|걷어냈"
 
 ENV_EXAMPLES = ["worker/.env.example", "rpi/.env.example", "cloud/.env.example", "src/.env.example"]
 ENV_DOC = "docs/environment-setup-guide.md"
@@ -254,6 +289,15 @@ def check_constants():
         for h in hits:
             if round(float(h.group(1)) * scale) != want:
                 bad.append(f"{doc_rel}:{line_no(text, h.start())}: «{h.group(0)}» ≠ {code_rel} 의 {cm.group(0)}")
+    for doc_rel, doc_re, code_rel, code_re in LISTS:
+        text, code = read(doc_rel), read(code_rel)
+        dm, cm = re.search(doc_re, text), re.search(code_re, code)
+        if not dm or not cm:
+            bad.append(f"{doc_rel if not dm else code_rel}: 목록 «{doc_re if not dm else code_re}» 를 못 찾았다 — 문장·이름을 바꿨으면 doc_check.py LISTS 도 같이 고친다")
+            continue
+        norm = lambda s: [x.strip() for x in s.split(",") if x.strip()]
+        if norm(dm.group(1)) != norm(cm.group(1)):
+            bad.append(f"{doc_rel}:{line_no(text, dm.start())}: «{dm.group(0)}» ≠ {code_rel} 의 {cm.group(0)}")
     bad += check_retired()
     return bad
 

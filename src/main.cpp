@@ -374,7 +374,7 @@ void lidInit() {
     unsigned long now = millis();
     lidRawSince = now;
     lidClosedSince = (lidStable == 0) ? (now ? now : 1) : 0;
-    Serial.printf("[뚜껑] 처음 IO34=%d (%s) — 실측 전 코드\n", lidStable, lidStable == 0 ? "닫힘 · 레버 눌림" : "열림 · 레버 풀림 또는 스위치 없음");
+    Serial.printf("[뚜껑] 처음 IO34=%d (%s) \n", lidStable, lidStable == 0 ? "닫힘 · 레버 눌림" : "열림 · 레버 풀림 또는 스위치 없음");
 }
 
 // 열림 대기 동안의 «당김» 판정만 짧게 거른다 (2026-11-29, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자» — 안은 에이전트).
@@ -1100,7 +1100,7 @@ void setup() {
     otStable = otRaw = digitalRead(PIN_OT);
     otRawSince = millis();
     Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
-    lidInit();   // 뚜껑 스위치 IO34 (실측 전 코드 — 5 절 «뚜껑 스위치»)
+    lidInit();   // 뚜껑 스위치 IO34 (5 절 «뚜껑 스위치»)
 
     // [전원] 처음 12V — 부팅 때부터 없으면 비상 모드는 12V 가 한 번 들어온 뒤에만 (USB 개발 중 잠들지 않게)
     v12Present = bootMv >= V12_PRESENT_MV;
@@ -1197,7 +1197,7 @@ void loop() {
     // 3-0-1. 12V 감지 — 있다가 끊기면 비상 모드(딥슬립)로 들어가고 돌아오지 않는다
     v12Poll();
 
-    // 3-1. 걸쇠 신호(OT) · 뚜껑 스위치(IO34 — 실측 전 코드) 읽기 · 솔레노이드 안전 상한
+    // 3-1. 걸쇠 신호(OT) · 뚜껑 스위치(IO34) 읽기 · 솔레노이드 안전 상한
     otPoll();
     lidPoll();
     solenoidGuard();

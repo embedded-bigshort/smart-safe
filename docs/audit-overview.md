@@ -8,7 +8,7 @@
 > **2026-11-29 재점검** (자세한 결과는 각 보고서 맨 위 상자)
 > - 게이트웨이 ✔ · 2순위 ✔ · 펌웨어 ✔ · 1순위(라즈베리파이)는 보류 중이라 꺼져 있어 못 봄. 꺼진 동안 게이트웨이가 2순위로 넘기는 것은 확인했습니다.
 > - 아래 2장 1번 «외부 노출 포트 0개» 는 2순위 호스트에서 맞지 않았습니다. 호스트의 SSH 와 금고 스택 밖 관리용 에이전트 포트가 공인 IP 로 열려 있어서, 같은 날 공인 쪽 TCP 를 모두 막았습니다(예외는 관리자 SSH 하나 — 관리 접속은 VPN). 바꾼 뒤 바깥 두 곳에서 확인했습니다.
-> - 1장 표의 «컨테이너 3개» 는 지금 4개(리스너 추가), 금고 «센서 결합 전» 은 2026-11-28 에 결합해 실물로 확인했습니다.
+> - 1장 표의 «컨테이너 3개» → 지금 4개(리스너 추가), 금고 «센서 결합 전» 은 2026-11-28 에 결합해 실물로 확인했습니다.
 
 > **2026-11-15~16 갱신: 이 점검표 뒤에 바뀐 것**
 > - **페일오버 명령 경로**: 두 서버끼리 명령을 이중으로 발행하는 부분이 양쪽 다 로그인에 실패하고 있었는데, 이를 고쳤습니다(인증서 검증을 켜고 결과를 로그로 남깁니다). 금고가 어느 쪽 브로커에 붙어 있어도 명령이 닿는 것을 양방향으로 확인했습니다.
@@ -27,7 +27,7 @@
 |---|---|---|:---:|:---:|---|
 | **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | 동작 확인 | 다이렉트 시크릿 헤더를 넣어 주고, WSS 프록시 페일오버를 갖췄습니다. | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
 | **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 다이렉트 접근을 403 으로 차단하고, HMAC-SHA256 서명(공유한 비밀 키로 만든 확인값)을 발행합니다. | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
-| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 컨테이너 3개로 격리한 스택을 갖췄고, 1.2초 동안 응답이 없으면 자동으로 페일오버합니다. | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
+| **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 컨테이너로 격리한 스택(2026-11-11 점검 때 3개 · 지금 4개)을 갖췄고, 1.2초 동안 응답이 없으면 자동으로 페일오버합니다. | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
 | **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | 동작 확인 (센서 결합 전) | WSS 암호화 세션, 2중 보안(계정과 서명)의 4단계 검증, 상태 머신(FSM, 금고의 현재 상태와 상태 전환 규칙) 동작을 확인했습니다. | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
 
 ---
