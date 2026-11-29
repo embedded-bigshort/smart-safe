@@ -22,7 +22,7 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
   추정해 전원 카드에 싣는다(BATT_* 상수). 남은 양으로 BATT_RESERVE_H 를 못 버티면 «돌아옴» 대신 «바꿔 주세요» 카드를 띄운다.
   새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → BATT_REPLACED.
 - 지문 틀린 횟수: FP_LOCKOUT(5·10회째)·FP_SEALED(15회째)는 경고 카드, FP_UNSEALED(키패드·디스코드로 열어 풀림)는 기록 카드.
-  FP_NOMATCH 는 매번 오지만 기록만 한다 (구조안 «지문 실패» — 지문은 보조 인증이라 5회마다 알린다).
+  FP_NOMATCH 는 매번 오지만 기록만 한다 (지문은 보조 인증이라 5회마다 알린다).
 - POWER_LOST(12V 끊김)·POWER_RESTORED(12V 돌아옴)는 금고 상태가 아니라 «일어난 일» 이다 — 금고 상태를 덮어쓰지 않는다.
 - LOG(2026-11-28): 금고 시리얼 출력 한 줄. 금고 상태로 읽지 않고, 카드도 없이 DEVICE_LOG(EVENT_LOG 옆 safe-serial.jsonl, 2MB × 5 회전)에만
   적는다 — USB 없이 펌웨어 기록을 보려는 것(사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐»). 표준 출력에도 안 찍는다.
@@ -139,7 +139,7 @@ STATE_TITLE = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림", "SOLENOI
                "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
 # 기록 카드 형식 (사용자 2026-11-17 «누가 열었고 뭘로 열었는지 명확하게 … 포맷맞춰서»):
 #   «🔓 열림 · {방법}» / «{누가} · {시각}»  ·  «🔒 잠김 · {방법}» / «{누가} · {시각}»
-# 펌웨어 changeState 사유 → 방법. 지문은 구조안 «지문 잠금 해제» 설계의 FINGERPRINT_VERIFIED, 비밀번호·임시
+# 펌웨어 changeState 사유 → 방법. 지문은 FINGERPRINT_VERIFIED, 비밀번호·임시
 # 비밀번호는 아직 펌웨어에 이름이 없어 흔한 이름을 함께 받는다(붙일 때 이 표에 한 줄).
 OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VERIFIED": "지문인식",
                "FINGERPRINT_AUTH": "지문인식", "KEYPAD_VERIFIED": "비밀번호", "KEYPAD_AUTH": "비밀번호",
@@ -148,7 +148,7 @@ OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VER
 LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
 # 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
-# 이름이 FP_ 로 시작하는 것은 다 여기에 든다(구조안 «서버↔금고 지문 메시지 규격» 의 FP_SLOTS·FP_DENIED 등 포함).
+# 이름이 FP_ 로 시작하는 것은 다 여기에 든다(서버↔금고 지문 메시지의 FP_SLOTS·FP_DENIED 등 포함).
 NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED", "FP_ENROLLED",
                     "FP_ENROLL_FAIL", "FP_CLEARED", "POWER_LOST", "POWER_RESTORED", "BATT_REPLACED"}
 # 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV> batt_s=<누적 초>»
@@ -166,14 +166,14 @@ BATT_AVG_MA = float(os.environ.get("BATT_AVG_MA", "").strip() or "15")   # 비�
 #   (실측 사례 — 전원 LED·3.3V 레귤레이터) + LCD·지문 센서·레벨 변환기 대기(미측정). 깨어 내는 빨강·소리는 평균 1mA 안쪽(옛 30초 간격 기준 계산 — 2026-11-28 부터 5초마다).
 #   12단계(9V 끼운 시험)에서 멀티미터로 잰 값을 넣는다
 BATT_RESERVE_H = float(os.environ.get("BATT_RESERVE_H", "").strip() or "24")   # 비어 있으면 기본값
-#   남은 양으로 이만큼 못 버티면 «바꿔 주세요» — 구조안 «전원» 줄의 사용자 기준 «하루이상만 가면 되잖아»(2026-11-11)
+#   남은 양으로 이만큼 못 버티면 «바꿔 주세요» — 사용자 기준 «하루이상만 가면 되잖아»(2026-11-11)
 V12_DIVIDER = (10.0 + 2.2) / 2.2   # 10k/2.2k 분압 — 펌웨어 V12_DIVIDER 와 같은 식 (입력 전압 = IO36 mV × 이 값)
 POWER_BACK_WAIT_SEC = 30           # 에이전트 판단 (임시값) — 전원 끊김 뒤 다시 붙고 이만큼 POWER_RESTORED 가 없으면 끊김 묶기를 푼다
 # 지문 번호 → 이름 (선택, «1=화섭,2=민수») — 사용자 원장에 없는 번호에만 쓴다. 없으면 «주인 없는 지문 1번»
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
-# 사용자 원장 (서버가 쓰는 backend 전용 retained — 구조안 «서버↔금고 지문 메시지 규격» 의 «서버 쪽»)
+# 사용자 원장 (서버가 쓰는 backend 전용 retained — 서버↔금고 지문 메시지의 서버 쪽)
 TOPIC_USERS = "safe/01/panel/users/+"
-ROLE_WATCH_SEC = 60      # 원장 사람의 디스코드 자격을 다시 보는 간격 (구조안 «결정» — 경고를 못 띄우는 경로를 알아채는 감시)
+ROLE_WATCH_SEC = 60      # 원장 사람의 디스코드 자격을 다시 보는 간격 (경고를 못 띄우는 경로를 알아채는 감시)
 FP_MATCH_KEEP_SEC = 5    # 지문 일치(FP_MATCH) 뒤 이 안에 열리면 그 지문으로 연 것으로 본다
 # 경보 카드 둘째 줄 — 제목(«강제 개방 감지»)을 되풀이하지 않고 무슨 일인지 적는다 (사용자 2026-11-17 «이대로 바꿔»).
 # 금고에는 파손 감지기가 없다(뚫림 감지 판 = 발표 때 설명만) — TAMPER_DETECTED 는 펌웨어 시리얼 시험 키 `f` 에서만 난다.
@@ -667,7 +667,7 @@ def _panel_event(d, prev, state, detail):
         if detail == "REMOTE_VERIFIED_UNLOCK":
             action = "UNLOCK"
         elif method == "지문인식":
-            # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다 (구조안 «사용자 관리»)
+            # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다
             fp = d.last_fp
             fixed = _slot_who(int(fp[0])) if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름"
         else:
@@ -717,7 +717,7 @@ def _slot_who(slot):
 
 def _flow_fp_limit(state, detail, now, control):
     """지문 틀린 횟수 카드 — 5·10회째 제한(FP_LOCKOUT «30s fails=5»), 15회째 봉인(FP_SEALED «fails=15»), 봉인 풀림(FP_UNSEALED <연 방법>).
-    구조안 «지문 실패» — 지문은 보조 인증이라 실패마다가 아니라 5회마다 알린다. 부르는 사람 = 경고를 켜 둔 사람."""
+    지문은 보조 인증이라 실패마다가 아니라 5회마다 알린다. 부르는 사람 = 경고를 켜 둔 사람."""
     fails = (re.search(r"fails=(\d+)", detail) or [None, "?"])[1]
     if state == "FP_LOCKOUT":
         secs = int((re.search(r"(\d+)s", detail) or [None, "0"])[1])

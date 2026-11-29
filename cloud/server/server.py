@@ -315,7 +315,7 @@ def _confirm_message():
 
 def _settings_message(prefs, ephemeral=True, admin=False):
     """알림 설정 카드 — 줄마다 설명 + 오른쪽 켜짐/꺼짐 버튼. 경보는 늘 켜짐(끌 수 없음).
-    관리자에게만 맨 아래 «👥 사용자 관리» 줄 (구조안 «설정 패널의 관리자 전용 사용자 관리»)."""
+    관리자에게만 맨 아래 «👥 사용자 관리» 줄."""
     def row(title, sub, on, custom_id, locked=False):
         return {"type": 9, "components": [{"type": 10, "content": f"**{title}**\n-# {sub}"}],
                 "accessory": {"type": 2, "style": 3 if on else 2, "label": "켜짐" if on else "꺼짐",
@@ -640,7 +640,7 @@ def handle_discord_interaction(raw_bytes, headers):
 
 
 # ---------------------------------------------------------------------------
-# 사용자 원장 · 지문 연동 — 구조안 «사용자 관리» 의 «서버↔금고 지문 메시지 규격»
+# 사용자 원장 · 지문 연동 — 서버↔금고 지문 메시지 규격
 # ---------------------------------------------------------------------------
 # 사람의 기준은 디스코드 숫자 ID 하나다. 원장 = ID → 이름·핸들·LCD 이름·등급·지문 슬롯, 두 브로커에 retained.
 # 권한의 원본은 디스코드 역할이고 원장의 grade 는 그 사본이다(리스너가 60초마다 맞춘다).
@@ -686,7 +686,7 @@ def now_iso():
 
 
 def lcd_name(name, handle):
-    """LCD 1602 에 띄울 이름 — 띄울 수 있는 글자(0x20~0x7E, ':' 뺌)만 남겨 16자, 비면 핸들 (구조안 «결정 2»)."""
+    """LCD 1602 에 띄울 이름 — 띄울 수 있는 글자(0x20~0x7E, ':' 뺌)만 남겨 16자, 비면 핸들."""
     def keep(s):
         s = "".join(ch for ch in str(s or "") if 0x20 <= ord(ch) <= 0x7E and ch != ":")
         return " ".join(s.split())[:16]
