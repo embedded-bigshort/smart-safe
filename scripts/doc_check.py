@@ -14,6 +14,7 @@
     4. 엔드포인트       문서에 적힌 «GET/POST /경로» 가 코드에 있다
     5. 시리얼 명령      README·esp32 문서의 시리얼 명령 표 = 펌웨어 case 문자
     6. 숫자             README·esp32 문서의 시간 값(1.2초·15초 등) = 코드 상수
+                        (펌웨어 상수는 src/·include/ 어느 파일로 옮겨도 따라 찾는다 — 같은 이름이 다른 값이면 실패)
     7. 두 서버          rpi/sspi_server.py 와 cloud/server/server.py 의 같은 이름 정의가 같다 (노드별 값은 사유를 적어 면제)
     8. 두 브로커 ACL    rpi/mosquitto/acl = cloud/mosquitto/acl
     9. 디스코드         등록한 슬래시 명령·카드 버튼을 두 서버가 다 처리한다
@@ -52,6 +53,12 @@ SERVER_DIFF_OK = {
     "ROLE": "클라우드만 — /health 의 role 을 환경변수로 받는다",
 }
 
+# 코드 자리에 FIRMWARE 를 쓰면 한 파일이 아니라 펌웨어 전체(src/·include/ 의 .cpp·.h)에서 찾는다.
+# main.cpp 에 있던 상수를 모듈로 옮겨도(이슈 #2~#4) 검사기 경로를 안 고쳐도 되게 하려는 것이다.
+# 기반 헤더(include/config.h·pins.h)에 둔 값은 자리가 고정이라 파일 이름을 그대로 쓴다.
+FIRMWARE = "펌웨어(src·include)"
+FIRMWARE_FILES = ["src/**/*.cpp", "src/**/*.h", "include/**/*.h"]
+
 # 문서 숫자 ↔ 코드 상수 (문서 정규식의 숫자 × 배수 = 코드 숫자)
 CONSTANTS = [
     ("README.md", r"1순위가 ([\d.]+)초 안에", "worker/src/index.js", r"PRIMARY_TIMEOUT_MS = (\d+)", 1000),
@@ -60,21 +67,21 @@ CONSTANTS = [
     ("README.md", r"솔레노이드 ([\d.]+)초", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
     ("README.md", r"닫힘 확인 ([\d.]+)초", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
     ("README.md", r"([\d.]+)초 뒤 잠김", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
-    ("README.md", r"시각\(([\d.]+)초\)", "src/main.cpp", r"if \(diff > (\d+)\)", 1),
+    ("README.md", r"시각\(([\d.]+)초\)", FIRMWARE, r"if \(diff > (\d+)\)", 1),
     ("README.md", r"OFFLINE\(LWT\)을 받으면 ([\d.]+)초", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("README.md", r"([\d.]+)초 넘은 끊김", "listener/uplink_listener.py", r'"OFFLINE_GRACE_SEC", "(\d+)"', 1),
     ("docs/esp32-development.md", r"\(([\d.]+)초 카운트다운", "include/config.h", r"WINDOW_TIMEOUT_MS = (\d+)", 1000),
     ("docs/esp32-development.md", r"솔레노이드 ([\d.]+)초 통전", "include/config.h", r"SOLENOID_PULSE_MS = (\d+)", 1000),
     ("docs/esp32-development.md", r"\(([\d.]+)초간 유지", "include/config.h", r"CLOSE_HOLD_MS = (\d+)", 1000),
     # 2026-11-29 추가 — 비상 전원·네트워크 끊김·안전 상한·Wi-Fi 재시도 시간, 핀 번호(문서 ↔ include/pins.h)
-    ("README.md", r"([\d.]+)초마다 깨어 12V", "src/main.cpp", r"EMERGENCY_CHECK_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"([\d.]+)초마다 RGB 빨강", "src/main.cpp", r"EMERGENCY_INDICATE_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"RGB 빨강\(([\d.]+)초\)", "src/main.cpp", r"EMERGENCY_RED_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"짧은 소리\(([\d.]+)초\)", "src/main.cpp", r"EMERGENCY_BEEP_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"([\d.]+)초 넘게 끊기면", "src/main.cpp", r"NET_LOSS_GRACE_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"끊기면 ([\d.]+)초마다", "src/main.cpp", r"NET_LOSS_EVERY_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"켜졌든 ([\d.]+)초를 넘기면", "src/main.cpp", r"SOLENOID_MAX_ON_MS\s*=\s*(\d+)", 1000),
-    ("README.md", r"닫힌 뒤에는 ([\d.]+)초마다 다시 연결", "src/main.cpp", r"WIFI_RETRY_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"([\d.]+)초마다 깨어 12V", FIRMWARE, r"EMERGENCY_CHECK_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"([\d.]+)초마다 RGB 빨강", FIRMWARE, r"EMERGENCY_INDICATE_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"RGB 빨강\(([\d.]+)초\)", FIRMWARE, r"EMERGENCY_RED_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"짧은 소리\(([\d.]+)초\)", FIRMWARE, r"EMERGENCY_BEEP_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"([\d.]+)초 넘게 끊기면", FIRMWARE, r"NET_LOSS_GRACE_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"끊기면 ([\d.]+)초마다", FIRMWARE, r"NET_LOSS_EVERY_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"켜졌든 ([\d.]+)초를 넘기면", FIRMWARE, r"SOLENOID_MAX_ON_MS\s*=\s*(\d+)", 1000),
+    ("README.md", r"닫힌 뒤에는 ([\d.]+)초마다 다시 연결", FIRMWARE, r"WIFI_RETRY_MS\s*=\s*(\d+)", 1000),
     ("README.md", r"솔레노이드\(IO(\d+)\)", "include/pins.h", r"PIN_SOLENOID\s*=\s*(\d+)", 1),
     ("README.md", r"걸쇠 신호\(OT, IO(\d+)\)", "include/pins.h", r"PIN_OT\s*=\s*(\d+)", 1),
     ("README.md", r"12V 감지\(IO(\d+)\)", "include/pins.h", r"PIN_12V_SENSE\s*=\s*(\d+)", 1),
@@ -273,22 +280,36 @@ def check_serial():
     return bad
 
 
+def code_matches(code_rel, code_re):
+    """[(찾은 파일, 맞은 것)] — FIRMWARE 면 펌웨어 파일 전체에서, 아니면 그 파일에서 첫 번째 것만."""
+    if code_rel != FIRMWARE:
+        m = re.search(code_re, read(code_rel))
+        return [(code_rel, m)] if m else []
+    files = sorted({p for g in FIRMWARE_FILES for p in glob.glob(path(g), recursive=True)})
+    return [(os.path.relpath(f, ROOT), m) for f in files for m in re.finditer(code_re, read(os.path.relpath(f, ROOT)))]
+
+
 def check_constants():
     bad = []
     for doc_rel, doc_re, code_rel, code_re, scale in CONSTANTS:
-        text, code = read(doc_rel), read(code_rel)
-        cm = re.search(code_re, code)
+        text = read(doc_rel)
+        found = code_matches(code_rel, code_re)
         hits = list(re.finditer(doc_re, text))
-        if not cm:
+        if not found:
             bad.append(f"{code_rel}: 상수 «{code_re}» 를 못 찾았다 — 이름을 바꿨으면 doc_check.py CONSTANTS 도 같이 고친다")
+            continue
+        if len({int(m.group(1)) for _, m in found}) > 1:
+            where = ", ".join(f"{r}:{line_no(read(r), m.start())} {m.group(0)}" for r, m in found)
+            bad.append(f"{code_rel}: 상수 «{code_re}» 가 여러 곳에 다른 값으로 있다 — {where} (한 곳에만 두거나 값을 맞춘다)")
             continue
         if not hits:
             bad.append(f"{doc_rel}: 문장 «{doc_re}» 를 못 찾았다 — 문장을 바꿨으면 doc_check.py CONSTANTS 도 같이 고친다")
             continue
+        cm_rel, cm = found[0]
         want = int(cm.group(1))
         for h in hits:
             if round(float(h.group(1)) * scale) != want:
-                bad.append(f"{doc_rel}:{line_no(text, h.start())}: «{h.group(0)}» ≠ {code_rel} 의 {cm.group(0)}")
+                bad.append(f"{doc_rel}:{line_no(text, h.start())}: «{h.group(0)}» ≠ {cm_rel} 의 {cm.group(0)}")
     for doc_rel, doc_re, code_rel, code_re in LISTS:
         text, code = read(doc_rel), read(code_rel)
         dm, cm = re.search(doc_re, text), re.search(code_re, code)
