@@ -484,7 +484,7 @@ PANEL = (dp.Panel(DISCORD_BOT_TOKEN, DISCORD_PANEL_CHANNEL_ID,
 _prefs = {}                     # 디스코드 사용자 ID → 알림 설정 (서버가 retained 로 싣는다)
 _users = {}                     # 디스코드 사용자 ID → 사용자 원장 한 줄 (서버가 retained 로 싣는다 · 역할 감시가 고친다)
 CLIENTS = {}                    # 브로커 이름 → 연결 (원장을 두 브로커에 같이 쓸 때)
-_actors = {}                    # 명령(UNLOCK·SEAL) → (누른 사람 이름, 사용자 ID, 받은 시각)
+_actors = {}                    # 명령(UNLOCK·SEAL·REBOOT) → (누른 사람 이름, 사용자 ID, 받은 시각)
 _seen_notes = deque(maxlen=64)  # 같은 알림이 두 브로커로 두 번 오므로 한 번만 처리
 
 
@@ -652,12 +652,23 @@ def _flow_record(title, detail, color, control):
     PANEL.show_control(*control)
 
 
+def _flow_reboot(now, control):
+    """«🔁 원격 재부팅» / «@누른 사람 · 시각» — 디스코드 세부 설정의 관리자 버튼으로 다시 켰을 때."""
+    PANEL.post_record("🔁 원격 재부팅", _who_line(now, "REBOOT"), dp.GRAY)
+    PANEL.show_control(*control)
+
+
 def _panel_event(d, prev, state, detail):
     """금고 사건 → 채널 카드 (_lock 안에서 부른다 — 디스코드 호출은 패널 워커가 차례대로 한다)."""
     now = time.time()
     if detail == "STATUS_QUERY" or str(detail).startswith("RECONNECT_SYNC"):
         if state not in PROGRESS_STATES:
             PANEL.submit("상태 확인 → 조작 카드 고침", PANEL.refresh_control, *_control_args(d))
+        return
+    if detail == "REMOTE_REBOOT":            # 잠김 그대로 다시 켠다 — «잠김» 기록이 아니라 재부팅 기록 한 장
+        PANEL.submit("원격 재부팅", _flow_reboot, now, _control_args(d))
+        return
+    if detail == "REMOTE_REBOOT_REFUSED":    # 잠김이 아니라 금고가 거절 — 누른 사람에게만 서버가 알린다, 채널 카드는 그대로
         return
     if state == prev and state != "LOCKED":
         return
