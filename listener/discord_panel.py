@@ -2,7 +2,7 @@
 스마트 금고 디스코드 채널 카드 (리스너가 쓴다)
 
 채널 구성:
-- 맨 아래 카드 하나에만 조작부(열기·잠금·임시 비밀번호·상태 확인·알림 설정)가 붙는다.
+- 맨 아래 카드 하나에만 조작부(열기·잠금·일회용 비밀번호·상태 확인·알림 설정)가 붙는다.
 - 누가 무엇을 하면 그 조작 카드는 조작부가 빠진 «기록 카드» 로 굳고, 다음 카드가 아래에 붙는다.
 - 열려 있는 동안(15초 유예·문 열림·닫는 중)은 조작부 없는 «진행 중 카드» 하나가 그 자리에서 바뀌다가,
   잠기면 «자동 잠김 / 닫혀 잠김 / 강제 잠금» 기록으로 굳고 맨 아래에 조작 카드가 다시 붙는다.
@@ -35,6 +35,7 @@ CARD_CONTROL, CARD_PROGRESS, CARD_RECORD, CARD_ALERT = 1001, 1002, 1003, 1004
 
 GRAY, GREEN, YELLOW, RED, BLUE = 0x99AAB5, 0x57F287, 0xFEE75C, 0xED4245, 0x5865F2
 BROKER_KO = {"sspi": "라즈베리파이", "sscloud": "클라우드"}
+TEMP_PIN_NAME = "일회용 비밀번호"   # 디스코드에서 발급하는 1회용 번호의 화면 이름 (사용자 2026-11-29 «일회용으로해») — 리스너·서버가 같은 말을 쓴다
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +89,7 @@ def control_card(status_title, status_line, icon_url="", alarm=False):
             section("**🔓 원격 열기**\n-# 15초 후 자동 잠금", button("열기", 1, "safe:unlock")),
             section("**🔒 강제 잠금**\n-# " + ("즉시 잠금 · 경보 해제" if alarm else "즉시 잠금"),
                     button("잠금", 4, "safe:seal")),
-            section("**🔑 임시 비밀번호**\n-# 키패드 연결 후 사용", button("발급", 2, "safe:pin", disabled=True)),
+            section(f"**🔑 {TEMP_PIN_NAME}**\n-# 10분·30분·1시간 · 나에게만 보임", button("발급", 2, "safe:pin")),
             section("**🔄 상태 확인**\n-# 금고 상태 새로고침", button("확인", 2, "safe:status")),
             section("**🔔 알림 설정**\n-# 나에게만 보임", button("설정", 2, "safe:settings"))]
     return [container(CARD_CONTROL, RED if alarm else GRAY, rows)]

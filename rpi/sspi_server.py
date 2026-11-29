@@ -80,10 +80,11 @@ def derive_device_hmac_key(master_key: str, device_mac: str) -> str:
     seed = f"{master_key}:{device_mac.lower()}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
-def create_signed_payload(cmd, source, extra=None, target_mac=None, target_dsn=None):
-    """타임스탬프, 8자리 논스, 동적 KDF 유도 서명을 결합해 무결성 패킷 생성"""
-    timestamp = int(time.time())
-    nonce = secrets.token_hex(4)
+def create_signed_payload(cmd, source, extra=None, target_mac=None, target_dsn=None, timestamp=None, nonce=None):
+    """타임스탬프, 8자리 논스, 동적 KDF 유도 서명을 결합해 무결성 패킷 생성.
+    timestamp·nonce 는 보통 비워 둔다 — 일회용 비밀번호처럼 cmd 를 만들 때 미리 알아야 하는 명령만 넘긴다."""
+    timestamp = int(time.time()) if timestamp is None else int(timestamp)
+    nonce = nonce or secrets.token_hex(4)
     msg_to_sign = f"{cmd}:{timestamp}:{nonce}"
 
     mac = target_mac or DEFAULT_TARGET_MAC
@@ -234,6 +235,8 @@ DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉�
 DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLOCK", "safe:seal": "SEAL",
                    "safe:status": "STATUS", "safe:settings": "SETTINGS", "safe:pref:warn": "PREF",
                    "safe:pref:activity": "PREF", "safe:pin": "PIN",
+                   # 🔑 일회용 비밀번호 — «safe:pin:» 뒤 = 분(10·30·60), «safe:pin:cancel:» 뒤 = 그 번호의 표식(숫자 8자리)
+                   "safe:pin:": "PIN_ISSUE", "safe:pin:cancel:": "PIN_CANCEL",
                    # ⚙️ 세부 설정 (관리자만) — 금고 재부팅: 세부 설정 → 재부팅 → 확인
                    "safe:adv": "ADV_SETTINGS", "safe:reboot": "CONFIRM_REBOOT", "safe:reboot_confirm": "REBOOT",
                    # 👥 사용자 관리 (관리자만) — 아래 «…:» 로 끝나는 이름은 뒤에 디스코드 숫자 ID 가 붙는다
@@ -573,6 +576,196 @@ def _after_reboot(app_id, token, row, start_offset, sent_at, nonce):
     log(f"[인터랙션 결과] action=REBOOT {result} nonce={nonce} 디스코드={st}" + (f" 이유={err}" if err else ""))
 
 
+# ---------------------------------------------------------------------------
+# 🔑 일회용 비밀번호 — 1회용 6자리 · 10분·30분·1시간 · 동시에 하나 (새로 받으면 전 번호는 금고가 지운다)
+# ---------------------------------------------------------------------------
+# 화면에 보이는 이름은 TEMP_PIN_NAME 하나에서 온다 (리스너 TEMP_PIN_NAME 과 같게). 코드·이벤트 이름(PIN_TEMP_…)은 그대로 둔다.
+# 번호는 이 서버가 무작위로 만들어 누른 사람에게만 보이는 카드에만 띄운다. 서버 기록·MQTT·금고 시리얼 어디에도 원문을 남기지 않는다.
+# 금고로는 기기 전용 키로 암호화해 보낸다 — 명령 서명 키와 같은 유도(SHA256(마스터:MAC)) 위에서 암호 전용 키를 한 번 더 갈라 낸다:
+#   암호 키 = HMAC-SHA256(기기 키, TEMP_PIN_ENC_LABEL) · 키 흐름 = HMAC-SHA256(암호 키, "<timestamp>:<nonce>") 앞 6바이트
+#   암호문 = 번호 6글자(ASCII) XOR 키 흐름 → 16진수 12자 (펌웨어 src/security.cpp tempPinDecrypt 와 같은 식).
+#   timestamp·nonce 는 그 명령 자신의 것이고 금고는 같은 논스를 두 번 받지 않으므로 키 흐름이 겹치지 않는다.
+#   서명이 암호문까지 덮어 바꿔치기도 안 된다. 해시만 보내는 안은 6자리(100만 가지)라 금방 풀려서 뺐다.
+# 명령 꼴(서명 대상 안 — FP_CMD_MAX_LEN 안): PIN_TEMP_SET:<분>:<표식 8자리>:<암호문 12자> · PIN_TEMP_CLEAR:<표식>
+# 금고 응답(전부 PIN_ 로 시작 — 리스너가 금고 상태로 읽지 않게): PIN_TEMP_SET «tag=,min=,replaced=» · PIN_TEMP_BAD «tag=,why=»
+#   · PIN_TEMP_CLEARED «tag=» · PIN_TEMP_GONE «tag=» (그 표식이 지금 번호가 아님) · PIN_TEMP_USED «tag=» · PIN_TEMP_EXPIRED «tag=,min=»
+# 채널 기록 카드(발급·열림·만료·취소)는 리스너가 금고 응답을 보고 쓴다. 발급한 사람은 아래 retained 토픽으로 알린다(번호는 없다).
+# 번호 카드: 번호는 스포일러(눌러야 보임)로 싣고, 카드에는 10분까지만 둔다 — 30분·1시간 번호도 10분이 지나면 카드에서 번호를
+#   지우고 «금고에서는 ○시까지 열린다» 만 남긴다 (사용자 2026-11-29 «표시는 10분 까지만 하고 이후에는 지워진다고 적어둬»
+#   · «스포일러 넣는거 괜찮은듯함»). 디스코드가 «나에게만» 카드를 고치게 두는 것이 버튼을 누른 뒤 15분까지라(인터랙션 토큰)
+#   번호가 그보다 오래 화면에 남지 않게 한 것이다. 그 안에서 번호가 쓰이거나·시간이 지나거나·새 번호로 바뀌면 그 이유를 적어 고친다.
+TEMP_PIN_NAME = "일회용 비밀번호"   # 사용자 2026-11-29 «일회용으로해» (처음 이름 «임시 비밀번호»)
+TEMP_PIN_MINUTES = {10: "10분", 30: "30분", 60: "1시간"}
+TEMP_PIN_LEN = 6
+TEMP_PIN_ENC_LABEL = "SSPI-TEMP-PIN-v1"
+TEMP_PIN_CARD_EDIT_SEC = 14 * 60                 # 번호 카드를 지켜보는 상한 — 인터랙션 토큰 15분보다 조금 짧게
+TEMP_PIN_SHOW_SEC = 10 * 60                      # 번호를 카드에 두는 시간 — 지나면 카드에서 번호를 지운다 (위 사용자 지시)
+TOPIC_PANEL_TEMPPIN = "safe/01/panel/temppin"   # 마지막으로 발급한 번호의 표식·발급한 사람·분 (retained, 두 브로커)
+
+
+def temp_pin_xor(data, timestamp, nonce, target_mac=None):
+    """암호화와 복호화가 같은 식이다(XOR). data = 번호 6글자 bytes 또는 암호문 bytes."""
+    dev_key = derive_device_hmac_key(HMAC_MASTER_KEY, target_mac or DEFAULT_TARGET_MAC)
+    enc_key = hmac.new(dev_key.encode("utf-8"), TEMP_PIN_ENC_LABEL.encode("utf-8"), hashlib.sha256).digest()
+    stream = hmac.new(enc_key, f"{timestamp}:{nonce}".encode("utf-8"), hashlib.sha256).digest()
+    return bytes(a ^ b for a, b in zip(data, stream))
+
+
+def _pin_card(title, sub, body=None, buttons=None, color=0x5865F2, ephemeral=True):
+    """번호 카드 (나에게만 보임) — 같은 메시지를 그 자리에서 고쳐 «시간 고르기 → 보내는 중 → 번호 보기 → 사라짐» 으로 바꾼다.
+    title 은 이름 뒤에 붙는 말(«· 10분» 등) — 앞의 «🔑 이름» 은 여기서 붙인다."""
+    parts = [{"type": 10, "content": f"**🔑 {TEMP_PIN_NAME}{title}**\n-# {sub}"}]
+    if body:
+        parts += [{"type": 14, "divider": True, "spacing": 1}, {"type": 10, "content": body}]
+    if buttons:
+        parts.append({"type": 1, "components": buttons})
+    return {"flags": (EPHEMERAL if ephemeral else 0) | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS,
+            "components": [{"type": 17, "accent_color": color, "components": parts}]}
+
+
+def _pin_choose_message():
+    buttons = [{"type": 2, "style": 2, "label": label, "custom_id": f"safe:pin:{m}"} for m, label in TEMP_PIN_MINUTES.items()]
+    return _pin_card("", "나에게만 보임",
+                     "쓸 시간을 고르세요. 한 번 열면 사라지고, 새로 받으면 전 번호로는 안 열려요.", buttons=buttons)
+
+
+def _temp_pin_wait(start_offset, want, tag):
+    """리스너 기록에서 이 표식의 금고 응답(PIN_TEMP_…)을 찾는다. 찾으면 (이벤트 이름, 줄), 없으면 (None, None)."""
+    found = []
+
+    def on_row(row):
+        if row.get("event") in want and _kv(row.get("detail")).get("tag") == tag:
+            found.append((row.get("event"), row))
+            return True
+        return False
+    _follow_log(start_offset, DISCORD_REPLY_WAIT_SEC, on_row)
+    return found[0] if found else (None, None)
+
+
+def _send_temp_pin_cmd(cmd, timestamp=None, nonce=None):
+    """번호 명령 한 건을 두 브로커로. 돌려주는 값 = 논스(못 보냈으면 None).
+    cmd 에 암호문이 들어 있어 기록에는 cmd 를 남기지 않는다 — 부르는 쪽이 표식만 적는다."""
+    if len(cmd) > FP_CMD_MAX_LEN:
+        log(f"[일회용 비밀번호] 안 보냄 — 명령이 {FP_CMD_MAX_LEN}자를 넘음 ({len(cmd)}자)")
+        return None
+    payload = create_signed_payload(cmd, "discord", dict(PAYLOAD_EXTRA_BASE), timestamp=timestamp, nonce=nonce)
+    return payload["nonce"] if publish_mqtt(TOPIC_CMD, json.dumps(payload, separators=(",", ":"))) else None
+
+
+def _after_pin_issue(app_id, token, minutes, user_id, who, grade):
+    """번호를 만들어 금고로 보내고, 금고가 받았다고 답하면 그때 누른 사람에게만 번호를 보인다 (뒤 스레드)."""
+    issued_at = time.time()
+    pin = "".join(secrets.choice("0123456789") for _ in range(TEMP_PIN_LEN))
+    tag = f"{secrets.randbelow(10 ** 8):08d}"
+    timestamp, nonce = int(time.time()), secrets.token_hex(4)
+    cipher = temp_pin_xor(pin.encode("ascii"), timestamp, nonce).hex()
+    # 발급한 사람을 명령보다 먼저 알린다 — 리스너가 금고 응답(PIN_TEMP_SET)을 받았을 때 «누가» 를 적을 수 있게 (번호는 없다)
+    meta = {"tag": tag, "user_id": user_id, "who": who, "min": minutes, "at": int(time.time()), "node": NODE_LABEL}
+    publish_mqtt(TOPIC_PANEL_TEMPPIN, json.dumps(meta, ensure_ascii=False), retain=True)
+    start_offset = _log_size()   # 발행 «전» 위치부터 봐야 빠른 응답을 놓치지 않는다
+    sent = _send_temp_pin_cmd(f"PIN_TEMP_SET:{minutes}:{tag}:{cipher}", timestamp, nonce)
+    log(f"[일회용 비밀번호] 발급 보냄 tag={tag} {minutes}분 nonce={nonce} user_id={user_id} 이름={who} 등급={grade} "
+        f"발행={bool(sent)}")
+    ev, row = _temp_pin_wait(start_offset, ("PIN_TEMP_SET", "PIN_TEMP_BAD"), tag) if sent else (None, None)
+    span = TEMP_PIN_MINUTES[minutes]
+    if ev == "PIN_TEMP_SET":
+        shown_at = int(time.time())
+        until = shown_at + minutes * 60    # 금고는 받은 때부터 잰다 (millis)
+        hide = ("" if minutes * 60 <= TEMP_PIN_SHOW_SEC else
+                f"\n-# 번호는 <t:{shown_at + TEMP_PIN_SHOW_SEC}:t> 까지만 여기 보이고 그 뒤엔 지워져요")
+        card = _pin_card(f" · {span}", "나에게만 보임",
+                         f"# ||{pin}||\n번호를 눌러 보고, 금고 키패드에 숫자 6개를 치고 **#** 을 누르세요.\n"
+                         f"-# <t:{until}:t> 까지 (<t:{until}:R>) · 한 번 열면 사라져요{hide}",
+                         buttons=_pin_cancel_button(tag), color=0x57F287, ephemeral=False)
+        result = f"금고가 받음 broker={row.get('broker')} 전번호지움={_kv(row.get('detail')).get('replaced', '?')}"
+    else:
+        if sent and ev is None:
+            # 늦게라도 금고에 닿으면 아무도 모르는 번호가 남는다 — 그 표식만 지우라고 한 번 더 보낸다
+            _send_temp_pin_cmd(f"PIN_TEMP_CLEAR:{tag}")
+        why = ("명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요." if not sent else
+               "금고가 번호를 읽지 못했어요. 다시 받아 주세요." if ev == "PIN_TEMP_BAD" else
+               f"금고가 {DISCORD_REPLY_WAIT_SEC}초 안에 답하지 않았어요. 전원과 연결을 확인해 주세요.")
+        card = _pin_card(" · 못 만듦", why, color=0xED4245, ephemeral=False)
+        result = ("발행 실패" if not sent else f"금고 거부 why={_kv(row.get('detail')).get('why')}" if ev
+                  else f"금고 응답 없음 ({DISCORD_REPLY_WAIT_SEC}s) — 그 표식 지우기 보냄")
+    pin = None   # 번호는 이 함수 밖으로 나가지 않는다 (카드 한 장에만)
+    st, err = _webhook("PATCH", app_id, token, data=card)
+    card = None
+    log(f"[일회용 비밀번호] 발급 결과 tag={tag} {result} 디스코드={st}" + (f" 이유={err}" if err else ""))
+    if ev == "PIN_TEMP_SET":
+        _watch_pin_card(app_id, token, tag, minutes, until, start_offset, issued_at, shown_at)
+
+
+def _pin_cancel_button(tag):
+    return [{"type": 2, "style": 4, "label": "취소", "custom_id": f"safe:pin:cancel:{tag}"}]
+
+
+def _pin_card_event(start_offset, tag, wait_sec):
+    """번호 카드를 고칠 일 — 이 표식이 쓰임·지남·취소됨, 또는 다른 표식이 새로 발급됨(REPLACED). 없으면 None."""
+    found = []
+
+    def on_row(row):
+        ev, kv = row.get("event"), _kv(row.get("detail"))
+        if ev in ("PIN_TEMP_USED", "PIN_TEMP_EXPIRED", "PIN_TEMP_CLEARED") and kv.get("tag") == tag:
+            found.append(ev)
+            return True
+        if ev == "PIN_TEMP_SET" and kv.get("tag") != tag:
+            found.append("REPLACED")
+            return True
+        return False
+    _follow_log(start_offset, max(0.0, wait_sec), on_row)
+    return found[0] if found else None
+
+
+def _watch_pin_card(app_id, token, tag, minutes, until, start_offset, issued_at, shown_at):
+    """번호 카드를 띄운 뒤 (토큰이 사는 15분 안에서만):
+    ① 번호가 쓰이거나·지나거나·새 번호로 바뀌면 번호를 지우고 그 이유를 적는다.
+    ② 10분이 넘는 번호는 10분이 되면 번호만 지우고 «금고에서는 ○시까지» 와 [취소] 를 남긴다 — 그 뒤에도 ① 을 지켜본다.
+    취소는 [취소] 버튼 쪽(_after_pin_cancel)이 카드를 고치므로 여기서는 지켜보기만 끝낸다."""
+    span = TEMP_PIN_MINUTES[minutes]
+    edit_end = issued_at + TEMP_PIN_CARD_EDIT_SEC
+    hide_at = shown_at + TEMP_PIN_SHOW_SEC if minutes * 60 > TEMP_PIN_SHOW_SEC else None
+    ev = _pin_card_event(start_offset, tag, (hide_at or edit_end) - time.time())
+    if ev is None and hide_at:
+        st, err = _webhook("PATCH", app_id, token, data=_pin_card(
+            f" · {span}", "나에게만 보임",
+            f"10분이 지나 번호는 화면에서 지웠어요.\n-# 금고에서는 <t:{until}:t> 까지 (<t:{until}:R>) 열려요 · 한 번 열면 사라져요",
+            buttons=_pin_cancel_button(tag), color=0x57F287, ephemeral=False))
+        log(f"[일회용 비밀번호] 번호 카드에서 번호 가림 tag={tag} 10분 지남 (번호는 금고에 그대로) 디스코드={st}"
+            + (f" 이유={err}" if err else ""))
+        ev = _pin_card_event(start_offset, tag, edit_end - time.time())
+    now = f"<t:{int(time.time())}:t>"
+    text = {"PIN_TEMP_USED": f"{now}에 사용되어 사라졌어요.",
+            "PIN_TEMP_EXPIRED": f"{span} 동안 사용되지 않아 사라졌어요.",
+            "REPLACED": "새 번호를 받아서 이 번호는 사라졌어요."}.get(ev)
+    if not text:
+        log(f"[일회용 비밀번호] 번호 카드 지켜보기 끝 tag={tag} 이유={'취소' if ev else '15분 지남 — 더는 못 고침'}")
+        return
+    st, err = _webhook("PATCH", app_id, token, data=_pin_card(f" · {span}", "나에게만 보임", text,
+                                                              color=0x99AAB5, ephemeral=False))
+    log(f"[일회용 비밀번호] 번호 카드에서 번호 지움 tag={tag} 이유={ev} 디스코드={st}" + (f" 이유={err}" if err else ""))
+
+
+def _after_pin_cancel(app_id, token, tag, user_id, who, grade):
+    """[취소] — 그 표식이 금고의 지금 번호일 때만 금고가 지운다 (남이 새로 받은 번호를 옛 카드로 지우지 못하게)."""
+    start_offset = _log_size()
+    _note("ACTOR", user_id, who, action="PIN_CANCEL", grade=grade)   # 명령보다 먼저 — 채널 «취소» 카드에 누른 사람을 적게
+    sent = _send_temp_pin_cmd(f"PIN_TEMP_CLEAR:{tag}")
+    ev, row = _temp_pin_wait(start_offset, ("PIN_TEMP_CLEARED", "PIN_TEMP_GONE"), tag) if sent else (None, None)
+    if ev == "PIN_TEMP_CLEARED":
+        card = _pin_card(" · 취소함", "이 번호로는 이제 안 열려요", color=0x99AAB5, ephemeral=False)
+    elif ev == "PIN_TEMP_GONE":
+        card = _pin_card(" · 이미 끝남", "이미 사용되었거나, 시간이 지났거나, 새 번호로 바뀌었어요",
+                         color=0x99AAB5, ephemeral=False)
+    else:
+        card = _pin_card(" · 취소 못 함",
+                         "명령을 보내지 못했어요" if not sent else f"금고가 {DISCORD_REPLY_WAIT_SEC}초 안에 답하지 않았어요",
+                         buttons=[{"type": 2, "style": 4, "label": "다시 취소", "custom_id": f"safe:pin:cancel:{tag}"}],
+                         color=0xED4245, ephemeral=False)
+    st, err = _webhook("PATCH", app_id, token, data=card)
+    log(f"[일회용 비밀번호] 취소 결과 tag={tag} 금고={ev or ('응답 없음' if sent else '발행 실패')} user_id={user_id} "
+        f"디스코드={st}" + (f" 이유={err}" if err else ""))
+
 def _component_action(custom_id):
     """버튼·선택 메뉴 이름 → (동작, 인자). 똑같은 이름이 먼저, 없으면 «…:» 로 끝나는 이름 + 숫자 ID."""
     if custom_id in DISCORD_BUTTONS:
@@ -656,8 +849,26 @@ def handle_discord_interaction(raw_bytes, headers):
         log(f"[인터랙션] 열기 확인 물음 user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _confirm_message()}
     if action == "PIN":
-        log(f"[인터랙션] 임시 비밀번호 — 키패드 연결 전이라 안내만 user_id={user_id}")
-        return 200, {"type": R_MESSAGE, "data": _eph("🔑 임시 비밀번호는 금고 키패드가 연결되면 쓸 수 있어요.")}
+        log(f"[일회용 비밀번호] 시간 고르기 열기 user_id={user_id} 이름={who} 등급={grade}")
+        return 200, {"type": R_MESSAGE, "data": _pin_choose_message()}
+    if action == "PIN_ISSUE":
+        minutes = int(arg) if arg.isdigit() else 0
+        if minutes not in TEMP_PIN_MINUTES:
+            log(f"[일회용 비밀번호] 거부 — 정해 둔 시간이 아님 {key} user_id={user_id}")
+            return 200, {"type": R_MESSAGE, "data": _eph("정해 둔 시간(10분·30분·1시간)이 아니에요.")}
+        msg_id = str((inter.get("message") or {}).get("id", ""))
+        if not _remember_once(_used_confirm_messages, msg_id):    # 한 카드에서 두 번 눌러 번호가 둘 생기지 않게
+            log(f"[일회용 비밀번호] 거부 — 이미 고른 카드 message_id={msg_id} user_id={user_id}")
+            return 200, {"type": R_UPDATE, "data": _pin_card(
+                "", "이미 고른 카드예요. 조작 카드에서 다시 발급을 눌러 주세요.", ephemeral=False)}
+        # 응답은 바로 — 발행·금고 응답 기다리기는 뒤에서 (워커 1.2초 상한 · 위 «⚠ 워커는» 주석)
+        threading.Thread(target=_after_pin_issue, daemon=True, args=(app_id, token, minutes, user_id, who, grade)).start()
+        return 200, {"type": R_UPDATE, "data": _pin_card(
+            f" · {TEMP_PIN_MINUTES[minutes]}", "금고에 보내는 중…", ephemeral=False)}
+    if action == "PIN_CANCEL":
+        log(f"[일회용 비밀번호] 취소 누름 tag={arg} user_id={user_id} 이름={who} 등급={grade}")
+        threading.Thread(target=_after_pin_cancel, daemon=True, args=(app_id, token, arg, user_id, who, grade)).start()
+        return 200, {"type": R_UPDATE, "data": _pin_card("", "취소하는 중…", ephemeral=False)}
     if action == "SETTINGS":
         log(f"[인터랙션] 알림 설정 열기 user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _settings_message(_pref_of(user_id), admin=(grade == "관리자"))}

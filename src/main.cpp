@@ -974,7 +974,9 @@ void processIncomingCommand(const char* jsonStr) {
     rememberNonce(nonce);
 
     // 모든 보안 검증 통과 -> FSM 상태 전이
-    Serial.printf("[명령 집행] 유효 명령 '%s' (발신원: %s) 집행 시작\n", cmd, source);
+    // 일회용 비밀번호 발급 명령은 이름만 찍는다 — 뒤에 붙은 암호문을 시리얼(→ 서버 기록)에 남기지 않게
+    bool tempPinCmd = strncmp(cmd, "PIN_TEMP_SET:", 13) == 0;
+    Serial.printf("[명령 집행] 유효 명령 '%s' (발신원: %s) 집행 시작\n", tempPinCmd ? "PIN_TEMP_SET:…" : cmd, source);
 
     if (strcmp(cmd, "UNLOCK") == 0) {
         if (currentState == STATE_LOCKED) {
@@ -1008,6 +1010,11 @@ void processIncomingCommand(const char* jsonStr) {
         // 서버가 목록을 다시 달라고 함 (서버가 새로 켜졌을 때 등) — 지문·비번 칸 목록만 보낸다. 서버 표(FP_ROW)는 아직 받지 않는다
         fpSendSlots();
         pinSendSlots();
+    } else if (tempPinCmd) {
+        // 디스코드 «🔑 일회용 비밀번호» — 암호문은 이 명령 자신의 timestamp·nonce 로 푼다 (src/keypad.cpp «일회용 비밀번호» 주석)
+        tempPinSetCommand(cmd + 13, timestamp, nonce);
+    } else if (strncmp(cmd, "PIN_TEMP_CLEAR:", 15) == 0) {
+        tempPinClearCommand(cmd + 15);
     }
 }
 

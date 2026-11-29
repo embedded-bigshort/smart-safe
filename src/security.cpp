@@ -58,3 +58,42 @@ bool verifyHmacSha256(const char* cmd, long timestamp, const char* nonce, const 
     return (strcmp(calculatedSig, receivedSig) == 0);
 }
 
+
+// ==========================================
+// 4-1. 일회용 비밀번호 암호문 풀기 (디스코드 «🔑 일회용 비밀번호» — 서버 «🔑 일회용 비밀번호» 절과 같은 식)
+// ==========================================
+// 기기 키(DERIVED_HMAC_KEY = 명령 서명 키와 같은 유도)에서 암호 전용 키를 한 번 더 갈라 낸다:
+//   암호 키 = HMAC-SHA256(기기 키, "SSPI-TEMP-PIN-v1") · 키 흐름 = HMAC-SHA256(암호 키, "<timestamp>:<nonce>") 앞 6바이트
+//   번호 = 암호문 XOR 키 흐름. 논스는 금고가 두 번 받지 않으므로 키 흐름이 겹치지 않고, 서명이 암호문까지 덮는다.
+static const char TEMP_PIN_ENC_LABEL[] = "SSPI-TEMP-PIN-v1";
+#define TEMP_PIN_DIGITS 6
+
+static int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool tempPinDecrypt(const char* cipherHex, long timestamp, const char* nonce, char* out, size_t outLen) {
+    if (!cipherHex || !nonce || !out || outLen < TEMP_PIN_DIGITS + 1) return false;
+    memset(out, 0, outLen);
+    if (strlen(cipherHex) != TEMP_PIN_DIGITS * 2) return false;
+    const mbedtls_md_info_t* sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    uint8_t encKey[32], stream[32];
+    char iv[40];
+    snprintf(iv, sizeof(iv), "%ld:%s", timestamp, nonce);
+    bool ok = mbedtls_md_hmac(sha, (const unsigned char*)DERIVED_HMAC_KEY, strlen(DERIVED_HMAC_KEY),
+                              (const unsigned char*)TEMP_PIN_ENC_LABEL, strlen(TEMP_PIN_ENC_LABEL), encKey) == 0 &&
+              mbedtls_md_hmac(sha, encKey, sizeof(encKey), (const unsigned char*)iv, strlen(iv), stream) == 0;
+    for (int i = 0; ok && i < TEMP_PIN_DIGITS; i++) {
+        int hi = hexNibble(cipherHex[i * 2]), lo = hexNibble(cipherHex[i * 2 + 1]);
+        char c = (hi < 0 || lo < 0) ? 0 : (char)(((hi << 4) | lo) ^ stream[i]);
+        if (c < '0' || c > '9') ok = false;
+        else out[i] = c;
+    }
+    memset(encKey, 0, sizeof(encKey));
+    memset(stream, 0, sizeof(stream));
+    if (!ok) memset(out, 0, outLen);
+    return ok;
+}

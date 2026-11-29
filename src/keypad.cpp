@@ -10,6 +10,7 @@
 #include "config.h"
 #include "fsm.h"
 #include "keypad.h"
+#include "security.h"     // 일회용 비밀번호 암호문 풀기 (tempPinDecrypt)
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤
 
 // main.cpp 에 있는 것
@@ -501,6 +502,118 @@ static bool tempPin1234Typed() {
     return TEMP_PIN_1234 && keyLen == 4 && memcmp(keyBuf, "1234", 4) == 0;
 }
 
+// ---------- 일회용 비밀번호 (디스코드 «🔑 일회용 비밀번호» 에서 발급 · 1회용 · 동시에 하나) ----------
+// 서버가 무작위 6자리를 만들어 기기 키로 암호화해 보낸다 — 명령 PIN_TEMP_SET:<분>:<표식 8자리>:<암호문> (풀기 = src/security.cpp
+//   tempPinDecrypt) · 취소 PIN_TEMP_CLEAR:<표식>. 번호는 RAM 에만 두고(다시 켜면 사라진다 — 그쪽이 안전하다, 에이전트 판단),
+//   시리얼·서버로 보내는 줄에는 번호를 찍지 않는다(표식·분만). 유효 시간은 금고 시계가 아니라 받은 뒤 millis 로 잰다.
+// 쓰면 지우고, 시간이 지나면 지우고, 새로 받으면 전 것을 지운다. 취소는 표식이 지금 번호와 같을 때만 (옛 카드로 새 번호를 못 지우게).
+// 틀리게 친 것은 다른 비번과 같이 키패드 틀린 횟수(5·10·15… 제한 · 30회 봉인)에 센다 — 제한·봉인 중에는 임시 번호도 못 친다.
+// 서버로 보내는 것(전부 PIN_ 로 시작 — 리스너가 금고 상태로 읽지 않게): PIN_TEMP_SET «tag=,min=,replaced=» · PIN_TEMP_BAD «tag=,why=»
+//   · PIN_TEMP_CLEARED «tag=» · PIN_TEMP_GONE «tag=» · PIN_TEMP_USED «tag=» · PIN_TEMP_EXPIRED «tag=,min=»
+#define TEMP_PIN_LEN     6
+#define TEMP_PIN_TAG_LEN 8
+static const uint8_t TEMP_PIN_MINUTES_OK[] = {10, 30, 60};   // 서버 TEMP_PIN_MINUTES 와 같은 값
+static char tempPin[TEMP_PIN_LEN + 1];                      // 지금 임시 번호 (없으면 0 으로 덮여 있다)
+static char tempTag[TEMP_PIN_TAG_LEN + 1] = "";             // 그 번호의 표식 — 서버 카드·채널 기록과 맞춰 보는 값 (번호가 아니다)
+static uint8_t tempMin = 0;
+static unsigned long tempSetAt = 0;
+static bool tempOn = false;
+
+static bool tempTagOk(const char* tag) {
+    if (!tag || strlen(tag) != TEMP_PIN_TAG_LEN) return false;
+    for (int i = 0; i < TEMP_PIN_TAG_LEN; i++) if (tag[i] < '0' || tag[i] > '9') return false;
+    return true;
+}
+
+static bool tempLive(unsigned long now) {   // 부호 있는 차로 잰다 — 받은 시각이 now 보다 1ms 늦어도 «지남» 으로 뒤집히지 않게 (keypadPoll 주석)
+    return tempOn && (long)(now - tempSetAt) < (long)tempMin * 60000L;
+}
+
+static void tempWipe() {
+    memset(tempPin, 0, sizeof(tempPin));
+    tempOn = false;
+}
+
+void tempPinSetCommand(const char* args, long timestamp, const char* nonce) {
+    char buf[40];
+    strncpy(buf, args ? args : "", sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    char* save = NULL;
+    char* minS = strtok_r(buf, ":", &save);
+    char* tag = strtok_r(NULL, ":", &save);
+    char* cipher = strtok_r(NULL, ":", &save);
+    int minutes = minS ? atoi(minS) : 0;
+    bool minOk = false;
+    for (uint8_t m : TEMP_PIN_MINUTES_OK) if (minutes == m) minOk = true;
+    char detail[48];
+    char pin[TEMP_PIN_LEN + 1];
+    const char* why = !minOk || !tempTagOk(tag) || !cipher ? "FORMAT"
+                    : !tempPinDecrypt(cipher, timestamp, nonce, pin, sizeof(pin)) ? "DECRYPT" : NULL;
+    if (why) {
+        snprintf(detail, sizeof(detail), "tag=%s,why=%s", tempTagOk(tag) ? tag : "-", why);
+        memset(buf, 0, sizeof(buf));
+        Serial.printf("[일회용 비밀번호] 받은 명령을 못 씀 (%s) — 전 번호는 그대로\n", why);
+        publishEvent("PIN_TEMP_BAD", detail);
+        return;
+    }
+    bool replaced = tempOn;
+    memcpy(tempPin, pin, sizeof(tempPin));
+    memset(pin, 0, sizeof(pin));
+    strncpy(tempTag, tag, sizeof(tempTag) - 1);
+    tempTag[sizeof(tempTag) - 1] = '\0';
+    memset(buf, 0, sizeof(buf));
+    tempMin = (uint8_t)minutes;
+    tempSetAt = millis();
+    tempOn = true;
+    Serial.printf("[일회용 비밀번호] 받음 — 표식 %s · %u분 · 1회용%s (번호는 찍지 않음)\n", tempTag, (unsigned)tempMin,
+                  replaced ? " · 전 번호는 지움" : "");
+    snprintf(detail, sizeof(detail), "tag=%s,min=%u,replaced=%d", tempTag, (unsigned)tempMin, replaced ? 1 : 0);
+    publishEvent("PIN_TEMP_SET", detail);
+}
+
+void tempPinClearCommand(const char* tag) {
+    char detail[24];
+    snprintf(detail, sizeof(detail), "tag=%s", tempTagOk(tag) ? tag : "-");
+    if (tempLive(millis()) && tempTagOk(tag) && strcmp(tag, tempTag) == 0) {
+        tempWipe();
+        Serial.printf("[일회용 비밀번호] 취소 — 표식 %s 지움\n", tempTag);
+        publishEvent("PIN_TEMP_CLEARED", detail);
+    } else {
+        Serial.printf("[일회용 비밀번호] 취소 요청 — 표식 %s 는 지금 번호가 아님 (이미 쓰였거나·지났거나·바뀜)\n", tempTagOk(tag) ? tag : "-");
+        publishEvent("PIN_TEMP_GONE", detail);
+    }
+}
+
+// 친 숫자가 살아 있는 임시 번호와 같은가 — 끝까지 비교한다 (걸린 시간으로 몇 번째 숫자에서 틀렸는지 안 드러나게)
+static bool tempPinTyped() {
+    if (!tempLive(millis()) || keyLen != TEMP_PIN_LEN) return false;
+    uint8_t d = 0;
+    for (int i = 0; i < TEMP_PIN_LEN; i++) d |= (uint8_t)(keyBuf[i] ^ tempPin[i]);
+    return d == 0;
+}
+
+static void tempPinOpen() {
+    char detail[24];
+    snprintf(detail, sizeof(detail), "tag=%s", tempTag);
+    tempWipe();   // 1회용
+    Serial.printf("[키패드] 일회용 비밀번호 일치 — 표식 %s · 1회용이라 지움\n", tempTag);
+    lcdNote("ONE-TIME PIN OK");   // LCD 는 영문 16자 — 15자
+    notifyOk();
+    publishEvent("PIN_TEMP_USED", detail);   // 열림 전이보다 먼저 — 리스너가 열림 카드에 발급한 사람을 붙이게
+    changeState(STATE_OPENING_WINDOW, "TEMP_PIN_VERIFIED");
+    tempPullNow("일회용 비밀번호");   // ⚠ 임시 ③
+}
+
+// keypadPoll 이 부른다 — 시간이 지난 임시 번호를 지우고 알린다
+static void tempPinPoll(unsigned long now) {
+    if (!tempOn || tempLive(now)) return;
+    char detail[32];
+    snprintf(detail, sizeof(detail), "tag=%s,min=%u", tempTag, (unsigned)tempMin);
+    tempWipe();
+    Serial.printf("[일회용 비밀번호] 만료 — 표식 %s · %u분 지남\n", tempTag, (unsigned)tempMin);
+    publishEvent("PIN_TEMP_EXPIRED", detail);
+}
+
 static void pinSubmit() {
     if (tempPin1234Typed()) {
         // 2026-11-28 14:53 부터 비번이 맞은 것으로 치는 데까지만 한다 — 그 뒤는 다른 인증과 같이 계획대로(15초 안에 뚜껑을 당기면 열림).
@@ -515,8 +628,13 @@ static void pinSubmit() {
     }
     unsigned long ms = 0;
     int who = keyLen >= PIN_MIN_LEN ? pinMatch(keyBuf, &ms) : -1;
+    bool temp = who < 0 && tempPinTyped();   // 등록된 비번을 먼저 본다 — 숫자가 같으면 그 사람 비번으로 열고 임시 번호는 남긴다
     keyBufClear();
-    if (who < 0 && !pinCanOpen()) {
+    if (temp) {
+        tempPinOpen();
+        return;
+    }
+    if (who < 0 && !pinCanOpen() && !tempOn) {
         // 임시 1234 때문에 숫자를 받았지만 열 수 있는 비번이 아직 없다 — 예전처럼 틀린 횟수에 넣지 않는다
         Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없습니다 (임시 1234# 만 엽니다 · * 를 2초 누르고 관리자 비번 → 메뉴 3 으로 추가)");
         lcdNote("NO PIN: HOLD *");
@@ -749,7 +867,7 @@ static void keypadOnKey(char k) {
         Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
         return;
     }
-    if (!pinCanOpen() && !TEMP_PIN_1234) {   // 임시 1234# 가 켜져 있으면 숫자를 받는다 (pinSubmit 이 가른다)
+    if (!pinCanOpen() && !TEMP_PIN_1234 && !tempOn) {   // 임시 1234#·일회용 비밀번호가 있으면 숫자를 받는다 (pinSubmit 이 가른다)
         if (keyLen == 0 && k != '*') Serial.println("[키패드] 열 수 있는 비밀번호가 아직 없어 키패드 열기는 꺼져 있습니다 (* 를 2초 누르고 관리자 비번 → 메뉴 3 으로 추가)");
         lcdNote("NO PIN: HOLD *");
         return;
@@ -912,6 +1030,7 @@ void keypadPoll() {
             keyStarCnt = 0;
         }
     }
+    tempPinPoll(now);   // 시간이 지난 일회용 비밀번호 지우기
     if (pinLocked && (long)(now - pinLockUntil) >= 0) {
         pinLocked = false;
         pinStore.putUInt("lockms", 0);

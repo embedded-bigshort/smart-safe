@@ -139,11 +139,12 @@ STATE_TITLE = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림", "SOLENOI
                "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
 # 기록 카드 형식 (사용자 2026-11-17 «누가 열었고 뭘로 열었는지 명확하게 … 포맷맞춰서»):
 #   «🔓 열림 · {방법}» / «{누가} · {시각}»  ·  «🔒 잠김 · {방법}» / «{누가} · {시각}»
-# 펌웨어 changeState 사유 → 방법. 지문은 FINGERPRINT_VERIFIED, 비밀번호·임시
-# 비밀번호는 아직 펌웨어에 이름이 없어 흔한 이름을 함께 받는다(붙일 때 이 표에 한 줄).
+# 펌웨어 changeState 사유 → 방법. 펌웨어가 쓰는 이름은 지문 FINGERPRINT_VERIFIED · 비밀번호 KEYPAD_VERIFIED ·
+# 일회용 비밀번호 TEMP_PIN_VERIFIED 이고, 나머지는 예전에 같이 받던 흔한 이름이다(새 방법을 붙일 때 이 표에 한 줄).
+TEMP_PIN_NAME = dp.TEMP_PIN_NAME   # 디스코드에서 발급하는 1회용 번호의 화면 이름 (조작 카드와 같은 말 — 서버 TEMP_PIN_NAME 도 같게)
 OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VERIFIED": "지문인식",
                "FINGERPRINT_AUTH": "지문인식", "KEYPAD_VERIFIED": "비밀번호", "KEYPAD_AUTH": "비밀번호",
-               "PIN_VERIFIED": "비밀번호", "TEMP_PIN_VERIFIED": "임시 비밀번호", "TEMP_PIN_AUTH": "임시 비밀번호",
+               "PIN_VERIFIED": "비밀번호", "TEMP_PIN_VERIFIED": TEMP_PIN_NAME, "TEMP_PIN_AUTH": TEMP_PIN_NAME,
                "MANUAL_SERIAL_AUTH": "시리얼(시험)"}
 LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
                "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
@@ -151,7 +152,7 @@ LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED":
 # 이름이 FP_ 로 시작하는 것은 다 여기에 든다(서버↔금고 지문 메시지의 FP_SLOTS·FP_DENIED 등 포함).
 NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED", "FP_ENROLLED",
                     "FP_ENROLL_FAIL", "FP_CLEARED", "POWER_LOST", "POWER_RESTORED", "BATT_REPLACED"}
-# 이름이 PIN_ 로 시작하는 것(비번 칸 목록 PIN_SLOTS · 비번 일치 PIN_MATCH «id=칸»)도 «일어난 일» 이다
+# 이름이 PIN_ 로 시작하는 것(비번 칸 목록 PIN_SLOTS · 비번 일치 PIN_MATCH «id=칸» · 일회용 비밀번호 PIN_TEMP_…)도 «일어난 일» 이다
 # 12V 전원 이벤트 (펌웨어 «6-2. 12V 감지» — detail «12V_LOST mv=<IO36 mV> batt_s=<누적 초>»
 #   · «12V_BACK mv=<IO36 mV> slept_s=<이번 비상 모드 초> batt_s=<누적 초>» — batt_s 는 2026-11-28 펌웨어부터)
 POWER_EVENTS = {"POWER_LOST", "POWER_RESTORED"}
@@ -174,6 +175,11 @@ POWER_BACK_WAIT_SEC = 30           # 에이전트 판단 (임시값) — 전원 
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
 # 사용자 원장 (서버가 쓰는 backend 전용 retained — 서버↔금고 지문 메시지의 서버 쪽)
 TOPIC_USERS = "safe/01/panel/users/+"
+# 일회용 비밀번호 — 서버가 마지막으로 발급한 번호의 표식·발급한 사람·분을 retained 로 싣는다(번호는 없다).
+#   금고 응답 PIN_TEMP_SET «tag=,min=,replaced=» · PIN_TEMP_USED «tag=» · PIN_TEMP_EXPIRED «tag=,min=» · PIN_TEMP_CLEARED «tag=»
+#   · PIN_TEMP_GONE «tag=» (지울 번호가 아님) · PIN_TEMP_BAD «tag=,why=» (금고가 못 읽음) — 뒤의 둘은 카드 없이 기록만
+TOPIC_PANEL_TEMPPIN = "safe/01/panel/temppin"
+TEMP_SPAN = {"10": "10분", "30": "30분", "60": "1시간"}
 ROLE_WATCH_SEC = 60      # 원장 사람의 디스코드 자격을 다시 보는 간격 (경고를 못 띄우는 경로를 알아채는 감시)
 FP_MATCH_KEEP_SEC = 5    # 지문 일치(FP_MATCH) 뒤 이 안에 열리면 그 지문으로 연 것으로 본다
 # 경보 카드 둘째 줄 — 제목(«강제 개방 감지»)을 되풀이하지 않고 무슨 일인지 적는다 (사용자 2026-11-17 «이대로 바꿔»).
@@ -234,6 +240,8 @@ class DeviceState:
         self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
         self.last_fp = None           # 마지막 지문 일치 (지문 번호, 받은 시각 epoch) — 지문으로 연 사람 적기
         self.last_pin = None          # 마지막 비번 일치 (비번 칸, 받은 시각 epoch) — 비번으로 연 사람 적기 (0 = 로컬 관리자)
+        self.last_temp = None         # 마지막 일회용 비밀번호 사용 (표식, 받은 시각 epoch) — 열림 카드에 발급한 사람 적기
+        self.temp_live = None         # 금고에 살아 있는 일회용 비밀번호 {"tag", "at", "min"} — 금고가 다시 켜져 사라졌는지 가리려고
         self.power_lost_at = None     # POWER_LOST 가 일어난 시각 (epoch) — 있는 동안 이어지는 끊김은 «예상된 끊김»
         self.power_lost_mv = None     # 그때 IO36 mV
         self.power_back_mono = None   # 전원 끊김 뒤 금고가 다시 실시간 신호를 보낸 시각 (monotonic) — POWER_RESTORED 기다림
@@ -487,6 +495,7 @@ _prefs = {}                     # 디스코드 사용자 ID → 알림 설정 (�
 _users = {}                     # 디스코드 사용자 ID → 사용자 원장 한 줄 (서버가 retained 로 싣는다 · 역할 감시가 고친다)
 CLIENTS = {}                    # 브로커 이름 → 연결 (원장을 두 브로커에 같이 쓸 때)
 _actors = {}                    # 명령(UNLOCK·SEAL·REBOOT) → (누른 사람 이름, 사용자 ID, 받은 시각)
+_temp_meta = {}                 # 일회용 비밀번호 표식 → 서버가 알린 발급 정보 {user_id, who, min, at} (번호는 없다)
 _seen_notes = deque(maxlen=64)  # 같은 알림이 두 브로커로 두 번 오므로 한 번만 처리
 
 
@@ -703,8 +712,13 @@ def _panel_event(d, prev, state, detail):
             # «비밀번호 · @이름» — 금고는 칸 번호(PIN_MATCH)만 알린다, 이름은 원장 pw 에서 붙인다
             pin = d.last_pin
             fixed = _pin_who(int(pin[0])) if pin and now - pin[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
+        elif method == TEMP_PIN_NAME:
+            # «@발급한 사람의 10분 번호 (오후 6:29 발급)» — 누가 쳤는지는 금고가 모른다. 누가·언제 받은 번호인지는 서버가 알린다
+            #   (사용자 2026-11-29 «몇분으로 발급했는지 인덱스나 구분자 같은게 있어야 하지 않을라나?» — 발급 카드와 맞춰 보게)
+            t = d.last_temp
+            fixed = _temp_ref(t[0]) if t and now - t[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
         else:
-            fixed = "금고 앞"      # 시리얼·임시 비번은 누가 쳤는지 금고가 모른다
+            fixed = "금고 앞"      # 시리얼은 누가 쳤는지 금고가 모른다
         PANEL.submit("열림", _flow_open, f"🔓 열림 · {method}", now, _ping("activity"), action, fixed)
     elif state in ("SOLENOID_ACTIVE", "OPEN"):
         if prev not in ("SOLENOID_ACTIVE", "OPEN"):
@@ -717,6 +731,105 @@ def _panel_event(d, prev, state, detail):
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
         opener = detail in ("CLOSED_CONFIRMED", "TIMEOUT_EXPIRED_AUTO_LOCK")   # 문 닫힘·자동 잠금 = 연 사람을 적는다
         PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed, opener)
+
+
+# ---------------------------------------------------------------------------
+# 일회용 비밀번호 — 발급·만료·취소 기록 카드 (번호는 금고와 발급한 사람의 «나에게만» 카드에만 있다)
+# ---------------------------------------------------------------------------
+def on_temppin(payload):
+    """서버가 알린 발급 정보 (retained) — 표식으로 기억해 둔다. 오래된 것은 2시간 뒤 버린다(가장 긴 번호가 1시간)."""
+    tag = str(payload.get("tag") or "")
+    if not tag.isdigit():
+        return
+    with _lock:
+        now = time.time()
+        for k in [k for k, v in _temp_meta.items() if now - float(v.get("at") or 0) > 7200]:
+            del _temp_meta[k]
+        _temp_meta[tag] = payload
+    record("INFO", "-", "일회용 비밀번호 발급 정보 받음", tag=tag, user_id=payload.get("user_id"), min=payload.get("min"),
+           server=payload.get("node"))
+
+
+def _temp_issuer(tag):
+    """그 표식을 발급한 사람 — 이름표 <@ID> (알림은 안 감). 모르면 None. _lock 안에서 부른다."""
+    m = _temp_meta.get(str(tag)) or {}
+    uid = str(m.get("user_id") or "")
+    return f"<@{uid}>" if uid.isdigit() else (m.get("who") or None)
+
+
+def _temp_ref(tag):
+    """«@발급한 사람의 10분 번호 (오후 6:29 발급)» — 열림·만료·취소 카드가 어느 발급 카드의 번호인지 맞춰 보게.
+    동시에 살아 있는 번호는 하나뿐이라 발급 시각·길이로 가려진다. _lock 안에서 부른다."""
+    m = _temp_meta.get(str(tag)) or {}
+    who = _temp_issuer(tag)
+    span = TEMP_SPAN.get(str(m.get("min") or ""), "")
+    ref = (f"{who}의 " if who else "") + (f"{span} 번호" if span else "번호")
+    return ref + (f" ({dp.ts_short(m['at'])} 발급)" if m.get("at") else "")
+
+
+def _temp_kv(detail):
+    return dict(p.split("=", 1) for p in str(detail).split(",") if "=" in p)
+
+
+def _flow_temp_record(title, line, color, state, control):
+    """기록 카드 한 장 — 열려 있는 동안(진행 중 카드가 있을 때)에는 조작 카드를 다시 붙이지 않는다(잠기면 붙는다)."""
+    PANEL.post_record(title, line, color)
+    if state not in PROGRESS_STATES:
+        PANEL.show_control(*control)
+
+
+def _flow_temp_cancel(ref, now, state, control):
+    """«🔑 … 취소» / «@누른 사람 · @발급한 사람의 10분 번호 (… 발급) · 시각» — 누른 사람은 서버의 ACTOR(PIN_CANCEL)로 받는다."""
+    who = _actor_who("PIN_CANCEL", ACTOR_WAIT_SEC) or "누른 사람 모름"
+    _flow_temp_record(f"🔑 {TEMP_PIN_NAME} 취소", f"{who} · {ref} · {dp.ts_short(now)}", dp.GRAY, state, control)
+
+
+def _on_temp_pin(d, device, state, detail, broker, retained):
+    """금고의 일회용 비밀번호 응답 (_lock 안에서 부른다). 서버는 이 기록 줄의 event·detail 로 «금고가 받았다» 를 확인한다."""
+    kv = _temp_kv(detail)
+    tag = kv.get("tag", "")
+    record("WARN" if state == "PIN_TEMP_BAD" else "INFO", device, f"일회용 비밀번호 {state}", event=state, detail=detail,
+           broker=broker, retained=retained)
+    now = time.time()
+    issuer = _temp_issuer(tag) or "발급한 사람 모름"
+    mins = kv.get("min") or str((_temp_meta.get(tag) or {}).get("min") or "")
+    span = TEMP_SPAN.get(mins, f"{mins}분" if mins else "")
+    mine = not retained and broker == LOCAL_BROKER_NAME and PANEL is not None
+    if state == "PIN_TEMP_SET":
+        d.temp_live = {"tag": tag, "at": now, "min": mins}
+        if mine:
+            line = f"{issuer} · {dp.ts_short(now)}" + (" · 전 번호는 취소" if kv.get("replaced") == "1" else "")
+            PANEL.submit("일회용 비밀번호 발급", _flow_temp_record, f"🔑 {TEMP_PIN_NAME} 발급 · {span}", line, dp.BLUE,
+                         d.state, _control_args(d))
+    elif state == "PIN_TEMP_USED":
+        d.last_temp = (tag, now)          # 바로 뒤 열림(TEMP_PIN_VERIFIED) 카드가 발급한 사람을 적는다
+        d.temp_live = None
+    elif state == "PIN_TEMP_EXPIRED":
+        d.temp_live = None
+        if mine:
+            PANEL.submit("일회용 비밀번호 만료", _flow_temp_record, f"🔑 {TEMP_PIN_NAME} 만료",
+                         f"{_temp_ref(tag)} · 사용되지 않아 사라짐 · {dp.ts_short(now)}", dp.GRAY, d.state,
+                         _control_args(d))
+    elif state == "PIN_TEMP_CLEARED":
+        d.temp_live = None
+        if mine:
+            PANEL.submit("일회용 비밀번호 취소", _flow_temp_cancel, _temp_ref(tag), now, d.state, _control_args(d))
+
+
+def _temp_lost_on_boot(d, device, uptime, broker, retained):
+    """금고가 다시 켜졌으면 RAM 에만 있던 일회용 비밀번호는 사라졌다 — 발급 뒤에 켜진 것이면 «만료» 카드 (_lock 안에서 부른다)."""
+    live = d.temp_live
+    if not live or not isinstance(uptime, (int, float)):
+        return
+    boot_at = time.time() - uptime
+    if live["at"] >= boot_at - 5:          # 발급이 이번 부팅 뒤 — 그대로 살아 있다
+        return
+    d.temp_live = None
+    record("INFO", device, "일회용 비밀번호 사라짐 — 발급 뒤 금고가 다시 켜짐", tag=live["tag"], uptime=uptime, broker=broker)
+    if not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+        PANEL.submit("일회용 비밀번호 만료(다시 켜짐)", _flow_temp_record, f"🔑 {TEMP_PIN_NAME} 만료",
+                     f"{_temp_ref(live['tag'])} · 금고가 다시 켜져 사라짐 · {dp.ts_short(time.time())}", dp.GRAY, d.state,
+                     _control_args(d))
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1273,9 @@ def on_event(broker, payload, raw, retained):
         if state in POWER_EVENTS:
             _on_power(d, device, state, detail, broker, retained, payload.get("ts"))
             return
+        if str(state).startswith("PIN_TEMP_"):
+            _on_temp_pin(d, device, state, str(detail), broker, retained)
+            return
         if state in NON_STATE_EVENTS or str(state).startswith(("FP_", "PIN_")):
             # 지문 일치·불일치 같은 «일어난 일» — 금고 상태는 그대로 두고, 일치면 번호만 기억한다
             m = re.search(r"id=(\d+)", str(detail))
@@ -1190,6 +1306,8 @@ def on_event(broker, payload, raw, retained):
             return
         prev = d.state
         d.state = state
+        if str(detail).startswith("RECONNECT_SYNC"):
+            _temp_lost_on_boot(d, device, payload.get("uptime"), broker, retained)
         common = dict(broker=broker, detail=detail, uptime=payload.get("uptime"),
                       device_ts=payload.get("ts"), queued=payload.get("queued", False))
         ts = payload.get("ts")
@@ -1423,7 +1541,7 @@ def make_client(broker_name, host, port, transport):
     def on_connect(c, userdata, flags, rc, props=None):
         if rc == 0:
             c.subscribe([(TOPIC_EVENT, 1), (TOPIC_STATUS, 1), (TOPIC_PANEL_NOTE, 1), (TOPIC_PANEL_PREFS, 1),
-                         (TOPIC_USERS, 1)])
+                         (TOPIC_USERS, 1), (TOPIC_PANEL_TEMPPIN, 1)])
             record("INFO", "-", f"브로커 연결됨 {broker_name}", host=host,
                    session_present=getattr(flags, "session_present", None))
         else:
@@ -1449,6 +1567,8 @@ def make_client(broker_name, host, port, transport):
             on_panel_note(broker_name, payload)
         elif msg.topic.startswith("safe/01/panel/prefs/"):
             on_pref(msg.topic, payload)
+        elif msg.topic == TOPIC_PANEL_TEMPPIN:
+            on_temppin(payload)
         elif msg.topic == TOPIC_EVENT:
             on_event(broker_name, payload, raw, msg.retain)
 
