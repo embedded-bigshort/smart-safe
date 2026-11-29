@@ -277,7 +277,7 @@ pio run -e esp32_ota -t upload
 - PR 을 올리기 전에 `python3 scripts/doc_check.py` 로 문서와 코드가 서로 맞는지 검사해 ✘ 표시가 없는지 확인합니다. 환경변수 키 표가 어긋났다고 나오면 `--write` 를 붙여 다시 그립니다. 깃허브 액션도 푸시와 PR 마다 같은 검사를 돌립니다.
 
 ## 📚 점검 보고서
-아래 보고서는 2026-11-11~14 에 작성했고, 2026-11-17 까지 일부 내용을 보탰습니다. 그 뒤에 바뀐 부분(ACL, 리스너, 이중 발행 수정)은 이 README 가 더 최신입니다.
+아래 보고서는 2026-11-11~14 에 작성했고, 2026-11-17 까지 일부 내용을 보탰습니다. 그 뒤에 바뀐 부분(ACL, 리스너, 이중 발행 수정)은 이 README 가 더 최신입니다. 2026-11-29 에 다시 점검했고, 결과는 각 보고서 맨 위 «재점검» 상자에 있습니다.
 - [시스템 통합 점검표](docs/audit-overview.md)
 - [Cloudflare Worker 게이트웨이](docs/audit-gateway-worker.md)
 - [1순위 라즈베리파이](docs/audit-primary-raspberrypi.md)
