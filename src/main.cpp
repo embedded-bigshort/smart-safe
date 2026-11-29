@@ -1781,7 +1781,10 @@ void initMqtt() {
     mqtt_cfg.username = MQTT_USER;
     mqtt_cfg.password = MQTT_PASS;
     mqtt_cfg.cert_pem = CA_CERT_PEM;
-    mqtt_cfg.keepalive = 30;
+    // 확인 주기 30초 → 10초 (2026-11-30, 사용자 «페일오버도 시간이 좀 걸리는것 같다? 이래서 시연 가능하겠어?» → 메인 세션 안에 «그렇게 해»).
+    //   00:47:44 1순위(라즈베리파이)가 끊긴 뒤 2순위에 다시 붙은 것이 00:48:05 — 끊김을 알아챈 때와 다시 붙은 때가 같은 가동 1282초라
+    //   21초는 거의 다 «알아채는 시간» 이었다(실측). 5초는 핫스팟·Cloudflare 지연에 헛끊김 여지가 있어 10초 (에이전트 판단).
+    mqtt_cfg.keepalive = 10;
     mqtt_cfg.lwt_topic = TOPIC_STATUS;
     mqtt_cfg.lwt_msg = s_lwt_msg;
     mqtt_cfg.lwt_qos = 1;
