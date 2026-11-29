@@ -310,18 +310,38 @@ export default {
         throw new Error(`Primary status: ${primaryRes.status}`);
       } catch (err) {
         // [2순위 클라우드 페일오버]
-        const secRes = await fetch(`${SECONDARY_HTTP_HOST}/cmd`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-gateway-secret": gatewaySecret
-          },
-          body: rawBody,
-          signal: AbortSignal.timeout(1200)
-        });
+        // 2순위의 상태 코드를 그대로 넘긴다 — 예전에는 실패(403·500)도 200 으로 감싸서, 상태 코드만 보는 쪽이 실패를 성공으로 읽었다(2026-11-29 고침).
+        // 2순위마저 닿지 않으면 502 와 두 노드의 실패 이유를 돌려준다(예전에는 예외가 그대로 터져 Cloudflare 오류 화면이 떴다).
+        let secRes;
+        try {
+          secRes = await fetch(`${SECONDARY_HTTP_HOST}/cmd`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-gateway-secret": gatewaySecret
+            },
+            body: rawBody,
+            signal: AbortSignal.timeout(1200)
+          });
+        } catch (secErr) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: "Both nodes unreachable",
+            message: "1순위와 2순위 서버 모두 응답하지 않았습니다.",
+            primary: String(err && err.message || err),
+            secondary: String(secErr && secErr.message || secErr)
+          }, null, 2), {
+            status: 502,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "x-gateway-routed-to": "none",
+              "x-gateway-failover": "true"
+            }
+          });
+        }
         const secData = await secRes.text();
         return new Response(secData, {
-          status: 200,
+          status: secRes.status,
           headers: {
             "Content-Type": "application/json",
             "x-gateway-routed-to": "secondary-cloud",
