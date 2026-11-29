@@ -8,6 +8,7 @@
 #include <Preferences.h>      // 디스코드 연결 여부 (NVS 이름공간 "weblink" — on · name)
 #include <ArduinoJson.h>
 #include <esp_system.h>       // esp_fill_random
+#include <esp_mac.h>          // esp_read_mac — 연결 요청에 MAC 을 싣는다
 #include "mbedtls/md.h"
 #include "mbedtls/ecdh.h"     // X25519 — 브라우저와 그 자리에서 열쇠를 맞춘다
 #include "web_admin.h"
@@ -1058,12 +1059,14 @@ void webSafeStep() {
             lcode.setAt = millis();
             char m[sizeof(LINK_LABEL) + 6];
             snprintf(m, sizeof(m), "%s%s", LINK_LABEL, lcode.code);
-            uint8_t h[32];
-            char hx[33], detail[48];
+            uint8_t h[32], mac[6];
+            char hx[33], detail[96];
             hmac256((const uint8_t*)DERIVED_HMAC_KEY, strlen(DERIVED_HMAC_KEY), (const uint8_t*)m, strlen(m), h);
             toHex(h, 16, hx);
             memset(m, 0, sizeof(m));
-            snprintf(detail, sizeof(detail), "h=%s,min=%lu", hx, LINK_CODE_MS / 60000UL);
+            esp_read_mac(mac, ESP_MAC_WIFI_STA);   // 서버가 이 MAC 으로 기기 키를 만들어 h 를 대조한다 (기기 번호에는 MAC 뒤 절반만 있다)
+            snprintf(detail, sizeof(detail), "h=%s,min=%lu,mac=%02x:%02x:%02x:%02x:%02x:%02x", hx, LINK_CODE_MS / 60000UL,
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
             publishEvent("PIN_WEB_LINK_REQ", detail);   // 서버에 아직 못 붙었으면 보관했다 보낸다
             char note[17];
             snprintf(note, sizeof(note), "LINK CODE %s", lcode.code);

@@ -359,6 +359,8 @@ def top_defs(rel):
 def check_servers():
     a, b = top_defs("rpi/sspi_server.py"), top_defs("cloud/server/server.py")
     bad = []
+    if read("rpi/safe_link.py") != read("cloud/server/safe_link.py"):
+        bad.append("rpi/safe_link.py 와 cloud/server/safe_link.py 가 다르다 → 두 서버의 연결 규칙은 같은 파일이어야 한다")
     for name in sorted(set(a) | set(b)):
         if name in SERVER_DIFF_OK:
             continue

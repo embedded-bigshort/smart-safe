@@ -4,6 +4,7 @@
 
 - 등록하는 명령: /금고(조작 카드 다시 띄우기) · /열기 · /잠금 · /상태 («봉인» 은 2026-11-17 «잠금» 으로 바꿈)
   · /권한(사람 하나 → 사용자 관리 화면, 작업 «역할 주기/빼기» — 디스코드 관리자에게만 보인다)
+  · /연결(금고 LCD·웹에 뜬 6자리로 금고를 이 서버에 묶기 — «서버 관리» 권한이 있는 사람에게만 보인다. 규칙은 rpi/safe_link.py)
   서버(rpi/sspi_server.py · cloud/server/server.py)의 DISCORD_SLASH 표와 이름이 같아야 한다.
 - 값은 worker/.env 에서 읽는다: DISCORD_APP_ID · DISCORD_BOT_TOKEN (토큰은 출력하지 않는다)
 - 전체 덮어쓰기(PUT)라 여기 없는 옛 명령은 지워진다.
@@ -34,6 +35,10 @@ COMMANDS = [
          options=[{"type": 6, "name": "대상", "description": "고를 사람", "required": True},
                   {"type": 3, "name": "작업", "description": "바로 할 일 (비우면 그 사람 화면만)", "required": False,
                    "choices": [{"name": "역할 주기", "value": "add"}, {"name": "역할 빼기", "value": "remove"}]}]),
+    # default_member_permissions "32" = «서버 관리» 권한 (관리자도 포함) — 처음 받은 사람이 봇을 초대한 뒤 한 번 친다
+    dict(_BASE, name="연결", description="금고를 이 서버에 연결 · 금고 LCD·웹에 뜬 6자리", default_member_permissions="32",
+         options=[{"type": 3, "name": "코드", "description": "금고 LCD 나 웹 화면에 뜬 숫자 6자리", "required": True,
+                   "min_length": 6, "max_length": 6}]),
 ]
 
 
@@ -79,8 +84,10 @@ def main():
     for cmd in result:
         print(f"[등록됨] /{cmd['name']} id={cmd['id']}")
     # 채널 카드를 봇이 올리고 고치므로 봇까지 설치한다 — 권한 = 채널 보기·메시지 보내기·링크 첨부·기록 보기 (84992)
+    #   + 채널 관리(16)·역할 관리(268435456) — «/연결» 때 #금고 채널·«금고 사용자» 역할을 만든다 (rpi/safe_link.py INVITE_PERMISSIONS)
     print(f"서버에 앱 설치: https://discord.com/oauth2/authorize?client_id={app_id}"
-          f"&scope=bot+applications.commands&permissions=84992&integration_type=0")
+          f"&scope=bot+applications.commands&permissions={84992 + 16 + 268435456}&integration_type=0"
+          f"  (처음 받은 사람용 주소: https://safe.hwaserbit.kr/invite)")
     return 0
 
 

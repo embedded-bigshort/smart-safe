@@ -116,7 +116,7 @@
 
 ## 6. 라즈베리파이 메인 제어 서버 (`sspi_server.py`)
 
-- **파일 위치**: `/home/bigshort/app/sspi_server.py` (저장소의 `rpi/sspi_server.py`)
+- **파일 위치**: `/home/bigshort/app/sspi_server.py` (저장소의 `rpi/sspi_server.py`)와 같은 폴더의 `safe_link.py`(저장소의 `rpi/safe_link.py` — 금고 연결 «/연결»·웹 관리 코드 규칙. 두 서버가 같은 파일을 쓰고, 빠지면 서버가 켜지지 않습니다)
 - **서비스 등록**: `/etc/systemd/system/sspi-server.service` (항상 실행)
 - **주요 엔드포인트**:
   - `GET /health`: 서버가 살아 있는지 확인합니다 (`{"status": "ok", "role": "primary-onpremise"}`).
