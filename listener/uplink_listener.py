@@ -28,7 +28,8 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
   적는다 — USB 없이 펌웨어 기록을 보려는 것(사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐»). 표준 출력에도 안 찍는다.
 - 경보(강제 개방·덜 닫힘·60초 넘은 끊김)와 끊김 해소는 디스코드로 보낸다.
   두 노드의 리스너가 둘 다 같은 사건을 받으므로, «금고가 붙어 있는 브로커가 자기 노드 브로커일 때만» 보낸다
-  — 금고는 한 번에 한 브로커에만 붙으니 경보는 한 건만 간다. 같은 금고 경보는 ALERT_COOLDOWN_SEC 안에 한 번.
+  — 금고는 한 번에 한 브로커에만 붙으니 경보는 한 건만 간다. 같은 금고·같은 종류(덜 닫힘·강제 개방·연결 끊김) 경보는 ALERT_COOLDOWN_SEC 안에 한 번
+  — 종류마다 따로 센다. 덜 닫힘 ↔ 닫는 중이 오가도 덜 닫힘 카드는 한 장이고, 그 직후의 강제 개방은 묻히지 않는다(2026-11-30).
 - 전원 끊김·돌아옴도 같은 규칙(이벤트가 온 브로커의 노드 하나)으로 카드를 낸다. 경보 쿨다운과는 따로 센다 — 강제 개방 직후의
   단전을 묻지 않고, 전원 카드 때문에 뒤이은 경보(재부팅 뒤 경보 유지 등)가 묻히지도 않게.
 - 끊김 묶기: POWER_LOST 를 받은 뒤 이어지는 OFFLINE 은 «전원 끊김으로 잠듦(예상된 끊김)» 이라 60초 끊김 경고를 울리지 않는다
@@ -235,7 +236,7 @@ class DeviceState:
         self.offline_broker = None    # 그 OFFLINE 을 보낸 브로커
         self.offline_warned = False   # 유예를 넘겨 WARN 을 올렸는지
         self.offline_alert_sent = False  # 그 WARN 을 이 노드가 디스코드로 보냈는지 (보냈으면 해소도 보낸다)
-        self.last_alert_at = 0.0
+        self.alert_at = {}            # 경보 종류(FORCED·AJAR·OFFLINE)별 마지막 발송 시각 (monotonic) — 쿨다운은 종류마다 따로
         self.last_seen = None         # 금고에서 마지막으로 실시간 신호를 받은 시각 (epoch — 카드 «N초 전 확인»)
         self.offline_epoch = None     # OFFLINE 을 받은 시각 (epoch — 카드 «연결 끊김 · N분 전»)
         self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
@@ -409,7 +410,7 @@ def _post_webhook(card, device, kind):
 
 def trigger_emergency_alert(device, state, detail, level="ALERT", broker=None, card=None, retained=False,
                             panel_kind=None):
-    """경보 훅. 이 노드가 보낼 차례일 때만 디스코드로 보낸다 (쿨다운 ALERT_COOLDOWN_SEC).
+    """경보 훅. 이 노드가 보낼 차례일 때만 디스코드로 보낸다 (쿨다운 ALERT_COOLDOWN_SEC — 경보 종류마다 따로 센다).
     채널 카드가 켜져 있으면 채널 카드(panel_kind)로, 아니면 웹훅(card)으로 보낸다.
     돌려주는 값 = 이 노드가 보내기로 했는지. 판정에 쓴 값(broker·local)은 매번 기록에 남긴다."""
     if retained:
@@ -420,20 +421,25 @@ def trigger_emergency_alert(device, state, detail, level="ALERT", broker=None, c
                state=state, broker=broker, local=LOCAL_BROKER_NAME)
         return False
     d = _dev(device)
-    if d.last_alert_at and time.monotonic() - d.last_alert_at < ALERT_COOLDOWN_SEC:
-        record("INFO", device, "경보 쿨다운 중 — 이번 건은 발송 생략", state=state,
-               since_last_sec=int(time.monotonic() - d.last_alert_at))
+    # 쿨다운은 종류(panel_kind, 없으면 상태)마다 따로 — 하나를 같이 쓰면 덜 닫힘 카드 뒤 30초 안의 강제 개방 카드가
+    # 묻혔다(2026-11-30 실물 시험 — 덜 닫힘 ↔ 닫는 중이 오가며 덜 닫힘이 짧은 간격으로 여러 번 온다)
+    kind = panel_kind or state
+    now = time.monotonic()
+    last = d.alert_at.get(kind)
+    if last is not None and now - last < ALERT_COOLDOWN_SEC:
+        record("INFO", device, f"경보 쿨다운 중({kind}) — 이번 건은 발송 생략", state=state, cooldown_kind=kind,
+               since_last_sec=int(now - last), cooldown_sec=ALERT_COOLDOWN_SEC)
         return False
-    d.last_alert_at = time.monotonic()
+    d.alert_at[kind] = now
     if PANEL is not None and panel_kind:
-        record(level, device, "경보 — 디스코드 채널 카드로 보냄", state=state, detail=detail, broker=broker,
+        record(level, device, "경보 — 디스코드 채널 카드로 보냄", state=state, detail=detail, broker=broker, cooldown_kind=kind,
                silent=DISCORD_SILENT)
         _panel_alert(d, panel_kind, detail)
         return True
     if not DISCORD_WEBHOOK_URL:
         record(level, device, "경보 훅 호출 (DISCORD_WEBHOOK_URL 미설정 — 발송 없이 기록만)", state=state, detail=detail)
         return False
-    record(level, device, "경보 훅 호출 — 디스코드로 보냄", state=state, detail=detail, broker=broker)
+    record(level, device, "경보 훅 호출 — 디스코드로 보냄", state=state, detail=detail, broker=broker, cooldown_kind=kind)
     # 브로커 콜백(잠금 안)을 막지 않으려고 따로 보낸다
     threading.Thread(target=_post_webhook, args=(card, device, state), daemon=True).start()
     return True
@@ -1222,7 +1228,7 @@ def _batt_log(batt):
 
 
 def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None):
-    """전원 카드 — 이벤트가 온 브로커가 이 노드 것일 때만 (경보와 같은 규칙). 경보 쿨다운(last_alert_at)은 보지도 고치지도
+    """전원 카드 — 이벤트가 온 브로커가 이 노드 것일 때만 (경보와 같은 규칙). 경보 쿨다운(alert_at)은 보지도 고치지도
     않는다 — 강제 개방 직후의 단전이 묻히지 않고, 전원 카드 때문에 뒤이은 경보가 묻히지도 않게. _lock 안에서 부른다."""
     if broker != LOCAL_BROKER_NAME:
         record("INFO", device, f"전원 카드({kind})는 다른 노드 담당 — 금고가 그쪽 브로커에 붙어 있음",
