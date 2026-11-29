@@ -828,10 +828,16 @@ void notifyAllOff() {
 //   (깨어날 때마다 쓰면 2초마다 플래시를 쓴다). POWER_LOST·POWER_RESTORED detail 에 «batt_s=<누적 초>» 를 붙이고,
 //   mAh·남은 % 계산과 «바꿔 주세요» 판정은 리스너가 한다 (추정 값을 펌웨어를 다시 올리지 않고 고치려는 것).
 //   새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → # 로 0 으로 돌린다 (배터리가 금고 안에 있어 바꾸는 자리가 곧 금고 앞이다) → BATT_REPLACED.
-const int      V12_PRESENT_MV = 1500;               // 시험 스케치와 같은 문턱
-const int      V12_ABSENT_MV  = 800;
+// 문턱은 2026-11-30 실측으로 다시 잡았다. 전에는 시험 스케치와 같은 1500·800 이었는데, DC 잭을 뽑아도 IO36 이 0 으로
+//   떨어지지 않고 9V 배터리 쪽 전압(다이오드 하나 뺀 값)을 읽어 1519~1549 mV(입력 약 8.4~8.6V)에 머물렀다 → 1500 이상이라
+//   «12V 있음» 으로 남아 끊김을 끝까지 몰랐다(02:20:48~02:21:18 서버 기록). 평소 12V 는 1979~2037 mV.
+//   그 사이에 둔다: 1850 이상 = 있음 · 1750 아래 1초 = 끊김 · 그 사이 = 앞 판정 유지 (에이전트 판단 — 양쪽 여유 약 130~200 mV.
+//   어댑터나 배터리 종류를 바꾸면 «[전원] IO36 … mV» 기록 줄로 다시 볼 것).
+const int      V12_PRESENT_MV = 1850;
+const int      V12_ABSENT_MV  = 1750;
 const float    V12_DIVIDER    = (10.0f + 2.2f) / 2.2f;
 const unsigned long V12_POLL_MS          = 200;
+const int      V12_LOG_NORMAL_MV = 1900;            // 이 값 아래면 «평소 12V 아님» 으로 보고 10초마다 IO36 값을 찍는다 (기록용 — 판정에는 안 씀)
 const unsigned long V12_LOSS_CONFIRM_MS  = 1000;    // 임시값 — 이만큼 계속 없어야 끊김으로 본다 (순간 처짐 거르기)
 // 비상 표시 값 — 임시값 · 보드 시험 안 됨 — 시험 필요 (에이전트 판단, 사용자 2026-11-27 «적절히 임시로»)
 // 확인과 표시를 뗀다 — 2026-11-28 30초 한 가지 → 확인 2초 · 표시 5초 (사용자 «2초확인에 5초마다 알림으로 해 그렇게 하고 너무 늦거나
@@ -977,12 +983,25 @@ void powerLostShutdown(int mv) {
     enterEmergencySleep(mv);
 }
 
-// loop() 에서 부른다 — 12V 가 들어오고 끊기는 것만 기록 (아무 일 없는 주기 출력은 없다)
+// loop() 에서 부른다 — 12V 가 들어오고 끊기는 것과 IO36 값이 움직인 것만 기록 (평소 12V 에서는 주기 출력이 없다)
 void v12Poll() {
     unsigned long now = millis();
     if (now - v12LastPoll < V12_POLL_MS) return;
     v12LastPoll = now;
     int mv = read12mv();
+    // IO36 값 기록 (2026-11-30 — DC 잭을 뽑아도 끊김을 못 알아챈 까닭을 재려고. 사용자 «… 값을 뽑을수 있게 니가 셋팅하고
+    //   내가 일정시간 뽑아봐?»). 아무 일 없을 때는 찍지 않는다: 마지막으로 찍은 값에서 100 mV 넘게 움직였을 때,
+    //   또는 평소 12V(약 2000 mV)보다 낮은 동안 10초마다 한 줄. 1초에 한 줄을 넘지 않는다.
+    static int v12LoggedMv = -1;
+    static unsigned long v12LoggedAt = 0;
+    bool moved = v12LoggedMv < 0 || abs(mv - v12LoggedMv) >= 100;
+    bool lowHeartbeat = mv < V12_LOG_NORMAL_MV && now - v12LoggedAt >= 10000;
+    if ((moved || lowHeartbeat) && now - v12LoggedAt >= 1000) {
+        Serial.printf("[전원] IO36 %d mV(입력 약 %.1fV) · 판정 %s\n", mv, mv * V12_DIVIDER / 1000.0f,
+                      mv >= V12_PRESENT_MV ? "12V 있음" : mv >= V12_ABSENT_MV ? "가운데 — 앞 판정 유지" : "없음 쪽");
+        v12LoggedMv = mv;
+        v12LoggedAt = now;
+    }
     if (mv >= V12_PRESENT_MV) {
         if (!v12Present) {
             v12Present = true;
