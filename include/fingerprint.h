@@ -17,6 +17,7 @@ void fpResetStats();
 void fpPoll();
 void fpOnSafeOpened(const char* reason);
 void fpCountCommand();
+void fpSendSlots();      // 센서 안 지문 번호 목록(FP_SLOTS)을 서버로 — 부팅·서버 요청(FP_SYNC) 때
 bool fpDeleteOne(uint16_t id);
 void fpClearCommand();
 void fpPrintStats();

@@ -1004,6 +1004,10 @@ void processIncomingCommand(const char* jsonStr) {
             Serial.printf("[안내] 원격 재부팅은 잠김일 때만 받습니다 (지금 %s) — 다시 켜지 않았습니다\n", stateCode(currentState));
             publishEvent(stateCode(currentState), "REMOTE_REBOOT_REFUSED");
         }
+    } else if (strcmp(cmd, "FP_SYNC") == 0) {
+        // 서버가 목록을 다시 달라고 함 (서버가 새로 켜졌을 때 등) — 지문·비번 칸 목록만 보낸다. 서버 표(FP_ROW)는 아직 받지 않는다
+        fpSendSlots();
+        pinSendSlots();
     }
 }
 

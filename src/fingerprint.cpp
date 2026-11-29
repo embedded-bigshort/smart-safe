@@ -127,6 +127,7 @@ void fpInit() {
                           before, FP_SECURITY_LEVEL, sr, finger.security_level);
         }
         Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+        fpSendSlots();   // 서버가 «주인 없는 지문» 을 알게 — 브로커에 붙기 전이면 보관했다가 보낸다
     } else {
         fpAvailable = false;
         Serial.println("[FP] 센서 응답 없음 — 지문 기능 끔");
@@ -437,6 +438,40 @@ void fpCountCommand() {
     } else {
         Serial.println("[FP] 등록된 지문 수를 읽지 못했습니다");
     }
+}
+
+// 센서 안 지문 번호 목록을 서버로 — 서버↔금고 지문 메시지의 FP_SLOTS «part=1/1,ver=0,cap=300,n=2,ids=1.2».
+//   서버는 이 목록이 있어야 «주인 없는 지문» 을 보여 주고 사람에 묶는다 (2026-11-29 전에는 금고가 안 보내 목록이 비어 있었다).
+//   금고는 서버가 보내는 표(FP_ROW)를 아직 받지 않으므로 ver=0. 번호는 다시 쓰지 않아 1 ~ next_id-1 만 훑고,
+//   센서가 알린 개수를 다 찾으면 멈춘다. 한 줄에 FP_SLOTS_PER_PART 개씩 나눠 보낸다 (사건 한 건 256바이트 안)
+#define FP_SLOTS_PER_PART 12
+#define FP_SLOTS_SCAN_MAX 64
+void fpSendSlots() {
+    if (!fpAvailable) return;
+    if (finger.getTemplateCount() != FINGERPRINT_OK) {
+        Serial.println("[FP] 등록 수를 못 읽어 지문 목록을 서버에 보내지 않았습니다");
+        return;
+    }
+    uint16_t want = finger.templateCount;
+    uint16_t top = fpNextId > 1 ? fpNextId - 1 : 0;
+    if (top > finger.capacity) top = finger.capacity;
+    uint16_t ids[FP_SLOTS_SCAN_MAX];
+    uint16_t n = 0;
+    for (uint16_t id = 1; id <= top && n < want && n < FP_SLOTS_SCAN_MAX; id++) {
+        if (finger.loadModel(id) == FINGERPRINT_OK) ids[n++] = id;
+    }
+    uint16_t parts = n ? (n + FP_SLOTS_PER_PART - 1) / FP_SLOTS_PER_PART : 1;
+    for (uint16_t k = 0; k < parts; k++) {
+        char detail[120];
+        int len = snprintf(detail, sizeof(detail), "part=%u/%u,ver=0,cap=%u,n=%u,ids=",
+                           (unsigned)(k + 1), (unsigned)parts, (unsigned)finger.capacity, (unsigned)n);
+        for (uint16_t j = k * FP_SLOTS_PER_PART; j < n && j < (k + 1) * FP_SLOTS_PER_PART; j++) {
+            len += snprintf(detail + len, sizeof(detail) - len, "%s%u", j == k * FP_SLOTS_PER_PART ? "" : ".", (unsigned)ids[j]);
+        }
+        publishEvent("FP_SLOTS", detail);
+    }
+    Serial.printf("[FP] 지문 목록을 서버로 보냄 — %u개 (센서가 알린 수 %u%s)\n", (unsigned)n, (unsigned)want,
+                  n < want ? " · 다 못 찾음: 번호가 next_id 위에 있거나 64개를 넘음" : "");
 }
 
 // 관리자 메뉴 2 — 지문 한 개 지우기. 이벤트는 서버↔금고 지문 메시지의 FP_DELETED (원래 비어 있던 번호도 센서가 OK 면 지운 것으로 본다).

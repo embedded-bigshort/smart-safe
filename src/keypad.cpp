@@ -201,6 +201,21 @@ static uint8_t pinUserCount() {
     return n;
 }
 
+// 사용자 비번 칸 목록을 서버로 (PIN_SLOTS «n=2,ids=1.3») — 금고는 칸 번호만 알고, 사람과 묶는 것은 서버 원장이 한다
+//   (사용자 2026-11-29 «비번이나 지문 같은걸 등록하고 등록된 구분하는 번호 를 기반으로 디코 안에서 이거는 누구꺼다 … 설정» → 판단 «그렇게 판단대로 해»).
+//   부팅·추가·지우기·출고 상태·서버 요청(FP_SYNC) 때 보낸다. 0번(로컬 관리자)은 묶지 않으므로 넣지 않는다
+void pinSendSlots() {
+    char detail[48];
+    int len = snprintf(detail, sizeof(detail), "n=%u,ids=", (unsigned)pinUserCount());
+    bool first = true;
+    for (uint8_t i = 1; i < PIN_ACC_MAX && len < (int)sizeof(detail) - 4; i++) {
+        if (!pinAcc[i].used) continue;
+        len += snprintf(detail + len, sizeof(detail) - len, "%s%u", first ? "" : ".", (unsigned)i);
+        first = false;
+    }
+    publishEvent("PIN_SLOTS", detail);
+}
+
 static int pinFreeUserSlot() {
     for (uint8_t i = 1; i < PIN_ACC_MAX; i++) if (!pinAcc[i].used) return i;
     return -1;
@@ -250,6 +265,7 @@ void pinLoad() {
                   pinAcc[0].factory ? "출고 비번 그대로 (바꾸기 전에는 관리자 비번으로 안 열림)" : "바꿈",
                   pinUserCount(), pinCanOpen() ? "" : " — 열 수 있는 비번이 없어 키패드 열기 꺼짐",
                   pinFails, pinLocked ? " · 입력 제한 중(재부팅 전부터)" : "", pinSealed ? " · 봉인 중" : "");
+    pinSendSlots();   // 서버가 «주인 없는 비번» 을 알게 — 브로커에 붙기 전이면 보관했다가 보낸다
 }
 
 void keypadInit() {
@@ -308,6 +324,7 @@ static bool pinSaveNew(uint8_t slot, const char* pin) {
     else snprintf(note, sizeof(note), "PIN SAVED #%u", (unsigned)slot);
     lcdNote(note);
     notifyOk();
+    if (slot > 0) pinSendSlots();
     return true;
 }
 
@@ -402,6 +419,7 @@ void pinClearCommand() {
     Serial.println("[비밀번호] 출고 상태로 되돌림 — 사용자 비번 전부 지움 · 틀린 횟수·제한·봉인 지움");
     pinMakeFactoryAdmin();
     lcdNote("PINS RESET");
+    pinSendSlots();
 }
 
 static void pinSetupSubmit() {
@@ -511,9 +529,13 @@ static void pinSubmit() {
         lcdNote("CHANGE ADMIN PIN");
         notifyFail();
     } else if (who >= 0) {
-        Serial.printf("[키패드] 비밀번호 일치 (%s · 확인 %lu ms)\n", who == 0 ? "관리자" : "사용자 비번", ms);
+        if (who == 0) Serial.printf("[키패드] 비밀번호 일치 (관리자 · 확인 %lu ms)\n", ms);
+        else Serial.printf("[키패드] 비밀번호 일치 (사용자 %d번 · 확인 %lu ms)\n", who, ms);
         lcdNote("PIN OK");
         notifyOk();
+        char det[12];
+        snprintf(det, sizeof(det), "id=%d", who);   // 몇 번 칸인지만 — 누구인지는 서버 원장이 붙인다 (0 = 로컬 관리자)
+        publishEvent("PIN_MATCH", det);             // 열림 전이보다 먼저 — 리스너가 카드에 이름을 붙일 수 있게
         changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED");
         tempPullNow("사용자 비번");   // ⚠ 임시 ③
     } else {
@@ -532,7 +554,7 @@ static void pinSubmit() {
 //   3 = 사용자 비번 추가 (빈 칸에 두 번) · 4 = 사용자 비번 지우기 (번호 + #) · 0 = 관리자 비번 바꾸기 · * = 나가기
 //   5 = 새 9V 배터리로 바꿈 (# 로 확인 → 6-2 의 배터리 누적을 0 으로 · BATT_REPLACED)
 //   어느 단계든 * = 친 숫자 지움, 비었을 때 * = 한 단계 뒤로. 키를 PIN_SETUP_STEP_MS(30초) 안 누르면 닫힌다. 금고가 잠김에서 벗어나도 닫힌다.
-// 메뉴 동작은 시리얼에 남긴다 (비번·숫자는 빼고). 서버 이벤트는 지문 등록·지우기(FP_ENROLLED · FP_DELETED)만 — 비번 계정 이벤트 이름은 아직 서버와 안 정했다.
+// 메뉴 동작은 시리얼에 남긴다 (비번·숫자는 빼고). 서버 이벤트는 지문 등록·지우기(FP_ENROLLED · FP_DELETED)와 비번 칸 목록(PIN_SLOTS)이다.
 static void adminLoginStart() {
     if (pinSealed || pinLocked) {
         Serial.println("[관리자] 키패드 입력 제한·봉인 중이라 관리자 메뉴를 열 수 없습니다");
@@ -649,6 +671,7 @@ static void adminNumberKey(char k, bool digit) {
         pinAccStore((uint8_t)n);
         Serial.printf("[관리자] 사용자 %u번 비번 지움 (남은 사용자 비번 %u개)\n", (unsigned)n, pinUserCount());
         snprintf(note, sizeof(note), "PIN #%u DELETED", (unsigned)n);
+        pinSendSlots();
         notifyOk();
     } else {
         Serial.printf("[관리자] 사용자 %u번 비번이 없습니다\n", (unsigned)n);
