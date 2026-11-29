@@ -11,7 +11,7 @@ const unsigned long WINDOW_TIMEOUT_MS = 15000;    // 열기 유예 15초
 const unsigned long SOLENOID_PULSE_MS = 4000;
 const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
 
-// ⚠ 임시 — 뚜껑 스위치 없이 열던 시절의 길(인증되면 곧바로 솔레노이드 · 잠김 중 풀림을 경보로 안 봄). 사유·경과는 main.cpp lidPoll 위 주석.
+// ⚠ 임시 — 뚜껑 스위치 없이 열던 시절의 길(인증되면 곧바로 솔레노이드 · 잠김 중 풀림을 경보로 안 봄). 사유·경과는 main.cpp lidOnEvent 위 주석.
 //   지금은 false = 계획대로(당겨서 스위치가 풀리면 솔레노이드). 키패드(tempPullNow·# 길게)와 뚜껑 처리가 같이 본다.
 const bool TEMP_LOCK_NO_LID = false;
 // 임시 걸쇠 잠금(main.cpp STATE_OPEN 의 TEMP_LOCK_NO_LID 블록)이 쓰는 값 — 키패드 절 «임시 잠금» 주석에서 함께 옮김
