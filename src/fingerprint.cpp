@@ -37,6 +37,10 @@ Preferences fpStore;                    // NVS 이름공간 "fp" — "next_id" =
 
 bool fpAvailable = false;               // 센서가 응답했는가
 bool fpWaitLift = false;                // 한 번 판정한 손가락이 떨어질 때까지 다시 판정하지 않는다
+// 부팅 직후 센서 위에 이미 무언가(손가락·물체·빛)가 있으면 한 번 떨어질 때까지 판정하지 않는다 — 2026-11-29 보드에서
+//   다시 켤 때마다 1초 안에 불일치 1회가 붙었다(14:01 «1회째» → 14:41 «14회째»). 원격 재부팅을 넣으면서 막는다
+static bool fpBootGuard = true;
+static unsigned long fpBootSeenAt = 0;  // 부팅 뒤 처음 «무언가 있음» 을 본 시각 (0 = 못 봄)
 uint8_t fpFailCount = 0;                // 틀린 횟수 (금고가 열릴 때까지 쌓인다 — NVS "fails")
 bool fpLockedOut = false;               // 5·10회째라 읽기를 멈춘 중
 bool fpSealed = false;                  // 15회째 지문 봉인 — 키패드·디스코드로 열면 풀림 (NVS "sealed")
@@ -333,6 +337,17 @@ void fpPoll() {
         return;
     }
     // 답이 오면 세기를 지우지 않는다 — 창(FP_MISS_WINDOW_MS) 안에서 가끔만 답하는 센서도 끊김으로 잡으려는 것
+    if (fpBootGuard) {                     // 부팅 직후 — «손가락 없음» 을 한 번 볼 때까지 판정하지 않는다 (틀린 횟수에도 안 넣는다)
+        if (p == FINGERPRINT_NOFINGER) {
+            fpBootGuard = false;
+            if (fpBootSeenAt) Serial.printf("[FP] 부팅 때 센서 위에 있던 것이 떨어졌습니다 (%lu ms 동안 판정 안 함) — 이제 읽습니다\n",
+                                            millis() - fpBootSeenAt);
+        } else if (p == FINGERPRINT_OK && fpBootSeenAt == 0) {
+            fpBootSeenAt = millis();
+            Serial.println("[FP] 부팅 때 센서 위에 무언가 있습니다 (손가락·물체·빛) — 떨어질 때까지 판정하지 않고 틀린 횟수에도 넣지 않습니다");
+        }
+        return;
+    }
     if (fpSealed) {                        // 봉인 중 — 판정하지 않고, 손가락을 대면 «봉인» 만 보여 준다 (횟수에도 안 넣는다)
         if (p == FINGERPRINT_NOFINGER) {
             fpWaitLift = false;

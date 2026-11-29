@@ -912,6 +912,11 @@ void v12Poll() {
 // ==========================================
 // 7. 명령 무결성 검증 및 실행 파이프라인
 // ==========================================
+// 원격 재부팅 표시 — RTC 메모리의 이 칸은 펌웨어 재시작(ESP.restart)에는 지워지지 않아, 다시 켠 뒤 «왜 다시 켰나» 를 찍는다
+#define REMOTE_REBOOT_MAGIC 0x52425430UL
+RTC_NOINIT_ATTR uint32_t remoteRebootMark;
+const unsigned long REMOTE_REBOOT_DELAY_MS = 2000;   // 응답 이벤트를 브로커로 보낼 틈 (통신 태스크가 보낸다)
+
 void processIncomingCommand(const char* jsonStr) {
     JsonDocument doc;
     DeserializationError error = deserializeJson(doc, jsonStr);
@@ -983,6 +988,22 @@ void processIncomingCommand(const char* jsonStr) {
     } else if (strcmp(cmd, "STATUS") == 0) {
         // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
         publishEvent(stateCode(currentState), "STATUS_QUERY");
+    } else if (strcmp(cmd, "REBOOT") == 0) {
+        // 원격 재부팅 — 서버는 디스코드 «세부 설정» 의 관리자 버튼에서만 보낸다 (사용자 2026-11-29 «원격 재부팅 이건 디코에도 만들어 넣어야 할듯함»
+        //   → 안 «관리자만 · 잠김일 때만 · 세부 설정 안» 에 «그렇게해»). 잠김일 때만 받는 이유: 다시 켜면 늘 잠김으로 시작해서,
+        //   열린 채 다시 켜면 뚜껑이 열린 채 «잠김» 이 된다 (2026-11-29 열린 채 무선 업로드했을 때 실제로 그랬다)
+        if (currentState == STATE_LOCKED) {
+            publishEvent(stateCode(currentState), "REMOTE_REBOOT");
+            Serial.printf("[명령 집행] 원격 재부팅 — 응답을 보내고 %lu초 뒤 다시 켭니다\n", REMOTE_REBOOT_DELAY_MS / 1000);
+            lcdNote("REBOOTING...", 10000);
+            notifyAllOff();
+            remoteRebootMark = REMOTE_REBOOT_MAGIC;
+            delay(REMOTE_REBOOT_DELAY_MS);   // 금고 태스크만 멈춘다 — 잠김이라 움직일 부품이 없다
+            ESP.restart();
+        } else {
+            Serial.printf("[안내] 원격 재부팅은 잠김일 때만 받습니다 (지금 %s) — 다시 켜지 않았습니다\n", stateCode(currentState));
+            publishEvent(stateCode(currentState), "REMOTE_REBOOT_REFUSED");
+        }
     }
 }
 
@@ -1065,6 +1086,10 @@ void setup() {
                   bootReset == ESP_RST_PANIC     ? "오류로 멈춤(패닉)" :
                   (bootReset == ESP_RST_INT_WDT || bootReset == ESP_RST_TASK_WDT || bootReset == ESP_RST_WDT) ? "워치독" : "그 밖",
                   (int)bootReset);
+    if (bootReset == ESP_RST_SW && remoteRebootMark == REMOTE_REBOOT_MAGIC) {
+        Serial.println("[부팅] 디스코드 원격 재부팅으로 다시 켰습니다 (누른 사람은 서버 기록에)");
+    }
+    remoteRebootMark = 0;
     if (wokeFromEmergency) {
         Serial.printf("\n[전원] 비상 모드에서 %lu번 깨어난 뒤 12V 가 돌아와 정상 부팅합니다 (IO36 %d mV · 깨움 %s · 비상 모드 약 %ld초%s)\n",
                       (unsigned long)emergencyWakes, bootMv, wake == ESP_SLEEP_WAKEUP_EXT0 ? "IO36" : "타이머", sleptS,
