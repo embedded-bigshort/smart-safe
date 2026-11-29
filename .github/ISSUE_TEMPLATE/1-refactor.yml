@@ -6,30 +6,30 @@ body:
   - type: markdown
     attributes:
       value: |
-        칸마다 적힌 설명과 회색 예시 글을 보고 채우면 됩니다. 이미 들어 있는 글은 기본값이라 필요 없으면 지우고, 더할 것만 보태면 됩니다.
+        칸마다 적힌 설명과 회색 예시 글을 보고 채워 주세요. 미리 들어 있는 글은 기본값이니, 필요 없으면 지우고 더할 것만 보태 주세요.
         리팩터링이 무엇이고 어떤 규칙으로 나누는지는 [리팩터링 문서](https://github.com/embedded-bigshort/smart-safe/blob/main/docs/refactoring.md)에 있습니다.
   - type: textarea
     id: summary
     attributes:
       label: 개요
-      description: 무엇을 어디로 옮기거나 정리하는지 한두 문장으로 적습니다.
-      placeholder: 예) main.cpp 에 있는 솔레노이드 코드를 solenoid 모듈로 떼어 줘. 새 기능은 없고 옮기기만 하면 돼.
+      description: 무엇을 어디로 옮기거나 정리하는지 한두 문장으로 적어 주세요.
+      placeholder: 예) main.cpp 에 있는 솔레노이드 코드를 solenoid 모듈로 옮깁니다. 새 기능 없이 옮기기만 합니다.
     validations:
       required: true
   - type: textarea
     id: current
     attributes:
       label: 현재 구조
-      description: 하드웨어(핀·부품)와 코드(파일·함수·변수)가 지금 어떻게 되어 있는지, 그 코드를 누가 부르는지 적습니다.
+      description: 하드웨어(핀·부품)와 코드(파일·함수·변수)가 지금 어떻게 되어 있는지, 그 코드를 어디서 부르는지 적어 주세요.
       placeholder: |
         - 하드웨어: 솔레노이드 게이트 IO33, 걸쇠 신호 OT 는 IO35 (핀은 include/pins.h)
         - 코드: main.cpp «▶ 이슈 #2» 주석 아래 solenoidOn·solenoidOff·otPoll
-        - 부르는 데: 상태 머신(loop), keypad.cpp 의 tempPullNow
+        - 부르는 곳: 상태 머신(loop), keypad.cpp 의 tempPullNow
   - type: textarea
     id: tasks
     attributes:
       label: 작업 내용
-      description: 할 일을 체크박스로 하나씩 적습니다. 맡은 사람이 끝낸 것부터 체크합니다.
+      description: 할 일을 체크박스로 하나씩 적어 주세요. 맡은 사람이 끝낸 것부터 체크합니다.
       value: |
         - [ ]
         - [ ]
@@ -37,17 +37,17 @@ body:
     id: notes
     attributes:
       label: 주의사항
-      description: 지켜야 할 것입니다. 리팩터링에 늘 걸리는 네 줄이 들어 있으니 이 작업에만 해당하는 것을 더 적습니다.
+      description: 지켜야 할 것을 적어 주세요. 리팩터링에 늘 해당하는 네 줄이 들어 있으니, 이 작업에만 해당하는 것을 더 적어 주세요.
       value: |
-        - 동작은 바꾸지 말고 옮기기만. 고칠 게 보이면 고치지 말고 이 이슈에 댓글로 남겨 줘.
-        - 함수로만 만들어(클래스 안 써).
-        - include 순서는 라이브러리 → `pins.h`·`config.h`·`fsm.h` → 모듈 헤더 → 맨 마지막에 `log_serial.h`.
-        - 부품은 금고 태스크(`loop`)에서만 불러야 해.
+        - 동작은 바꾸지 않고 옮기기만 합니다. 고칠 부분이 보이면 직접 고치지 말고 이 이슈에 댓글로 남겨 주세요.
+        - 함수로만 만듭니다(클래스는 쓰지 않습니다).
+        - include 순서는 라이브러리 → `pins.h`·`config.h`·`fsm.h` → 모듈 헤더 → 맨 마지막에 `log_serial.h` 입니다.
+        - 부품은 금고 태스크(`loop`)에서만 부릅니다.
   - type: textarea
     id: done
     attributes:
       label: 완료 조건
-      description: 끝났다고 볼 기준을 체크박스로 적습니다. 보드에서 볼 동작은 «무엇을 하면 무엇이 된다» 로 구체적으로 적습니다.
+      description: 끝났다고 볼 기준을 체크박스로 적어 주세요. 보드에서 볼 동작은 «무엇을 하면 무엇이 된다» 처럼 구체적으로 적어 주세요.
       value: |
         - [ ] 빌드 경고 0, `python3 scripts/doc_check.py` 통과
         - [ ] 보드:
@@ -55,9 +55,9 @@ body:
     id: refs
     attributes:
       label: 참고
-      description: 더 자세히 볼 문서와 코드 자리를 적습니다. 공통으로 읽을 문서는 들어 있습니다.
+      description: 더 자세히 볼 문서와 코드 위치를 적어 주세요. 공통으로 읽을 문서는 들어 있습니다.
       value: |
-        - 코드 자리:
+        - 코드 위치:
 
         **작업 전에 읽어 두면 좋은 문서**
         - [포크 → PR 기여 안내](https://github.com/embedded-bigshort/smart-safe/blob/main/docs/fork-pr-guide.md)

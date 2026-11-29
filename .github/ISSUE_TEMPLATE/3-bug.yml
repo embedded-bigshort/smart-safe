@@ -6,20 +6,20 @@ body:
   - type: markdown
     attributes:
       value: |
-        본 그대로 적어 주면 됩니다. 원인을 짐작해서 쓰지 않아도 괜찮고, 짐작이 있으면 맨 아래 칸에 따로 적습니다.
+        본 그대로 적어 주시면 됩니다. 원인을 짐작해서 쓰지 않아도 괜찮고, 짐작 가는 것이 있으면 맨 아래 칸에 따로 적어 주세요.
   - type: textarea
     id: what
     attributes:
-      label: 무슨 일이 있었나
-      description: 눈으로 본 것을 그대로 적습니다. 언제였는지도 같이 적어 주면 서버 기록에서 찾기 쉽습니다.
-      placeholder: 예) 11-29 01:10 쯤 키패드로 1234# 를 눌렀는데 LCD 가 깜빡이기만 하고 숫자가 안 찍혔어.
+      label: 발생한 현상
+      description: 눈으로 본 것을 그대로 적어 주세요. 언제였는지도 함께 적으면 서버 기록에서 찾기 쉽습니다.
+      placeholder: 예) 11-29 01:10 쯤 키패드로 1234# 를 눌렀는데 LCD 가 깜빡이기만 하고 숫자가 찍히지 않았습니다.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: 다시 일으키는 순서
-      description: 같은 일이 다시 나게 하려면 무엇을 어떤 순서로 하면 되는지 적습니다. 한 번만 났으면 «한 번만 남» 이라고 적습니다.
+      label: 재현 방법
+      description: 같은 현상을 다시 일으키려면 무엇을 어떤 순서로 하면 되는지 적어 주세요. 한 번만 있었으면 «한 번만 발생» 이라고 적어 주세요.
       value: |
         1.
         2.
@@ -27,12 +27,12 @@ body:
   - type: textarea
     id: expected
     attributes:
-      label: 원래 되어야 하는 것
-      placeholder: 예) 숫자를 누를 때마다 LCD 에 * 가 하나씩 늘어야 해.
+      label: 기대한 동작
+      placeholder: 예) 숫자를 누를 때마다 LCD 에 * 가 하나씩 늘어야 합니다.
   - type: dropdown
     id: where
     attributes:
-      label: 어디서 났나
+      label: 발생 위치
       options:
         - 금고 펌웨어 (ESP32 · 부품)
         - 서버 · 리스너 (라즈베리파이 · sscloud)
@@ -44,15 +44,15 @@ body:
     id: version
     attributes:
       label: 펌웨어 판
-      description: 아는 만큼만 적습니다. 커밋 번호(앞 7자리)나 올린 날짜면 됩니다.
-      placeholder: 예) 734de8c · 11-29 아침에 무선으로 올린 판
+      description: 아는 만큼만 적어 주세요. 커밋 번호(앞 7자리)나 올린 날짜면 됩니다.
+      placeholder: 예) 284273e · 11-29 오전에 무선으로 올린 판
   - type: textarea
     id: logs
     attributes:
       label: 기록 · 사진
-      description: 시리얼·서버 기록은 ``` 로 감싸서 붙이고, 사진·영상은 이 칸에 끌어다 놓으면 올라갑니다.
+      description: 시리얼·서버 기록은 ``` 로 감싸서 붙여 주세요. 사진·영상은 이 칸에 끌어다 놓으면 올라갑니다.
   - type: textarea
     id: guess
     attributes:
       label: 짐작 가는 원인 (선택)
-      description: 있으면 적습니다. 비워 둬도 됩니다.
+      description: 있으면 적어 주세요. 비워 두어도 됩니다.

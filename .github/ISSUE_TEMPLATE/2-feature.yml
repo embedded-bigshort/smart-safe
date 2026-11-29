@@ -6,26 +6,26 @@ body:
   - type: markdown
     attributes:
       value: |
-        칸마다 적힌 설명과 회색 예시 글을 보고 채우면 됩니다. 이미 들어 있는 글은 기본값이라 필요 없으면 지우고, 더할 것만 보태면 됩니다.
+        칸마다 적힌 설명과 회색 예시 글을 보고 채워 주세요. 미리 들어 있는 글은 기본값이니, 필요 없으면 지우고 더할 것만 보태 주세요.
   - type: textarea
     id: summary
     attributes:
       label: 개요
-      description: 어떤 기능을 넣거나 바꾸는지 한두 문장으로 적습니다.
-      placeholder: 예) 12V 가 끊겼을 때 LCD 위 줄에 «비상 전원» 을 띄워 줘.
+      description: 어떤 기능을 넣거나 바꾸는지 한두 문장으로 적어 주세요.
+      placeholder: 예) 12V 가 끊겼을 때 LCD 위 줄에 «비상 전원» 을 띄웁니다.
     validations:
       required: true
   - type: textarea
     id: why
     attributes:
-      label: 왜 필요한가
-      description: 지금 무엇이 불편하거나 모자라서 필요한지 적습니다. 사람이 겪은 장면으로 적으면 가장 잘 전해집니다.
-      placeholder: 예) 배터리로 돌고 있는지 금고 앞에서 알 길이 없어.
+      label: 필요한 이유
+      description: 지금 무엇이 불편하거나 모자라서 필요한지 적어 주세요. 실제로 겪은 장면으로 적으면 가장 잘 전해집니다.
+      placeholder: 예) 금고 앞에서는 배터리로 돌고 있는지 알 수 없습니다.
   - type: textarea
     id: current
     attributes:
       label: 현재 구조
-      description: 관련된 하드웨어(핀·부품)와 코드(파일·함수·변수)가 지금 어떻게 되어 있는지 적습니다. 모르면 비워 두고 관리자가 채워도 됩니다.
+      description: 관련된 하드웨어(핀·부품)와 코드(파일·함수·변수)가 지금 어떻게 되어 있는지 적어 주세요. 모르면 비워 두어도 됩니다.
       placeholder: |
         - 하드웨어: 12V 감지 IO36 (핀은 include/pins.h)
         - 코드: main.cpp «6-2. 12V 감지» 절, LCD 는 src/lcd.cpp
@@ -33,7 +33,7 @@ body:
     id: tasks
     attributes:
       label: 작업 내용
-      description: 할 일을 체크박스로 하나씩 적습니다.
+      description: 할 일을 체크박스로 하나씩 적어 주세요.
       value: |
         - [ ]
         - [ ]
@@ -41,16 +41,16 @@ body:
     id: notes
     attributes:
       label: 주의사항
-      description: 지켜야 할 것입니다. 늘 걸리는 세 줄이 들어 있으니 이 작업에만 해당하는 것을 더 적습니다.
+      description: 지켜야 할 것을 적어 주세요. 늘 해당하는 세 줄이 들어 있으니, 이 작업에만 해당하는 것을 더 적어 주세요.
       value: |
-        - 함수로만 만들어(클래스 안 써). include 순서는 라이브러리 → `pins.h`·`config.h`·`fsm.h` → 모듈 헤더 → 맨 마지막에 `log_serial.h`.
-        - 부품은 금고 태스크(`loop`)에서만 불러야 해.
-        - 비밀값(비밀번호·키·토큰)은 소스에 넣지 말고 `.env` 에만.
+        - 함수로만 만듭니다(클래스는 쓰지 않습니다). include 순서는 라이브러리 → `pins.h`·`config.h`·`fsm.h` → 모듈 헤더 → 맨 마지막에 `log_serial.h` 입니다.
+        - 부품은 금고 태스크(`loop`)에서만 부릅니다.
+        - 비밀값(비밀번호·키·토큰)은 소스에 넣지 않고 `.env` 에만 둡니다.
   - type: textarea
     id: done
     attributes:
       label: 완료 조건
-      description: 끝났다고 볼 기준을 체크박스로 적습니다. 보드에서 볼 동작은 «무엇을 하면 무엇이 된다» 로 구체적으로 적습니다.
+      description: 끝났다고 볼 기준을 체크박스로 적어 주세요. 보드에서 볼 동작은 «무엇을 하면 무엇이 된다» 처럼 구체적으로 적어 주세요.
       value: |
         - [ ] 빌드 경고 0, `python3 scripts/doc_check.py` 통과
         - [ ] 보드:
@@ -58,9 +58,9 @@ body:
     id: refs
     attributes:
       label: 참고
-      description: 더 자세히 볼 문서와 코드 자리를 적습니다. 공통으로 읽을 문서는 들어 있습니다.
+      description: 더 자세히 볼 문서와 코드 위치를 적어 주세요. 공통으로 읽을 문서는 들어 있습니다.
       value: |
-        - 코드 자리:
+        - 코드 위치:
 
         **작업 전에 읽어 두면 좋은 문서**
         - [포크 → PR 기여 안내](https://github.com/embedded-bigshort/smart-safe/blob/main/docs/fork-pr-guide.md)
