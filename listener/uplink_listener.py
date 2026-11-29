@@ -719,9 +719,11 @@ def _panel_event(d, prev, state, detail):
         return
     if detail == "REMOTE_REBOOT_REFUSED":    # 잠김이 아니라 금고가 거절 — 누른 사람에게만 서버가 알린다, 채널 카드는 그대로
         return
-    # ⚠ 임시 — 솔레노이드 강제 작동: 금고는 지금 상태 그대로 «받았다» 를 먼저 보내고(state == prev → 기록 카드 한 장),
+    # ⚠ 임시 — 솔레노이드 강제 작동: 금고는 지금 상태 그대로 «받았다» 를 먼저 보내고(→ 기록 카드 한 장),
     #   잠김이었으면 같은 detail 로 열림 대기가 된다(아래 OPENING_WINDOW → 열림 카드). 거절은 재부팅 거절처럼 채널에 안 올린다.
-    if detail == "REMOTE_FORCE_PULL" and state == prev:
+    #   «받았다» 를 prev 로만 가리면 안 된다 — 리스너를 다시 켠 뒤 첫 사건은 prev 를 몰라(None) 잠김 기록으로 잘못 갔다
+    #   (2026-11-30 00:31 첫 실물 시험). 상태가 LOCKED 면 늘 «받았다» 이고, 열림 대기로 «바뀜» 은 prev 가 LOCKED 일 때뿐이다.
+    if detail == "REMOTE_FORCE_PULL" and (state == "LOCKED" or prev != "LOCKED"):
         PANEL.submit("솔레노이드 강제 작동", _flow_force_pull, now, _control_args(d))
         return
     if detail == "REMOTE_FORCE_PULL_REFUSED":
