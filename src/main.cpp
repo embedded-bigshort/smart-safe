@@ -1766,6 +1766,11 @@ void initMqtt() {
     //   00:47:44 1순위(라즈베리파이)가 끊긴 뒤 2순위에 다시 붙은 것이 00:48:05 — 끊김을 알아챈 때와 다시 붙은 때가 같은 가동 1282초라
     //   21초는 거의 다 «알아채는 시간» 이었다(실측). 5초는 핫스팟·Cloudflare 지연에 헛끊김 여지가 있어 10초 (에이전트 판단).
     mqtt_cfg.keepalive = 10;
+    // MQTT 태스크 우선순위 5(기본) → 1 (2026-11-30, 사용자 «뭐 고쳐야 하면 고쳐»).
+    //   다시 붙을 때 TLS 핸드셰이크를 하는 동안 이 태스크(코어 지정 없음 — sdkconfig CONFIG_MQTT_TASK_CORE_SELECTION_ENABLED 꺼짐)가
+    //   코어 1 의 금고 태스크(우선순위 1)를 밀어내 한 바퀴가 1.0~4.4초 걸렸다(디버그 모드 실측 — 그동안 키패드·뚜껑·지문 감시가 멈춤).
+    //   금고 태스크·통신 태스크와 같은 1 로 두면 같은 코어에서 1ms 마다 번갈아 돈다. 0(IDLE 과 같음)은 쓰지 않는다 (에이전트 판단).
+    mqtt_cfg.task_prio = 1;
     mqtt_cfg.lwt_topic = TOPIC_STATUS;
     mqtt_cfg.lwt_msg = s_lwt_msg;
     mqtt_cfg.lwt_qos = 1;
