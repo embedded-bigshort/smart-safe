@@ -74,7 +74,7 @@ PlatformIO Core 는 확장이 알아서 깝니다. 따로 설치하지 않습니
 default_envs = esp32dev
 
 [env]
-platform = espressif32
+platform = espressif32 @ 7.0.0
 board = esp32dev
 framework = arduino
 monitor_speed = 115200
@@ -98,7 +98,8 @@ upload_port = ss-esp32.local
 | `default_envs = esp32dev` | 환경을 안 고르면 USB 환경으로 빌드한다 |
 | `[env]` | 아래 두 환경이 공통으로 물려받는 설정 |
 | `extra_scripts = pre:scripts/load_firmware_secrets.py` | 빌드할 때 `src/.env` 의 비밀값(금고 브로커 비밀번호·서명 마스터 키·OTA 비밀번호)을 펌웨어에 넣는다. `src/.env` 는 저장소에 안 올라가니 [`src/.env.example`](../src/.env.example) 을 복사해 관리자에게 받은 값을 채운다. **없어도 빌드·USB 업로드·시리얼 흉내 명령은 되지만, 서버 접속과 무선 업로드는 안 된다** |
-| `platform`·`board`·`framework` | ESP32 DevKit 을 아두이노 프레임워크로 빌드한다 |
+| `platform = espressif32 @ 7.0.0` | ESP32 플랫폼 판을 7.0.0(아두이노 코어 2.0.17)에 묶는다. 판을 안 적으면 PlatformIO 를 새로 설치한 PC 가 그날의 최신 판을 받는데, 8.0.0 부터는 아두이노 코어 3 이상이라 이 코드가 빌드되지 않는다. **판을 올리려면 코드를 먼저 옮긴다** |
+| `board`·`framework` | ESP32 DevKit 을 아두이노 프레임워크로 빌드한다 |
 | `monitor_speed = 115200` | 시리얼 속도. `main.cpp` 의 `Serial.begin(115200)` 과 같아야 글자가 안 깨진다 |
 | `lib_deps` | 밖에서 받는 라이브러리. `@ ^7.0.0` 은 «7.x 안에서 최신» |
 | `[env:esp32dev]` | **USB 케이블**로 구울 때 쓰는 환경 |

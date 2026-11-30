@@ -35,7 +35,7 @@ PlatformIO 설정을 **USB 케이블로 올리는 환경**과 **무선(OTA)으�
 ```ini
 ; 기본 공통 환경
 [env]
-platform = espressif32
+platform = espressif32 @ 7.0.0
 board = esp32dev
 framework = arduino
 monitor_speed = 115200
