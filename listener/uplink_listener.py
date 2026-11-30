@@ -686,9 +686,16 @@ def _flow_record(title, detail, color, control):
     PANEL.show_control(*control)
 
 
+# 관리자 기능(원격 재부팅 · 솔레노이드 강제 작동 · 디버그 모드)은 채널에 기록 카드를 올리지 않는다 — 결과는 단추를 누른 서버가
+#   누른 사람에게만 보인다(sspi_server._after_command). 리스너는 누른 사람을 읽어(ACTOR 는 한 번 읽으면 지워진다) 기록 줄만 남긴다.
+#   (2026-11-30 사용자 «관리자 기능은 나에게만 표시로 알림 뜨게도 하면 좋을것 같아»)
+def _admin_note(title, who_line):
+    record("INFO", "-", f"관리자 기능 {title} · {who_line} — 채널 카드 안 올림 (누른 사람에게만 서버가 알림)")
+
+
 def _flow_reboot(now, control):
-    """«🔁 원격 재부팅» / «@누른 사람 · 시각» — 디스코드 세부 설정의 관리자 버튼으로 다시 켰을 때."""
-    PANEL.post_record("🔁 원격 재부팅", _who_line(now, "REBOOT"), dp.GRAY)
+    """원격 재부팅 — 디스코드 세부 설정의 관리자 버튼으로 다시 켰을 때. 채널 카드 없이 기록 줄만."""
+    _admin_note("🔁 원격 재부팅", _who_line(now, "REBOOT"))
     PANEL.show_control(*control)
 
 
@@ -699,17 +706,16 @@ _force_pull_by = {"who": None, "at": 0.0}
 
 
 def _flow_force_pull(now, control):
-    """«⚡ 솔레노이드 강제 작동» / «@누른 사람 · 시각» — 재부팅 기록 카드와 같은 꼴."""
+    """솔레노이드 강제 작동을 금고가 받았을 때 — 채널 카드 없이 기록 줄만. 누른 사람은 뒤따르는 열림 카드의 «연 사람» 에 쓴다."""
     who = _actor_who("FORCE_PULL", ACTOR_WAIT_SEC) or "알 수 없음"
     _force_pull_by.update(who=who, at=now)
-    PANEL.post_record("⚡ 솔레노이드 강제 작동", f"{who} · {dp.ts_short(now)}", dp.GRAY)
+    _admin_note("⚡ 솔레노이드 강제 작동", f"{who} · {dp.ts_short(now)}")
     PANEL.show_control(*control)
 
 
 def _flow_debug(on, now, control):
-    """«🧪 디버그 모드 켬/끔» / «@누른 사람 · 시각» — 세부 설정의 단추나 서버 명령줄(server.py --debug)로 바꿨을 때 (재부팅 기록 카드와 같은 꼴)."""
-    PANEL.post_record("🧪 디버그 모드 켬" if on else "🧪 디버그 모드 끔",
-                      _who_line(now, "DEBUG_ON" if on else "DEBUG_OFF"), dp.GRAY)
+    """디버그 모드를 켜고 껐을 때(세부 설정 단추 · 서버 명령줄 server.py --debug) — 채널 카드 없이 기록 줄만."""
+    _admin_note("🧪 디버그 모드 켬" if on else "🧪 디버그 모드 끔", _who_line(now, "DEBUG_ON" if on else "DEBUG_OFF"))
     PANEL.show_control(*control)
 
 

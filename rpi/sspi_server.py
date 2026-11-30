@@ -565,7 +565,7 @@ def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
         log(f"[인터랙션 결과] action=FORCE_PULL {result} broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
             f"디스코드={st}" + (f" 이유={err}" if err else ""))
         return
-    if row and mode == "debug":   # 🧪 디버그 모드 — 누른 사람에게만 결과 한 줄 (채널에는 리스너가 기록 카드)
+    if row and mode == "debug":   # 🧪 디버그 모드 — 누른 사람에게만 결과 한 줄 (관리자 기능이라 채널 카드는 없음 — 리스너는 기록 줄만)
         on = row.get("detail") == "REMOTE_DEBUG_ON"
         text = ("🧪 디버그 모드를 켰어요. 금고 값이 2초마다 서버 기록에 쌓여요. 다 보면 끄기를 눌러 주세요." if on
                 else "🧪 디버그 모드를 껐어요.")
