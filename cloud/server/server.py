@@ -149,9 +149,11 @@ def _dual_publish_remote(topic, payload_str, retain=False):
         if not info.is_published():
             raise TimeoutError("PUBACK 없음")
         log(f"[이중 발행] 성공 → {REMOTE_WSS_HOST} topic={topic} mid={mid} 걸린시간={time.time() - started:.2f}s")
+        return True
     except Exception as e:
         log(f"[이중 발행] 실패 → {REMOTE_WSS_HOST} topic={topic} mid={mid} "
             f"이유={type(e).__name__}: {e} 걸린시간={time.time() - started:.2f}s")
+        return False
     finally:
         try:
             client.disconnect()
@@ -2084,6 +2086,129 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
         # 요청 한 줄 (journald 에 바로 남게 flush)
         log(" - ".join(str(a) for a in args[:3]))
 
+# ---------------------------------------------------------------------------
+# 1순위로 되돌리기 (MQTT_FAILBACK) — 두 서버 코드는 같고, 보내는 것은 1순위 노드(FAILBACK_PRIMARY)뿐이다
+# ---------------------------------------------------------------------------
+# 금고는 wss://safe.hwaserbit.kr/mqtt 하나로 붙고, 워커는 접속을 맺는 순간에만 1순위·2순위를 고른다. 한 번 2순위에 붙은 연결은 끊기기
+# 전까지 2순위에 남아, 1순위가 살아나도 돌아오지 않았다(2026-11-30 16:30 «🔁 복귀 · 서버» 카드 밑 패널이 «연결됨 · 클라우드»).
+# 1순위 서버는 같은 노드 리스너의 기록(LISTENER_EVENT_LOG — 패널의 «연결됨 · ○○» 과 같은 근거: 실시간 ONLINE·사건이 온 브로커)을 따라가다,
+# 금고가 2순위 브로커에 FAILBACK_AFTER_SEC 넘게 있고 잠김이면 그 브로커로 서명된 MQTT_FAILBACK 을 한 번 보낸다. 금고는 «받았다» 를 보내고
+# 연결을 끊었다 다시 붙는다(펌웨어 processIncomingCommand) → 워커가 1순위로 넘긴다. 다시 붙는 동안 금고 태스크가 1~4초 멈출 수 있어
+# 잠김일 때만 보낸다. 보낸 뒤 FAILBACK_GAP_SEC 동안은 다시 안 보낸다 (값은 에이전트 판단 — 사용자가 뒤집을 수 있음).
+# 기록: 보냄(왜 · 값) · 결과(옮겨 붙음 / 그대로) · 안 보내는 이유가 바뀔 때 한 줄 (같은 이유는 되풀이하지 않는다).
+FAILBACK_PRIMARY = "sspi"          # 되돌림을 보내는 노드 (NODE_LABEL)
+FAILBACK_AFTER_SEC = 60            # 2순위에 이만큼 이어서 있으면 보낸다
+FAILBACK_GAP_SEC = 600             # 보낸 뒤 다시 보내지 않는 시간
+FAILBACK_RESULT_SEC = 60           # 보낸 뒤 이 안에 1순위로 안 오면 «그대로» 한 줄
+FAILBACK_CHECK_SEC = 5             # 리스너 기록을 다시 보는 간격
+FAILBACK_SEED_BYTES = 256 * 1024   # 시작할 때 리스너 기록 끝에서 읽는 양 (지금 금고가 어디 있는지 알려고)
+_failback = {"where": None, "where_since": 0.0, "state": None, "sent_at": 0.0, "nonce": None, "result_logged": True,
+             "why": None}
+
+
+def _row_epoch(row, default):
+    try:
+        return datetime.fromisoformat(str(row.get("time"))).timestamp()
+    except (TypeError, ValueError):
+        return default
+
+
+def _failback_row(row, now):
+    """리스너 기록 한 줄 → 금고가 지금 붙은 브로커·상태. 시작 값(retained)과 옛 브로커의 늦은 OFFLINE 은 안 본다."""
+    if row.get("device") != DEFAULT_TARGET_DSN:
+        return
+    fb = _failback
+    if row.get("state") in STATE_KO:
+        fb["state"] = row["state"]
+    detail = row.get("detail")
+    if detail in ("REMOTE_MQTT_FAILBACK", "REMOTE_MQTT_FAILBACK_REFUSED"):
+        log(f"[되돌림] 금고 응답 {detail} 상태={row.get('state')} broker={row.get('broker')} (보낸 nonce={fb['nonce']})")
+    broker = row.get("broker")
+    if not broker or row.get("retained") in (True, "True", "true"):
+        return
+    msg = str(row.get("message", ""))
+    if msg.startswith("옛 브로커의 늦은 OFFLINE"):
+        return
+    where = None if msg.startswith("OFFLINE 수신") else broker
+    if where != fb["where"]:
+        fb["where"], fb["where_since"] = where, _row_epoch(row, now)
+
+
+def _failback_decide(now, local_ok):
+    """보낼지 정한다 — 보냈으면 True. local_ok = 이 노드 브로커에 붙어 있음(금고가 옮겨 올 자리가 살아 있음)."""
+    fb = _failback
+    where, state = fb["where"], fb["state"]
+    if fb["sent_at"] and not fb["result_logged"]:
+        if where == FAILBACK_PRIMARY:
+            log(f"[되돌림] 결과 — 금고가 1순위로 옮겨 붙음 ({now - fb['sent_at']:.0f}초 만에 · nonce={fb['nonce']})")
+            fb["result_logged"] = True
+        elif now - fb["sent_at"] >= FAILBACK_RESULT_SEC:
+            log(f"[되돌림] 결과 — {FAILBACK_RESULT_SEC}초가 지나도 그대로 {where or '연결 없음'} (상태 {state} · nonce={fb['nonce']}) "
+                f"— {FAILBACK_GAP_SEC // 60}분 안에는 다시 안 보냄")
+            fb["result_logged"] = True
+    stay = now - fb["where_since"] if fb["where_since"] else 0
+    # 안 보내는 이유 = (이유 열쇠, 기록할 글) — 같은 열쇠면 다시 적지 않는다 (글 속 초는 매번 바뀌므로 열쇠로 가른다)
+    if where is None or where == FAILBACK_PRIMARY:
+        why = None                                   # 1순위에 있거나 연결 없음 — 할 일 없음 (기록 안 함)
+    elif stay < FAILBACK_AFTER_SEC:
+        why = None                                   # 막 옮겨 갔다 — 기다리는 중 (기록 안 함)
+    elif state != "LOCKED":
+        why = (f"state:{state}", f"금고 상태 {state} — 잠김일 때만 (2순위 {stay:.0f}초째)")
+    elif fb["sent_at"] and now - fb["sent_at"] < FAILBACK_GAP_SEC:
+        why = ("gap", None)                          # 보낸 뒤 기다림 — 보냄·결과 줄로 충분하다 (기록 안 함)
+    elif not local_ok:
+        why = ("local", "이 노드 브로커에 안 붙어 있음 — 금고가 옮겨 올 자리가 없음")
+    else:
+        payload = create_signed_payload("MQTT_FAILBACK", "failback", dict(PAYLOAD_EXTRA_BASE), *_target_of(None))
+        fb["sent_at"], fb["nonce"], fb["result_logged"], fb["why"] = now, payload["nonce"], False, None
+        ok = _dual_publish_remote(TOPIC_CMD, json.dumps(payload))
+        log(f"[되돌림] 보냄 — 금고가 2순위({where})에 {stay:.0f}초째 · 상태 {state} · 기준 {FAILBACK_AFTER_SEC}초 · "
+            f"그 브로커로 발행={ok} nonce={payload['nonce']}")
+        return True
+    key = why[0] if why else None
+    if why and why[1] and key != fb["why"]:
+        log(f"[되돌림] 안 보냄 — 금고가 2순위({where})에 있지만 {why[1]}")
+    fb["why"] = key
+    return False
+
+
+def _failback_watch():
+    """1순위 노드에서만 — 리스너 기록을 따라가며 _failback_decide 를 부른다 (데몬 스레드)."""
+    if NODE_LABEL != FAILBACK_PRIMARY:
+        return
+    try:
+        offset = max(0, os.path.getsize(LISTENER_EVENT_LOG) - FAILBACK_SEED_BYTES)
+    except OSError:
+        offset = 0
+    seeded = False
+    log(f"[되돌림] 지켜보기 시작 — 리스너 기록 {LISTENER_EVENT_LOG} · 2순위 {FAILBACK_AFTER_SEC}초 · 잠김일 때 · "
+        f"다시 보내기 {FAILBACK_GAP_SEC}초 뒤")
+    while True:
+        now = time.time()
+        try:
+            if os.path.getsize(LISTENER_EVENT_LOG) < offset:   # 회전됨 — 새 파일 처음부터
+                offset = 0
+            with open(LISTENER_EVENT_LOG, "rb") as f:
+                f.seek(offset)
+                data = f.read()
+            cut = data.rfind(b"\n") + 1
+            for line in data[:cut].splitlines():
+                try:
+                    _failback_row(json.loads(line), now)
+                except ValueError:
+                    continue
+            offset += cut
+        except OSError:
+            pass
+        if not seeded:
+            seeded = True
+            fb = _failback
+            log(f"[되돌림] 시작 값 — 금고 {fb['where'] or '모름'} · 상태 {fb['state'] or '모름'}")
+        client = _backend.get("client")
+        _failback_decide(now, bool(client and client.is_connected()))
+        time.sleep(FAILBACK_CHECK_SEC)
+
+
 def cli_debug(on):
     """명령줄 창구 — «python server.py --debug on|off» : 디버그 모드 명령을 서명해 보내고 금고 응답을 기다려 한 줄 JSON 으로 찍는다.
     디스코드 «🧪 디버그 모드» 단추와 같은 길(같은 명령·같은 응답 확인)이다. 컨테이너 안에서 돌린다 (서명키·브로커 계정이 거기 있다).
@@ -2113,6 +2238,7 @@ if __name__ == '__main__':
     log("디스코드 인터랙션 " + (f"닫힘 — {closed}" if closed else
         f"열림 (관리자 = 디스코드 관리자 권한, 금고 사용자 = «{DISCORD_USER_ROLE_NAME}» 역할, 허용 채널 {len(DISCORD_ALLOWED_CHANNEL_IDS)}개, 응답 확인 기록 {LISTENER_EVENT_LOG})"))
     start_backend_watch()      # 알림 설정·사용자 원장·금고 지문 표 맞추기 — 디스코드가 닫혀 있어도 금고 표는 맞춘다
+    threading.Thread(target=_failback_watch, name="failback", daemon=True).start()   # 1순위 노드만 실제로 돈다
     if not closed:
         start_role_watch()
     server.serve_forever()

@@ -10,6 +10,8 @@
      → 그 채널에서 누른 명령이 이 금고로 가는지 · «🌐 웹 관리 코드» 단추(관리자만 · 범위 · 연결된 금고 앞으로). paho-mqtt 가 없으면 2부는 건너뛴다(서버 requirements.txt).
   3부 두 서버의 «⚙️ 세부 설정 → 🧪 디버그 모드» 켜기·끄기 단추(디스코드 서명·역할은 가짜로 통과시킴)와 명령줄 «server.py --debug on|off»:
      자리(강제 작동 바로 밑) · 관리자만 · 서명된 DEBUG_ON·DEBUG_OFF 를 기본 금고 앞으로 · 금고 응답이면 누른 사람에게만 결과 · 명령줄 종료 코드.
+  4부 두 서버의 «1순위로 되돌리기»(MQTT_FAILBACK): 1순위 노드만 지켜봄 · 리스너 기록 줄로 금고 자리·상태 · 2순위 60초 넘고 잠김이면
+     그 브로커로 서명된 명령 한 번 · 10분 안에는 다시 안 보냄 · 결과 한 줄 · 안 보내는 이유는 바뀔 때만 · retained·늦은 OFFLINE 무시.
 
   python3 scripts/safe_link_test.py
 """
@@ -312,11 +314,82 @@ def part3(rel):
     check("명령줄 — 응답 없으면 종료 코드 1", srv.cli_debug(False) == 1)
 
 
+def part4(rel):
+    print(f"4부 — 1순위로 되돌리기 ({rel})")
+    try:
+        srv = load_server(rel)
+    except ModuleNotFoundError as e:
+        print(f"  … 건너뜀 — {e.name} 가 없다 (pip install -r cloud/server/requirements.txt)")
+        return
+    logs, sent = [], []
+    srv.log = lambda msg: logs.append(msg)
+    srv._dual_publish_remote = lambda topic, text, retain=False: sent.append((topic, text)) or True
+    srv.DEFAULT_TARGET_MAC, srv.DEFAULT_TARGET_DSN = MAC, DSN
+    if srv.NODE_LABEL != srv.FAILBACK_PRIMARY:
+        t0 = srv.time.monotonic()
+        srv._failback_watch()
+        check("2순위 노드는 지켜보지 않고 바로 끝남", srv.time.monotonic() - t0 < 1 and not logs and not sent, logs)
+        return
+    import datetime as _dt
+    T = 1_800_000_000.0
+
+    def row(at, **kw):
+        kw.setdefault("device", DSN)
+        kw["time"] = _dt.datetime.fromtimestamp(T + at, _dt.timezone(_dt.timedelta(hours=9))).isoformat(timespec="seconds")
+        srv._failback_row(kw, T + at)
+
+    def reset():
+        srv._failback.update(where=None, where_since=0.0, state=None, sent_at=0.0, nonce=None, result_logged=True, why=None)
+        logs.clear()
+        sent.clear()
+
+    reset()
+    row(0, message="ONLINE", broker="sscloud")
+    row(1, message="상태 LOCKED", state="LOCKED", broker="sscloud", detail="RECONNECT_SYNC")
+    check("2순위 30초째는 안 보냄", not srv._failback_decide(T + 30, True) and not sent)
+    check("2순위 61초 · 잠김 → 보냄", srv._failback_decide(T + 61, True) and len(sent) == 1, logs)
+    pl = json.loads(sent[0][1]) if sent else {}
+    check("서명된 MQTT_FAILBACK 을 기본 금고 앞으로 · 명령 토픽", sent and sent[0][0] == srv.TOPIC_CMD and pl.get("cmd") == "MQTT_FAILBACK"
+          and pl.get("device") == DSN and device_sig_ok(pl), pl)
+    check("보낸 줄에 왜(머문 초·상태·기준)", any("[되돌림] 보냄" in m and "61초째" in m and "LOCKED" in m for m in logs), logs)
+    check("10분 안에는 다시 안 보냄", not srv._failback_decide(T + 90, True) and len(sent) == 1)
+    srv._failback_decide(T + 125, True)
+    check("60초 뒤에도 그대로면 결과 한 줄", sum("그대로 sscloud" in m for m in logs) == 1, logs)
+    check("10분 지나면 다시 보냄", srv._failback_decide(T + 61 + 601, True) and len(sent) == 2)
+    row(61 + 605, message="ONLINE", broker="sspi")
+    srv._failback_decide(T + 61 + 606, True)
+    check("1순위로 옮겨 붙으면 결과 한 줄", any("1순위로 옮겨 붙음" in m for m in logs), logs)
+
+    reset()
+    row(0, message="ONLINE", broker="sscloud")
+    row(1, message="상태 OPEN", state="OPEN", broker="sscloud", detail="SOLENOID_CUTOFF")
+    srv._failback_decide(T + 70, True)
+    srv._failback_decide(T + 75, True)
+    check("잠김 아니면 안 보냄 · 이유는 한 번만", not sent and sum("금고 상태 OPEN" in m for m in logs) == 1, logs)
+    row(80, message="상태 LOCKED", state="LOCKED", broker="sscloud", detail="CLOSED_CONFIRMED")
+    srv._failback_decide(T + 81, False)
+    check("이 노드 브로커가 안 붙어 있으면 안 보냄", not sent and any("옮겨 올 자리가 없음" in m for m in logs), logs)
+    check("잠기고 이 노드가 붙으면 보냄", srv._failback_decide(T + 82, True) and len(sent) == 1)
+
+    reset()
+    row(0, message="ONLINE", broker="sscloud")
+    row(1, message="상태 LOCKED", state="LOCKED", broker="sscloud")
+    row(2, message="시작 값(retained) ONLINE", broker="sspi", retained=True)
+    row(3, message="옛 브로커의 늦은 OFFLINE — 무시", broker="sspi")
+    check("retained·늦은 OFFLINE 은 자리를 안 바꿈", srv._failback["where"] == "sscloud")
+    row(4, message="OFFLINE 수신 — 60초 동안 다시 붙는지 지켜봄", broker="sscloud")
+    check("OFFLINE 이면 연결 없음 → 안 보냄", srv._failback["where"] is None and not srv._failback_decide(T + 200, True) and not sent)
+    row(5, message="상태 LOCKED", state="LOCKED", broker="sscloud", device="SSPI-SAFE-OTHER1")
+    check("다른 금고 줄은 안 봄", srv._failback["where"] is None)
+
+
 if __name__ == "__main__":
     part1()
     for rel in ("rpi/sspi_server.py", "cloud/server/server.py"):
         part2(rel)
     for rel in ("rpi/sspi_server.py", "cloud/server/server.py"):
         part3(rel)
+    for rel in ("rpi/sspi_server.py", "cloud/server/server.py"):
+        part4(rel)
     print(f"\n{'통과' if not fails else '실패'}: 틀린 것 {len(fails)}개" + (f" — {fails}" if fails else ""))
     sys.exit(1 if fails else 0)

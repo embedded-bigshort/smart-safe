@@ -14,6 +14,7 @@
   6 라즈베리파이만 죽고 금고는 클라우드로 옮김   : 끊김 0, 전환 카드 sscloud 1
   7 라즈베리파이의 브로커만 죽음 (금고 못 붙음)  : sspi 가 스스로 끊김 1
   8 전원 끊김(POWER_LOST) 알림 뒤 끊김           : 끊김 0
+  9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK): 끊김 0, «받음» 사건으로는 카드 0, sspi 전환 카드 1, 패널 = 라즈베리파이
 """
 import importlib.util
 import json
@@ -57,6 +58,9 @@ class FakePanel:
 
     def count(self, label):
         return sum(1 for c in self.calls if c == label)
+
+    def refresh_control(self, *args, **kwargs):   # 상태 확인·재접속 동기화가 넘기는 함수 (submit 이 부르지 않으므로 이름만)
+        pass
 
 
 class Bus:
@@ -304,13 +308,37 @@ def t8():
     return [("sspi 끊김", alerts(bus, "sspi"), 0), ("sscloud 끊김", alerts(bus, "sscloud"), 0)]
 
 
+def t9():
+    bus, peer = world()
+    node_dies(bus, "sspi", peer)                       # 라즈베리파이가 죽어 금고가 2순위로 옮김
+    run(bus, 20, dead=("sspi",))
+    bus.safe("sscloud", "ONLINE")
+    run(bus, 100, dead=("sspi",))
+    node_restarts(bus, "sspi", peer)                   # 1순위가 살아남 — 금고는 그대로 2순위 (워커는 접속 때만 고른다)
+    run(bus, 70)
+    before = {n: len(m.PANEL.calls) for n, m in bus.nodes.items()}
+    bus.safe_event("sscloud", "LOCKED", "REMOTE_MQTT_FAILBACK")   # 1순위 서버가 보낸 되돌리기를 금고가 받음
+    run(bus, 2)
+    ack_cards = sum(len(m.PANEL.calls) - before[n] for n, m in bus.nodes.items())
+    bus.safe("sscloud", "OFFLINE")                     # 금고가 연결을 끊음 — 2순위 브로커의 유언
+    run(bus, 3)
+    bus.safe("sspi", "ONLINE")                         # 다시 붙음 — 워커가 1순위로
+    bus.safe_event("sspi", "LOCKED", "RECONNECT_SYNC")
+    run(bus, 100)
+    d = bus.nodes["sspi"]._dev(DSN)
+    return [("끊김 합계", alerts(bus, "sspi") + alerts(bus, "sscloud"), 0), ("«받음» 사건으로 생긴 카드", ack_cards, 0),
+            ("sspi 전환 카드", bus.nodes["sspi"].PANEL.count("브로커 전환"), 1),
+            ("패널 연결 줄 = 라즈베리파이", int("라즈베리파이" in bus.nodes["sspi"]._conn_line(d)), 1)]
+
+
 def main():
     import io
     import contextlib
     cases = [("1 금고만 끊김 → 라즈베리파이로 돌아옴", t1), ("2 금고만 끊김 → 클라우드로 돌아옴", t2),
              ("3 핫스팟 꺼짐 (라즈베리파이 고립)", t3), ("4 라즈베리파이 전원 꺼짐 → 재시작", t4),
              ("5 클라우드 ↔ 라즈베리파이 연결만 끊김", t5), ("6 라즈베리파이만 죽고 금고는 클라우드로", t6),
-             ("7 라즈베리파이 브로커만 죽음", t7), ("8 전원 끊김 알림 뒤 끊김", t8)]
+             ("7 라즈베리파이 브로커만 죽음", t7), ("8 전원 끊김 알림 뒤 끊김", t8),
+             ("9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK)", t9)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()

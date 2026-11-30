@@ -1364,6 +1364,12 @@ def on_event(broker, payload, raw, retained):
         if isinstance(ts, (int, float)) and time.time() - ts > 30:
             # 금고에서 일어난 지 30초 넘게 지나 도착함 — 이 줄의 시각은 «받은 시각» 이다
             common["late_sec"] = int(time.time() - ts)
+        if detail in ("REMOTE_MQTT_FAILBACK", "REMOTE_MQTT_FAILBACK_REFUSED"):
+            # 1순위로 되돌리기의 «받았다·거절» — 금고 상태는 그대로다. 기록만 하고 카드는 안 건드린다: 옮겨 붙으면 다음 ONLINE 이
+            #   «브로커 전환» 흐름(_mark_live)으로 패널을 고친다. 경보·덜 닫힘 중이어도 경보 카드를 다시 띄우지 않게 여기서 가른다
+            record("INFO", device, "1순위로 되돌리기 " + ("받음 — 금고가 끊었다 다시 붙음" if detail == "REMOTE_MQTT_FAILBACK"
+                                                    else "거절 — 조건 안 맞음"), state=state, prev=prev, **common)
+            return
         if detail in ("REMOTE_DEBUG_ON", "REMOTE_DEBUG_OFF"):
             # 디버그 모드 켬·끔의 «받았다» — 금고 상태는 그대로다. 경보·덜 닫힘 중에 눌러도 경보 카드를 다시 띄우지 않게 여기서 가른다
             record("INFO", device, "디버그 모드 " + ("켬" if detail == "REMOTE_DEBUG_ON" else "끔"), state=state, prev=prev, **common)

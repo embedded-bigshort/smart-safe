@@ -268,6 +268,9 @@ const BaseType_t  NET_TASK_CORE  = 1;
 TaskHandle_t netTaskHandle = NULL;
 volatile bool otaActive  = false;   // 통신 태스크가 OTA 시작 때 세운다 → 금고 태스크가 출력을 끄고 LCD 안내 (규칙 4 — 부품은 금고 태스크만)
 volatile bool netStopped = false;   // 금고 태스크가 12V 끊김으로 Wi-Fi 를 끄기 전에 세운다 → 통신 태스크가 Wi-Fi 를 안 만진다 (규칙 5)
+// 1순위로 되돌리기 (명령 MQTT_FAILBACK) — 금고 태스크가 받은 시각을 적고, 통신 태스크가 MQTT_FAILBACK_DELAY_MS 뒤 연결을 끊었다 다시 붙는다
+volatile unsigned long mqttFailbackAt = 0;   // 0 = 할 일 없음
+const unsigned long MQTT_FAILBACK_DELAY_MS = 1500;   // «받았다» 사건(QoS 1)이 나가고 PUBACK 이 올 틈 (에이전트 판단)
 void netTask(void* arg);
 int pendingDropped = 0; // 칸이 넘쳐 버린 개수 (다음 접속 때 알린다)
 
@@ -1238,6 +1241,24 @@ void processIncomingCommand(const char* jsonStr) {
                           battOnline ? " · 12V 없음 — 솔레노이드가 안 움직임" : TEMP_REMOTE_FORCE_PULL ? "" : " · TEMP_REMOTE_FORCE_PULL 꺼짐");
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL_REFUSED");
         }
+    } else if (strcmp(cmd, "MQTT_FAILBACK") == 0) {
+        // 1순위로 되돌리기 — 금고는 wss://safe.hwaserbit.kr/mqtt 하나로 붙고 워커는 접속을 맺는 순간에만 1순위·2순위를 고른다.
+        //   한 번 2순위에 붙으면 끊기기 전까지 2순위에 남아, 1순위가 살아나도 돌아오지 않았다 (2026-11-30 16:30 — 패널 «연결됨 · 클라우드»).
+        //   1순위 서버가 «금고가 2순위에 60초 넘게 · 잠김» 일 때 보낸다 (서버 _failback_watch). 받으면 «받았다» 를 보내고 통신 태스크가
+        //   연결을 끊었다 다시 붙는다 → 워커가 1순위로 넘긴다. 다시 붙는 동안 금고 태스크가 1~4초 멈출 수 있어(TLS 접속 — 디버그 모드 점검
+        //   2026-11-30) 잠김 · 솔레노이드 꺼짐 · 배터리 상시 연결 아님 · 업로드 중 아님일 때만 받는다 (서버 쪽 판단과 함께 — 사용자가 뒤집을 수 있음).
+        const char* why = currentState != STATE_LOCKED ? "잠김 아님" : solenoidOnAt != 0 ? "솔레노이드 켜짐"
+                        : battOnline ? "배터리로 깨어 있음" : otaActive ? "업로드 중" : mqttFailbackAt ? "이미 되돌리는 중" : NULL;
+        if (why == NULL) {
+            publishEvent(stateCode(currentState), "REMOTE_MQTT_FAILBACK");
+            Serial.printf("[MQTT] 1순위로 되돌리기 — 받았다는 사건을 보내고 %lu ms 뒤 연결을 끊었다 다시 붙습니다 (워커가 1순위로 넘김)\n",
+                          MQTT_FAILBACK_DELAY_MS);
+            unsigned long t = millis();
+            mqttFailbackAt = t ? t : 1;
+        } else {
+            Serial.printf("[MQTT] 1순위로 되돌리기 거절 — %s (상태 %s)\n", why, stateCode(currentState));
+            publishEvent(stateCode(currentState), "REMOTE_MQTT_FAILBACK_REFUSED");
+        }
     } else if (strcmp(cmd, "DEBUG_ON") == 0 || strcmp(cmd, "DEBUG_OFF") == 0) {
         // 전체 디버그 모드 켜기·끄기 (include/debug_telemetry.h) — 값을 보내기만 하고 부품은 안 움직여서 상태와 상관없이 받는다.
         //   «받았다» 를 지금 상태 그대로 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
@@ -1710,6 +1731,17 @@ static void netStep() {
     if (mqttConnected && mqttNeedSync) {
         mqttNeedSync = false;
         flushPendingAndSync();
+    }
+    // 1순위로 되돌리기 (명령 MQTT_FAILBACK) — «받았다» 가 나갈 틈을 둔 뒤 MQTT 를 멈췄다 다시 시작한다. 다시 붙을 때 워커가 1순위를 고른다.
+    //   stop 은 이벤트 처리기 밖(통신 태스크)에서만 부를 수 있다(esp-mqtt). 멈춘 동안 다른 곳이 보내지 않게 붙음 표시를 먼저 내린다
+    //   — 그동안 생긴 사건은 보관 칸에 들어갔다가 다시 붙으면 나간다(재접속 동기화와 같은 길).
+    if (mqttFailbackAt && mqttClient != NULL && millis() - mqttFailbackAt >= MQTT_FAILBACK_DELAY_MS) {
+        mqttFailbackAt = 0;
+        Serial.println("[MQTT] 1순위로 되돌리기 — 연결을 끊습니다");
+        mqttConnected = false;
+        esp_err_t stopRet = esp_mqtt_client_stop(mqttClient);
+        esp_err_t startRet = esp_mqtt_client_start(mqttClient);
+        Serial.printf("[MQTT] 1순위로 되돌리기 — 다시 시작 (멈춤 %d · 시작 %d)\n", (int)stopRet, (int)startRet);
     }
     logPump();   // 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
     dbgPump();   // 디버그 모드 묶음을 서버로 (꺼져 있으면 칸이 비어 있다)
