@@ -55,6 +55,9 @@ const char* MQTT_URI = "wss://safe.hwaserbit.kr/mqtt";
 // 방어선 1: 기기 고유 DSN 및 비밀번호 (부팅 시 eFuse MAC으로 동적 생성됨)
 char DEVICE_DSN[32] = "SSPI-SAFE-UNKNOWN";
 char MQTT_USER[32]  = "SSPI-SAFE-UNKNOWN";
+// 공유기·핫스팟의 «연결된 기기» 목록에 뜨는 이름(DHCP 호스트 이름) — 정하지 않으면 코어 기본값 «esp32-<MAC 뒤 3바이트>» 가 나간다.
+//   호스트 이름에는 영문·숫자·하이픈만 쓸 수 있어서(RFC 952·1123 — 밑줄 안 됨) «Smart-Safe-E2DC70» 꼴로 둔다 (2026-12-01, 사용자 «Smart_Safe-E2DC70 같은 식으로 뜨게 하되 … 문법이 맞는건지 일반적인지도 찾아보고 진행해줘» — 밑줄을 하이픈으로 바꾼 것은 에이전트 판단)
+char NET_HOST_NAME[24] = "Smart-Safe-UNKNOWN";
 const char* MQTT_PASS  = SECRET_MQTT_PASS;
 
 // 방어선 2: 명령 무결성 및 리플레이 공격 방어용 시스템 마스터 키 (KDF 파생 원본)
@@ -75,6 +78,7 @@ void initDeviceIdentity() {
     // MAC 주소 뒤 3바이트(대문자)로 고유 DSN 생성 (예: SSPI-SAFE-E2DC70)
     snprintf(DEVICE_DSN, sizeof(DEVICE_DSN), "SSPI-SAFE-%02X%02X%02X", mac[3], mac[4], mac[5]);
     strncpy(MQTT_USER, DEVICE_DSN, sizeof(MQTT_USER));
+    snprintf(NET_HOST_NAME, sizeof(NET_HOST_NAME), "Smart-Safe-%02X%02X%02X", mac[3], mac[4], mac[5]);   // 기기 번호와 같은 뒤 3바이트
 
     // KDF 연산: SHA256(HMAC_MASTER_KEY + ":" + macStr)
     char seed[128];
@@ -1466,6 +1470,9 @@ void setupWiFi() {
 
     // 저장된 Wi-Fi 이름을 먼저 읽어 둔다 — 포털이 열린 동안 그 이름이 보이는지 훑는 데 쓴다 (wifiPortalScanStep).
     // Wi-Fi 를 켜야 저장값을 읽을 수 있다. autoConnect 도 STA 로 켜고 시작하므로 동작은 같다.
+    // 호스트 이름은 WiFi.mode 보다 먼저 정해야 DHCP 에 실린다 (뒤에 부르면 안 먹는다 — arduino-esp32 #4074)
+    bool hostOk = WiFi.setHostname(NET_HOST_NAME);
+    Serial.printf("[WiFi] 호스트 이름 '%s' (공유기·핫스팟 «연결된 기기» 에 뜨는 이름) — %s\n", NET_HOST_NAME, hostOk ? "정함" : "못 정함");
     WiFi.mode(WIFI_STA);
     wifi_config_t saved = {};
     if (esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK) {
