@@ -18,3 +18,5 @@ void netLossMute();                // 키를 누르면 네트워크 끊김 소�
 // 디버그 모드(src/debug_telemetry.cpp)가 읽는 값 — 지금 내보내는 부저·RGB (구현은 main.cpp «5-2»)
 struct NotifyDbg { bool buzzing; uint32_t buzzDuty; uint32_t buzzHz; uint8_t rgb[3]; bool netLoss; bool netLossMuted; };
 void notifyDebug(NotifyDbg* o);
+void notifyEmergencyBlink(unsigned long redMs, unsigned long beepMs);   // 비상 표시 한 번 — 빨강 redMs · 삑 beepMs (6-2 비상 동작 · 이것만 막고 기다린다)
+extern unsigned long netDownSince;   // 서버 연결이 끊긴 것을 처음 본 시각 (0 = 붙어 있음) — 디버그 모드(debug_telemetry)가 읽기만
