@@ -5,6 +5,7 @@
  *   1. 디스코드 인터랙션 웹훅 (POST /interactions) — 디스코드 Ed25519 서명 검증 후 1.2초 타임아웃 감시 및 페일오버
  *   2. 직접 제어 명령 (POST /cmd) 자동 페일오버
  *   3. 헬스체크 (GET /health)
+ *   4. 금고 봇 초대 (GET /invite) — 디스코드 승인 화면으로 보냄 (env.DISCORD_APP_ID)
  *   4. [NEW] 금고 단말 전용 WSS MQTT 투명 프록시 (GET /mqtt, Upgrade: websocket)
  *      - 1순위: sspi-mqtt.hwaserbit.kr/mqtt
  *      - 2순위: sscloud-mqtt.hwaserbit.kr/mqtt
@@ -349,6 +350,22 @@ export default {
           }
         });
       }
+    }
+
+    // =========================================================================
+    // 4. 금고 봇 초대 (GET /invite) — 처음 받은 사람이 금고 웹 «이제 할 일» 에서 누르는 주소.
+    //    디스코드 승인 화면으로 보낸다. 권한 = 채널 보기·메시지 보내기·링크 첨부·기록 보기 + 채널 관리 + 역할 관리
+    //    («/연결» 때 #금고 채널·«금고 사용자» 역할을 만든다 — rpi/safe_link.py INVITE_PERMISSIONS 와 같은 값)
+    // =========================================================================
+    if (url.pathname === "/invite" && request.method === "GET") {
+      const appId = (env && env.DISCORD_APP_ID) ? String(env.DISCORD_APP_ID).trim() : "";
+      if (!/^\d{5,25}$/.test(appId)) {
+        return new Response(JSON.stringify({ error: "invite not configured", message: "DISCORD_APP_ID 가 설정되지 않았습니다" }), {
+          status: 503, headers: { "Content-Type": "application/json; charset=utf-8" }
+        });
+      }
+      const perms = 84992 + 16 + 268435456;
+      return Response.redirect(`https://discord.com/oauth2/authorize?client_id=${appId}&scope=bot+applications.commands&permissions=${perms}&integration_type=0`, 302);
     }
 
     return new Response(JSON.stringify({ error: "Not Found", path: url.pathname }), {

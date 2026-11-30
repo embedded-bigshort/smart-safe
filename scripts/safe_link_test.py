@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""
+금고 ↔ 디코 서버 연결(«/연결») 시험 — 실제 금고·디스코드 없이 돈다.
+
+  1부 rpi/safe_link.py 규칙: 금고와 같은 식으로 만든 연결 요청 → 틀린 코드 · 맞는 코드 · 다시 쓰기 · 시간 지남 ·
+     서버별·전체 시도 제한 · 꼴 검사 · 표 저장과 다시 읽기 · 서버 이름 자르기 · 권한 · 초대 주소 ·
+     웹 관리 코드(금고 codeDecrypt 와 같은 식으로 풀어 코드가 같은지 · 서명 · 명령 꼴)
+  2부 두 서버(rpi/sspi_server.py · cloud/server/server.py)의 «/연결» 길을 가짜 디스코드·가짜 브로커로 끝까지:
+     금고 사건 PIN_WEB_LINK_REQ → «/연결» 응답 → 채널·역할 만들기 → 표 저장 → 서명된 LINK_OK 를 금고와 같은 식으로 검증
+     → 그 채널에서 누른 명령이 이 금고로 가는지 · «🌐 웹 관리 코드» 단추(관리자만 · 범위 · 연결된 금고 앞으로). paho-mqtt 가 없으면 2부는 건너뛴다(서버 requirements.txt).
+
+  python3 scripts/safe_link_test.py
+"""
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import sys
+import threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "rpi"))
+import safe_link  # noqa: E402
+
+MASTER = "test-master-key-not-real"
+MAC = "b0:cb:d8:12:34:56"
+DSN = "SSPI-SAFE-123456"
+fails = []
+
+
+def check(name, ok, info=""):
+    print(("  ✔ " if ok else "  ✘ ") + name + (f" — {info}" if info and not ok else ""))
+    if not ok:
+        fails.append(name)
+
+
+def device_key(mac):
+    """금고 main.cpp initDeviceIdentity 와 같은 식: SHA256(마스터:mac) 의 소문자 16진."""
+    return hashlib.sha256(f"{MASTER}:{mac.lower()}".encode()).hexdigest()
+
+
+def device_link_req(code, minutes=10, mac=MAC):
+    """금고 web_admin.cpp WEB_JOB_LINK_CODE 와 같은 식: HMAC(기기 키 문자열, "SSPI-LINK-v1|"+코드) 앞 16바이트."""
+    h = hmac.new(device_key(mac).encode(), ("SSPI-LINK-v1|" + code).encode(), hashlib.sha256).digest()[:16].hex()
+    return f"h={h},min={minutes},mac={mac}"
+
+
+def device_decrypt(cmd, timestamp, nonce, mac=MAC):
+    """금고 web_admin.cpp webCodeSetCommand·codeDecrypt 와 같은 식 — (분, 범위, 표식, 코드) 또는 None."""
+    head, _, rest = cmd.partition(":")
+    if head != "WEB_CODE_SET":
+        return None
+    minutes, scope, tag, cipher = rest.split(":")
+    enc = hmac.new(device_key(mac).encode(), b"SSPI-WEB-CODE-v1", hashlib.sha256).digest()
+    stream = hmac.new(enc, f"{timestamp}:{nonce}".encode(), hashlib.sha256).digest()[:6]
+    code = bytes(a ^ b for a, b in zip(bytes.fromhex(cipher), stream)).decode("ascii", "replace")
+    return int(minutes), scope, tag, code
+
+
+def device_sig_ok(payload, mac=MAC):
+    want = hmac.new(device_key(mac).encode(), f"{payload['cmd']}:{payload['timestamp']}:{payload['nonce']}".encode(),
+                    hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, payload["sig"])
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+def part1():
+    print("1부 — 연결 규칙 (rpi/safe_link.py)")
+    clock, saved, logs = Clock(), {}, []
+    links = safe_link.SafeLinks(device_key, lambda dsn, text: saved.__setitem__(dsn, text) or True, logs.append, now=clock)
+
+    check("다른 사건은 안 다룸", links.on_event(DSN, "PIN_OK", "x") is False)
+    check("꼴이 틀린 요청은 버림", links.on_event(DSN, "PIN_WEB_LINK_REQ", "h=zz,min=10,mac=b0") and links.pending_count() == 0)
+    links.on_event(DSN, "PIN_WEB_LINK_REQ", device_link_req("482913"))
+    check("요청을 기다림", links.pending_count() == 1)
+    r = links.try_code("G1", "12345")
+    check("6자리가 아니면 form", r == {"ok": False, "why": "form"}, r)
+    r = links.try_code("G1", "111111")
+    check("틀린 코드는 nomatch · 남은 시도 4", r["why"] == "nomatch" and r["left"] == 4, r)
+    r = links.try_code("G1", "482913")
+    check("맞는 코드는 ok · 기기 번호·MAC", r == {"ok": True, "dsn": DSN, "mac": MAC}, r)
+    r = links.try_code("G1", "482913")
+    check("같은 코드를 다시 쓰면 nomatch (한 번만)", r["why"] == "nomatch", r)
+
+    links.on_event(DSN, "PIN_WEB_LINK_REQ", device_link_req("700001", minutes=10))
+    clock.t += 10 * 60 + 1
+    r = links.try_code("G2", "700001")
+    check("10분 지난 코드는 nomatch · 요청 지움", r["why"] == "nomatch" and links.pending_count() == 0, r)
+    links.on_event(DSN, "PIN_WEB_LINK_REQ", device_link_req("700002", minutes=999))
+    clock.t += safe_link.CODE_LIFE_MAX + 1
+    r = links.try_code("G2b", "700002")
+    check("금고가 시간을 크게 보내도 15분까지만", r["why"] == "nomatch", r)
+
+    clock.t += 3600
+    links.on_event(DSN, "PIN_WEB_LINK_REQ", device_link_req("246810"))
+    for _ in range(safe_link.GUILD_TRIES):
+        links.try_code("G3", "000000")
+    r = links.try_code("G3", "246810")
+    check("한 서버에서 5번 틀리면 맞는 코드도 잠시 막음", r["why"] == "slow" and r["wait"] > 0, r)
+    r = links.try_code("G4", "246810")
+    check("다른 서버는 막히지 않음", r["ok"], r)
+
+    clock.t += 3600
+    links.on_event(DSN, "PIN_WEB_LINK_REQ", device_link_req("135791"))
+    for i in range(safe_link.GLOBAL_TRIES):
+        links.try_code(f"X{i}", "000000")
+    r = links.try_code("G5", "135791")
+    check("모든 서버 합쳐 30번 틀리면 잠시 막음 (서버 여러 개로 대입 막기)", r["why"] == "slow", r)
+
+    ok = links.bind(DSN, MAC, "G4", "우리 집\n금고방", "C4", "U1")
+    rec = json.loads(saved.get(DSN, "{}"))
+    check("표 저장 — 두 브로커에 남길 내용", ok and rec.get("guild_id") == "G4" and rec.get("channel_id") == "C4"
+          and rec.get("guild_name") == "우리 집금고방", rec)
+    check("채널로 금고 찾기", links.for_channel("C4") == (DSN, MAC) and links.for_channel("C9") is None)
+    other = safe_link.SafeLinks(device_key, lambda *a: True, logs.append, now=clock)
+    other.on_record(DSN, rec)
+    check("다른 노드가 표를 받아 같은 답", other.for_channel("C4") == (DSN, MAC) and other.channels() == {"C4"})
+    other.on_record(DSN, None)
+    check("빈 값이면 연결 지움", other.for_channel("C4") is None)
+
+    name = safe_link.cut_name("가나다라마바사아자차카타파하" + "\x07")
+    check("서버 이름은 30바이트 안 · 글자 경계", len(name.encode()) <= 30 and name == "가나다라마바사아자차", name)
+    check("«서버 관리»·관리자만 연결", safe_link.can_link(32) and safe_link.can_link(8) and not safe_link.can_link(1024)
+          and not safe_link.can_link("x"))
+    pl, code, tag = safe_link.web_code_payload(device_key(MAC), DSN, "a", "discord", {"discord_user": "U1"})
+    got = device_decrypt(pl["cmd"], pl["timestamp"], pl["nonce"])
+    check("웹 관리 코드 — 금고 식으로 풀면 같은 코드 · 5분 · 열기 포함 · 표식",
+          got == (5, "a", tag, code) and code.isdigit() and len(code) == 6 and len(tag) == 8, (got, code, tag))
+    check("웹 관리 코드 — 금고 식 서명 확인 · 기기 번호", device_sig_ok(pl) and pl["device"] == DSN and pl["discord_user"] == "U1", pl)
+    check("웹 관리 코드 — 명령 길이가 금고 서명 칸(128바이트) 안", len(f"{pl['cmd']}:{pl['timestamp']}:{pl['nonce']}".encode()) < 128)
+    url = safe_link.invite_url("123456789012345678")
+    check("초대 주소 권한 = 84992+16+268435456", "permissions=268520464" in url and "client_id=123456789012345678" in url, url)
+
+
+def load_server(rel):
+    env = {"GATEWAY_SECRET": "g", "MQTT_PASS": "m", "HMAC_MASTER_KEY": MASTER, "DISCORD_BOT_TOKEN": "t",
+           "DISCORD_ALLOWED_CHANNEL_IDS": "MAIN-CH", "DISCORD_PUBLIC_KEY": ""}
+    os.environ.update(env)
+    folder = os.path.dirname(os.path.join(ROOT, rel))
+    sys.path.insert(0, folder)
+    sys.modules.pop("safe_link", None)
+    spec = importlib.util.spec_from_file_location("srv_" + rel.replace("/", "_").replace(".", "_"), os.path.join(ROOT, rel))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.path.remove(folder)
+    return mod
+
+
+def part2(rel):
+    print(f"2부 — 서버 «/연결» 길 ({rel})")
+    try:
+        srv = load_server(rel)
+    except ModuleNotFoundError as e:
+        print(f"  … 건너뜀 — {e.name} 가 없다 (pip install -r cloud/server/requirements.txt)")
+        return
+    sent, rest, hooks = [], [], []
+
+    def fake_req(method, path, body=None, reason=""):
+        rest.append((method, path, body))
+        if path == "/guilds/G7" and method == "GET":
+            return 200, {"name": "새 금고 시험 서버", "owner_id": "U7"}
+        if path.endswith("/roles") and method == "GET":
+            return 200, [{"id": "R0", "name": "@everyone", "permissions": "0"}]
+        if path.endswith("/channels") and method == "GET":
+            return 200, [{"id": "C-general", "type": 0, "name": "일반"}]
+        if path.endswith("/channels") and method == "POST":
+            return 201, {"id": "C-safe", "name": body["name"]}
+        if path.endswith("/roles") and method == "POST":
+            return 200, {"id": "R-safe", "name": body["name"]}
+        return 404, "nf"
+
+    srv._discord_req = fake_req
+    srv.publish_mqtt = lambda topic, text, retain=False: sent.append((topic, text, retain)) or True
+    srv._webhook = lambda method, app_id, token, suffix="/messages/@original", data=None: hooks.append(data) or (200, "")
+
+    class Inline(threading.Thread):      # «/연결» 뒤 일을 기다리지 않고 바로 끝까지 돌린다
+        def start(self):
+            self.run()
+    srv.threading.Thread = Inline
+
+    srv.on_safe_event({"device": DSN, "state": "PIN_WEB_LINK_REQ", "detail": device_link_req("731846")})
+    check("다른 기기 번호의 연결 요청도 받음", srv.LINKS.pending_count() == 1)
+
+    def inter(code, perms="32", ch="C-general"):
+        return ({"type": 2, "guild_id": "G7", "channel_id": ch, "application_id": "A", "token": "T",
+                 "data": {"name": "연결", "options": [{"name": "코드", "value": code}]},
+                 "member": {"permissions": perms, "user": {"id": "U7", "username": "주인"}}},
+                {"name": "연결", "options": [{"name": "코드", "value": code}]},
+                {"permissions": perms, "user": {"id": "U7"}})
+
+    i, d, m = inter("731846", perms="1024")
+    code, res = srv._link_interaction(i, d, m, "U7", "주인", "C-general", "A", "T")
+    check("«서버 관리» 권한 없으면 거절", "서버 관리" in json.dumps(res, ensure_ascii=False) and srv.LINKS.pending_count() == 1, res)
+    i, d, m = inter("000000")
+    code, res = srv._link_interaction(i, d, m, "U7", "주인", "C-general", "A", "T")
+    check("틀린 코드는 «맞지 않아요»", "맞지 않아요" in json.dumps(res, ensure_ascii=False), res)
+    i, d, m = inter("731846")
+    code, res = srv._link_interaction(i, d, m, "U7", "주인", "C-general", "A", "T")
+    check("맞는 코드는 나에게만 보이는 «생각 중» 응답", res == {"type": 5, "data": {"flags": 64}}, res)
+    made = [(mt, p) for mt, p, _ in rest if mt == "POST"]
+    check("#금고 채널과 «금고 사용자» 역할을 만듦", ("POST", "/guilds/G7/channels") in made and ("POST", "/guilds/G7/roles") in made, made)
+
+    links = [(t, x) for t, x, r in sent if t.startswith("safe/01/panel/links/") and r]
+    check("연결 표를 retained 로 남김", links and json.loads(links[0][1])["channel_id"] == "C-safe", links)
+    cmds = [json.loads(x) for t, x, r in sent if t == srv.TOPIC_CMD]
+    ok_cmd = cmds[0] if cmds else {}
+    want = hmac.new(device_key(MAC).encode(), f"{ok_cmd.get('cmd')}:{ok_cmd.get('timestamp')}:{ok_cmd.get('nonce')}".encode(),
+                    hashlib.sha256).hexdigest()
+    check("LINK_OK:<서버 이름> 을 그 금고 앞으로 · 금고와 같은 식으로 서명 확인",
+          ok_cmd.get("cmd") == "LINK_OK:새 금고 시험 서버" and ok_cmd.get("device") == DSN and ok_cmd.get("sig") == want, ok_cmd)
+    check("끝나면 채널을 알려 줌", hooks and "<#C-safe>" in hooks[-1]["content"], hooks)
+    check("그 채널의 명령은 이 금고로", srv._target_of("C-safe") == (MAC, DSN) and srv._target_of("MAIN-CH") == (None, None))
+    check("연결된 채널은 허용 채널로 봄", "C-safe" in srv.LINKS.channels())
+
+    sent.clear()
+    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:all", "금고 사용자", "C-safe", "U8", "가족")
+    check("웹 관리 코드 — 관리자 아니면 거절 · 안 보냄", "관리자만" in json.dumps(res, ensure_ascii=False) and not sent, res)
+    code, res = srv._web_code_interaction("WEB_CODE_ASK", "safe:webcode", "관리자", "C-safe", "U7", "주인")
+    ids = [c["custom_id"] for row in res["data"].get("components", []) for c in row["components"]]
+    check("웹 관리 코드 — 받기 누르면 «설정만 / 열기 포함» 고르기", ids == ["safe:webcode:set", "safe:webcode:all"], ids)
+    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:set", "관리자", "C-safe", "U7", "주인")
+    cmds = [json.loads(x) for t, x, r in sent if t == srv.TOPIC_CMD]
+    pl = cmds[0] if cmds else {}
+    got = device_decrypt(pl.get("cmd", ""), pl.get("timestamp"), pl.get("nonce")) if pl else None
+    shown = res["data"]["content"]
+    check("웹 관리 코드 — 연결된 금고 앞으로 · 금고가 푼 코드 = 보여 준 코드 · 설정만",
+          pl.get("device") == DSN and device_sig_ok(pl) and got and got[1] == "s" and f"`{got[3]}`" in shown, (pl, got, shown))
+    check("웹 관리 코드 — 모든 서버 단추 표에 있음", all(k in srv.DISCORD_BUTTONS for k in ("safe:webcode", "safe:webcode:set", "safe:webcode:all")))
+
+
+if __name__ == "__main__":
+    part1()
+    for rel in ("rpi/sspi_server.py", "cloud/server/server.py"):
+        part2(rel)
+    print(f"\n{'통과' if not fails else '실패'}: 틀린 것 {len(fails)}개" + (f" — {fails}" if fails else ""))
+    sys.exit(1 if fails else 0)

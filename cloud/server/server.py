@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 import paho.mqtt.client as paho_mqtt
+import safe_link                  # 금고 ↔ 디코 서버 연결 규칙 (같은 폴더 · 두 서버 같은 파일)
 import paho.mqtt.publish as publish
 
 # .env 파일이 존재하면 환경변수로 자동 로드 (외부 패키지 없이 경량 처리)
@@ -227,7 +228,7 @@ PREF_DEFAULT = {"warn": True, "activity": False}
 # 받는 명령은 이 두 표에 있는 것뿐이다 (그 밖은 아무것도 발행하지 않는다)
 # «봉인» 은 «잠금» 으로 바뀌었다(2026-11-17) — 명령을 다시 등록하기 전 옛 이름도 받는다
 DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉인": "SEAL", "상태": "STATUS",
-                 "권한": "USER_ROLE_CMD"}
+                 "권한": "USER_ROLE_CMD", "연결": "LINK"}
 DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLOCK", "safe:seal": "SEAL",
                    "safe:status": "STATUS", "safe:settings": "SETTINGS", "safe:pref:warn": "PREF",
                    "safe:pref:activity": "PREF", "safe:pin": "PIN",
@@ -242,7 +243,9 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
                    "safe:fp:enroll:": "USER_ENROLL", "safe:fp:bind:": "USER_BIND", "safe:pw:bind:": "USER_PW_BIND",
                    "safe:role:add:": "USER_ROLE_ADD", "safe:role:rm:": "USER_ROLE_ASK",
                    "safe:role:rmok:": "USER_ROLE_RM",
-                   "safe:gone:del:": "USER_GONE_DEL", "safe:gone:keep:": "USER_GONE_KEEP"}
+                   "safe:gone:del:": "USER_GONE_DEL", "safe:gone:keep:": "USER_GONE_KEEP",
+                   # 🌐 웹 관리 코드 (관리자만) — 받기 → 범위 고르기
+                   "safe:webcode": "WEB_CODE_ASK", "safe:webcode:set": "WEB_CODE", "safe:webcode:all": "WEB_CODE"}
 # 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
 EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY",
                    "REBOOT": ("REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED"),   # 재부팅은 잠김일 때만 — 아니면 거절 응답
@@ -340,6 +343,8 @@ def _settings_message(prefs, ephemeral=True, admin=False):
             + ([{"type": 14, "divider": True, "spacing": 1},
                 {"type": 9, "components": [{"type": 10, "content": "**👥 사용자 관리**\n-# 관리자만 · 역할·지문 등록"}],
                  "accessory": {"type": 2, "style": 1, "label": "관리", "custom_id": "safe:users"}},
+                {"type": 9, "components": [{"type": 10, "content": "**🌐 웹 관리 코드**\n-# 관리자만 · 웹 관리 화면 로그인용 6자리"}],
+                 "accessory": {"type": 2, "style": 2, "label": "받기", "custom_id": "safe:webcode"}},
                 {"type": 9, "components": [{"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 금고 재부팅 · 강제 작동"}],
                  "accessory": {"type": 2, "style": 2, "label": "열기", "custom_id": "safe:adv"}}] if admin else [])}]}
 
@@ -397,7 +402,7 @@ def _note_role_state(key, text):
 
 def _refresh_roles():
     """허용 채널이 속한 디스코드 서버마다 «금고 사용자» 역할 ID 를 읽어 둔다. 못 읽으면 이전 값을 그대로 쓴다."""
-    for ch in sorted(DISCORD_ALLOWED_CHANNEL_IDS):
+    for ch in sorted(DISCORD_ALLOWED_CHANNEL_IDS | LINKS.channels()):   # 연결된 금고 채널도
         try:
             gid = str(_role_state.get(f"guild:{ch}") or _discord_get(f"/channels/{ch}").get("guild_id") or "")
             _role_state[f"guild:{ch}"] = gid
@@ -841,7 +846,9 @@ def handle_discord_interaction(raw_bytes, headers):
     if action is None:
         log(f"[인터랙션 거부] 정해 둔 명령이 아님 {key} user_id={user_id}")
         return 200, {"type": R_MESSAGE, "data": _eph("정해 둔 명령이 아니라서 처리하지 않았어요.")}
-    if channel_id not in DISCORD_ALLOWED_CHANNEL_IDS:
+    if action == "LINK":                 # 아직 연결 전 — 허용 채널·역할을 보기 전에 처리한다
+        return _link_interaction(inter, data, member, user_id, who, channel_id, app_id, token)
+    if channel_id not in DISCORD_ALLOWED_CHANNEL_IDS and not LINKS.for_channel(channel_id):
         # 허용 채널을 채울 때 이 줄의 channel_id 를 쓴다 (user_id 도 같이 남겨 한 번 눌러 둘 다 얻는다)
         log(f"[인터랙션 거부] 허용 안 한 채널 channel_id={channel_id} user_id={user_id} 이름={who} 명령={key}")
         return 200, {"type": R_MESSAGE, "data": _eph("이 채널에서는 금고를 다룰 수 없어요.")}
@@ -860,6 +867,8 @@ def handle_discord_interaction(raw_bytes, headers):
 
     if action in USER_ADMIN_ACTIONS:
         return handle_user_admin(action, arg, inter, grade, user_id, who)
+    if action in ("WEB_CODE_ASK", "WEB_CODE"):
+        return _web_code_interaction(action, key, grade, channel_id, user_id, who)
     if action == "PANEL":
         _note("PANEL", user_id, who)
         threading.Thread(target=_delete_later, args=(app_id, token, 6), daemon=True).start()
@@ -926,7 +935,7 @@ def handle_discord_interaction(raw_bytes, headers):
     start_offset = _log_size()   # 발행 «전» 위치부터 봐야 빠른 응답을 놓치지 않는다
     sent_at = time.time()
     _note("ACTOR", user_id, who, action=action, grade=grade)          # 명령보다 먼저 — 리스너가 이름을 먼저 받게
-    payload = create_signed_payload(action, "discord", dict(PAYLOAD_EXTRA_BASE, discord_user=user_id))
+    payload = create_signed_payload(action, "discord", dict(PAYLOAD_EXTRA_BASE, discord_user=user_id), *_target_of(channel_id))
     log(f"[인터랙션] {key} → {action} mode={mode} nonce={payload['nonce']} user_id={user_id} 이름={who} 등급={grade}")
     if not publish_mqtt(TOPIC_CMD, json.dumps(payload)):
         fail = "명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요."
@@ -960,6 +969,7 @@ TOPIC_EVENT = "safe/01/event"
 TOPIC_STATUS = "safe/01/status"
 TOPIC_USERS = "safe/01/panel/users/{}"     # 사람별 원장 (retained, 두 브로커) — 빈 값 = 그 사람 지움
 TOPIC_FPINV = "safe/01/panel/fpinv"        # 금고가 알린 지문 슬롯 목록 (retained, 두 브로커)
+TOPIC_LINKS = "safe/01/panel/links/{}"     # 금고 ↔ 디코 서버·채널 (retained, 두 브로커) — 빈 값 = 그 연결 지움
 TOPIC_PININV = "safe/01/panel/pininv"      # 금고가 알린 사용자 비번 칸 목록 (retained, 두 브로커) — 사람과 묶는 것은 원장의 pw
 FP_CMD_GAP_SEC = 0.3          # 명령 사이 간격 — 금고 수신 큐가 4칸이다
 FP_CMD_MAX_LEN = 72           # 서명 대상이 금고 버퍼 msgToSign[128] 에 들어가게
@@ -1179,7 +1189,7 @@ def start_backend_watch():
 
     def on_connect(c, userdata, flags, rc, *args):
         c.subscribe([(TOPIC_PANEL_PREFS.format("+"), 1), (TOPIC_USERS.format("+"), 1), (TOPIC_FPINV, 1),
-                     (TOPIC_PININV, 1), (TOPIC_STATUS, 1), (TOPIC_EVENT, 1)])
+                     (TOPIC_PININV, 1), (TOPIC_STATUS, 1), (TOPIC_EVENT, 1), (TOPIC_LINKS.format("+"), 1)])
         log(f"[백엔드 구독] 로컬 브로커 구독 시작 rc={getattr(rc, 'value', rc)} (알림 설정·원장·지문 슬롯·금고 상태·이벤트)")
 
     def on_message(c, userdata, msg):
@@ -1204,6 +1214,8 @@ def on_backend_message(topic, text, retained):
             return
         with _discord_lock:
             _prefs_cache[topic.rsplit("/", 1)[-1]] = {k: bool(data.get(k, v)) for k, v in PREF_DEFAULT.items()}
+    elif topic.startswith("safe/01/panel/links/"):
+        LINKS.on_record(topic.rsplit("/", 1)[-1], json.loads(text) if text.strip() else None)
     elif topic.startswith("safe/01/panel/users/"):
         on_user_record(topic.rsplit("/", 1)[-1], json.loads(text) if text.strip() else None, retained)
     elif topic == TOPIC_FPINV:
@@ -1254,6 +1266,8 @@ def on_safe_status(p, retained):
 
 
 def on_safe_event(p):
+    if LINKS.on_event(str(p.get("device") or ""), str(p.get("state") or ""), str(p.get("detail") or "")):
+        return                          # 연결 요청은 어느 금고에서 와도 받는다 (아직 기본 금고가 아닐 수 있다)
     if p.get("device") != DEFAULT_TARGET_DSN:
         return
     if not _fp_sync["attached"]:
@@ -1885,6 +1899,99 @@ def handle_user_admin(action, arg, inter, grade, user_id, who):
     log(f"[사용자 관리] {action} 대상={arg} 관리자={user_id}")
     threading.Thread(target=job[0], args=job[1], daemon=True).start()
     return 200, {"type": R_DEFER_UPDATE}
+
+
+LINKS = safe_link.SafeLinks(lambda mac: derive_device_hmac_key(HMAC_MASTER_KEY, mac),
+                            lambda dsn, text: publish_mqtt(TOPIC_LINKS.format(dsn), text, retain=True), log)
+# --- 금고 ↔ 디코 서버 연결 («/연결» — 처음 받은 사람 기준 처음 설정 · 규칙은 safe_link.py) ---------------------
+def _link_interaction(inter, data, member, user_id, who, channel_id, app_id, token):
+    """«/연결 ######» — 허용 채널·«금고 사용자» 역할을 보지 않는다(아직 연결 전이라 없다). «서버 관리» 권한만 본다."""
+    gid = str(inter.get("guild_id") or "")
+    if not gid:
+        return 200, {"type": R_MESSAGE, "data": _eph("디코 서버 채널에서 쳐 주세요.")}
+    if not safe_link.can_link(member.get("permissions")):
+        log(f"[연결] 거부 — «서버 관리» 권한 없음 guild={gid} user_id={user_id} 이름={who}")
+        return 200, {"type": R_MESSAGE, "data": _eph("«서버 관리» 권한이 있는 사람만 금고를 이 서버에 연결할 수 있어요.")}
+    code = ""
+    for opt in data.get("options") or []:
+        if opt.get("name") == "코드":
+            code = str(opt.get("value") or "")
+    r = LINKS.try_code(gid, code)
+    if not r["ok"]:
+        log(f"[연결] 안 맞음 why={r['why']} guild={gid} user_id={user_id} 이름={who} 남은 시도={r.get('left')} "
+            f"대기 요청={r.get('pending')} 기다림={r.get('wait')}")
+        text = {"form": "연결 코드는 숫자 6자리예요. 금고 LCD 나 웹 화면에 뜬 숫자를 그대로 넣어 주세요.",
+                "slow": f"여러 번 틀려서 잠시 막혔어요. {max(1, (r.get('wait') or 60) // 60)}분 뒤에 다시 해 주세요.",
+                "nomatch": "코드가 맞지 않아요. 금고 LCD 나 웹 화면의 숫자를 다시 봐 주세요. 10분이 지났으면 웹 «기기 설정» 에서 새로 받아요."
+                }.get(r["why"], "코드를 확인하지 못했어요.")
+        return 200, {"type": R_MESSAGE, "data": _eph(text)}
+    log(f"[연결] 코드 맞음 dsn={r['dsn']} guild={gid} user_id={user_id} 이름={who} — 채널·역할을 만들고 금고에 알린다")
+    threading.Thread(target=_link_finish, args=(app_id, token, gid, channel_id, r["dsn"], r["mac"], user_id, who),
+                     daemon=True).start()
+    return 200, {"type": R_DEFER_MESSAGE, "data": {"flags": 64}}
+
+
+def _link_finish(app_id, token, gid, channel_id, dsn, mac, user_id, who):
+    st, guild = _discord_req("GET", f"/guilds/{gid}")
+    name = guild.get("name", "") if st == 200 and isinstance(guild, dict) else ""
+    st, roles = _discord_req("GET", f"/guilds/{gid}/roles")
+    if st == 200 and not any(r.get("name") == DISCORD_USER_ROLE_NAME for r in roles):
+        st2, made = _discord_req("POST", f"/guilds/{gid}/roles", {"name": DISCORD_USER_ROLE_NAME, "mentionable": False},
+                                 reason="금고 연결 — 금고를 다룰 사람 역할")
+        log(f"[연결] «{DISCORD_USER_ROLE_NAME}» 역할 만들기 guild={gid} → {st2}")
+    elif st != 200:
+        log(f"[연결] 역할 목록을 못 읽음 guild={gid} → {st} {roles} — 역할은 관리자가 손으로 만든다")
+    ch = ""
+    st, chans = _discord_req("GET", f"/guilds/{gid}/channels")
+    if st == 200:
+        ch = next((c["id"] for c in chans if c.get("type") == 0 and c.get("name") == safe_link.CHANNEL_NAME), "")
+        if not ch:
+            st2, made = _discord_req("POST", f"/guilds/{gid}/channels", {"name": safe_link.CHANNEL_NAME, "type": 0},
+                                     reason="금고 연결 — 금고 알림·조작 채널")
+            ch = made.get("id", "") if st2 in (200, 201) and isinstance(made, dict) else ""
+            log(f"[연결] #{safe_link.CHANNEL_NAME} 채널 만들기 guild={gid} → {st2}")
+    ch = ch or channel_id              # 채널을 못 만들면 «/연결» 을 친 채널을 쓴다
+    LINKS.bind(dsn, mac, gid, name, ch, user_id)
+    payload = create_signed_payload("LINK_OK:" + safe_link.cut_name(name), "discord",
+                                    dict(PAYLOAD_EXTRA_BASE, discord_user=user_id), target_mac=mac, target_dsn=dsn)
+    sent = publish_mqtt(TOPIC_CMD, json.dumps(payload))
+    log(f"[연결] 금고에 LINK_OK 보냄 dsn={dsn} 서버 이름={name!r} 발행={sent} nonce={payload['nonce']}")
+    text = (f"연결했어요. 이제 <#{ch}> 채널에서 금고를 다뤄요. 금고 LCD 에 «DISCORD LINKED» 가 뜨면 끝이에요."
+            if sent else "연결은 적어 뒀지만 금고에 알리지 못했어요. 금고가 서버에 붙어 있는지 보고 «/연결» 을 다시 해 주세요.")
+    _webhook("PATCH", app_id, token, data={"content": text, "allowed_mentions": NO_MENTIONS})
+
+
+def _target_of(channel_id):
+    """연결된 채널이면 그 금고 (mac, dsn) — 아니면 (None, None) = 기본 금고(DEFAULT_TARGET_*)."""
+    hit = LINKS.for_channel(channel_id)
+    return (hit[1], hit[0]) if hit else (None, None)
+
+# --- 웹 관리 코드 («🔔 알림 설정 › 🌐 웹 관리 코드» — 관리자만 · 식은 safe_link.py) -------------------------
+def _web_code_interaction(action, key, grade, channel_id, user_id, who):
+    if grade != "관리자":
+        log(f"[웹 관리 코드] 거부 — 관리자 아님 user_id={user_id} 이름={who} 등급={grade}")
+        return 200, {"type": R_MESSAGE, "data": _eph("웹 관리 코드는 디스코드 관리자만 받을 수 있어요.")}
+    if action == "WEB_CODE_ASK":
+        return 200, {"type": R_MESSAGE, "data": _eph(
+            "🌐 웹 관리 코드 — 어디까지 쓸 코드인가요? «열기 포함» 이어야 웹에서 금고를 열고 펌웨어를 올릴 수 있어요.",
+            [{"type": 1, "components": [
+                {"type": 2, "style": 2, "label": "설정만", "custom_id": "safe:webcode:set"},
+                {"type": 2, "style": 4, "label": "열기 포함", "custom_id": "safe:webcode:all"}]}])}
+    scope = "a" if key.endswith(":all") else "s"
+    mac, dsn = _target_of(channel_id)
+    mac, dsn = mac or DEFAULT_TARGET_MAC, dsn or DEFAULT_TARGET_DSN
+    payload, code, tag = safe_link.web_code_payload(derive_device_hmac_key(HMAC_MASTER_KEY, mac), dsn, scope, "discord",
+                                                     dict(PAYLOAD_EXTRA_BASE, discord_user=user_id))
+    sent = publish_mqtt(TOPIC_CMD, json.dumps(payload))
+    log(f"[웹 관리 코드] 보냄 dsn={dsn} 범위={'열기 포함' if scope == 'a' else '설정만'} 표식={tag} "
+        f"{safe_link.WEB_CODE_MINUTES}분 발행={sent} nonce={payload['nonce']} user_id={user_id} 이름={who} (코드 값은 찍지 않음)")
+    if not sent:
+        return 200, {"type": R_UPDATE, "data": {"content": "금고에 코드를 보내지 못했어요. 잠시 후 다시 눌러 주세요.",
+                                                "components": [], "allowed_mentions": NO_MENTIONS}}
+    return 200, {"type": R_UPDATE, "data": {"content": (
+        f"**🌐 웹 관리 코드 · {'열기 포함' if scope == 'a' else '설정만'}**\n# `{code}`\n"
+        f"-# {safe_link.WEB_CODE_MINUTES}분 안에 한 번 · 같은 Wi-Fi 에서 ss-esp32.local 을 열고 관리자 비번과 함께 넣어요 · 나에게만 보임 · 표식 {tag}"),
+        "components": [], "allowed_mentions": NO_MENTIONS}}
 
 
 class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
