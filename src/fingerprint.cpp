@@ -31,6 +31,11 @@ const unsigned long FP_STEP_TIMEOUT_MS = 15000;  // 등록 단계마다 기다�
 // 인식 마진 — «찍히는데 안 맞는» 일을 줄이는 손잡이 둘. 보드 앞에서 키로 바꿔 가며 재고 고른다
 const uint8_t       FP_SECURITY_LEVEL  = 3;          // 센서 보안 단계 1~5 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3)
 const uint8_t       FP_RETRY_FRAMES    = 3;          // 한 번 대는 동안 사진을 다시 찍어 검색하는 최대 횟수 (1 = 다시 안 찍음 = 마진 없음). 불일치는 터치당 한 번만 센다
+// 짧은 터치 거르기 — 2026-11-29 밤 방 불을 켜고 끌 때 손가락 없이 불일치가 쌓였다(20:45·21:39·21:40 FP_NOMATCH fail=2~4 ·
+//   사용자 «밤에 방 불을 켜고 끄고 하면 또 지문인식이 먹던데»). 빛이 바뀌는 순간 센서가 특징까지 뽑히는 사진을 내는 것으로 본다.
+//   «손가락 있음» 사진이 이 장 수보다 적게 이어지다 사라진 터치의 불일치는 틀린 횟수에 넣지 않고 FP_SHORT_NOMATCH 로 기록만 한다.
+//   일치는 몇 장째든 그대로 연다. 1 = 거르지 않음(이전과 같음). 값은 장별 터치 기록(아래 «터치 기록»)으로 잰 뒤 정한다
+const uint8_t       FP_MIN_FRAMES      = 1;
 
 Adafruit_Fingerprint finger(&Serial2);  // 코어가 이미 만든 Serial2 를 쓴다 (기본 핀 RX2=16 · TX2=17)
 Preferences fpStore;                    // NVS 이름공간 "fp" — "next_id" = 다음에 매길 지문 번호 (없으면 1) · "fails" 틀린 횟수 · "lockms" 제한 길이 · "sealed" 봉인
@@ -48,9 +53,23 @@ unsigned long fpLockoutUntil = 0;
 unsigned long fpLastPoll = 0;
 uint16_t fpNextId = 1;
 uint8_t fpRetryFrames = FP_RETRY_FRAMES;  // 지금 쓰는 값 — 시리얼 t 로 바꾼다 (다음 부팅 때는 위 상수로 돌아간다)
+uint8_t fpMinFrames = FP_MIN_FRAMES;    // 지금 쓰는 값 (시뮬레이션이 바꿔 가며 본다)
 uint8_t fpTries = 0;                    // 이번 터치에서 처리한 사진 수
 bool fpSawNoMatch = false;              // 이번 터치에서 «못 찾음» 이 있었다
 bool fpSawSearchErr = false;            // 이번 터치에서 검색 통신 오류가 있었다
+bool fpNoMatchPending = false;          // 시도는 다 썼는데 아직 FP_MIN_FRAMES 장이 안 됐다 — 더 이어지면 세고, 그 전에 떨어지면 짧은 불일치
+
+// 터치 기록 — «손가락 있음» 이 처음 보인 때부터 «없음» 을 볼 때까지를 한 터치로 보고, 판정한 터치는 뗄 때(일치는 그 자리에서) 한 줄을 남긴다.
+//   장마다 결과 하나: NF = 특징 뽑힘·못 찾음 · M = 일치 · T<코드> = 특징 못 뽑음 · S<코드> = 검색 통신 오류 ·
+//   I<코드> = 사진 읽기 오류(장 수에 안 넣음) · «-» = 판정이 끝나 뗄 때까지 보기만 한 장.
+//   불빛이 만드는 가짜 터치와 진짜 손가락을 장 수로 가르려고 넣었다 (2026-11-29)
+const uint8_t FP_TRACE_MAX = 16;        // 장별 결과를 이만큼까지 적고 나머지는 «…+n»
+static uint16_t fpTouchFrames = 0;      // 이번 터치의 «손가락 있음» 사진 수 (판정 뒤 뗄 때까지 본 장 포함)
+static unsigned long fpTouchStart = 0;  // 이번 터치 첫 장 시각
+static char fpTrace[FP_TRACE_MAX * 5 + 4];
+static uint8_t fpTraceN = 0;
+static uint16_t fpTraceMore = 0;
+static char fpVerdict[96];              // 이번 터치 판정 (비어 있으면 판정 안 한 터치 — 뗄 때 줄을 남기지 않는다)
 // 센서 답이 끊겼을 때 — getImage 는 답이 없으면 1초(라이브러리 DEFAULTTIMEOUT)를 기다리고 돌아온다. 200ms 마다 부르니 loop 가
 //   1초씩 막혀 키패드가 짧게 누른 키를 놓친다 (사용자 2026-11-28 «또 키보드가 안먹는데?» 를 보고 코드에서 찾은 길 — 에이전트 판단, 그날 원인인지는 미확인)
 // 2026-11-28 저녁: «연달아» → «FP_MISS_WINDOW_MS 안에» 로 바꿈. 12V 를 뺐다 꽂은 뒤(브라운아웃) 키패드가 «입력은 되는데 되돌아가는» 증상
@@ -76,8 +95,9 @@ struct FpStats {
     unsigned long confSum;       // 일치 신뢰도 합 (평균용)
     uint16_t confMin;
     uint16_t confMax;
+    unsigned long shortNoMatch;  // FP_MIN_FRAMES 장이 안 돼 횟수에 안 넣은 불일치 (touches 에도 들어간다)
 };
-FpStats fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+FpStats fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0, 0};
 
 // FpEnrollStage = include/fingerprint.h
 FpEnrollStage fpEnrollStage = FP_ENROLL_IDLE;
@@ -126,7 +146,8 @@ void fpInit() {
             Serial.printf("[FP] 보안 단계 %u → %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u)\n",
                           before, FP_SECURITY_LEVEL, sr, finger.security_level);
         }
-        Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
+        Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회 · %u장 미만 터치의 불일치는 안 셈\n",
+                      finger.security_level, fpRetryFrames, fpMinFrames);
         fpSendSlots();   // 서버가 «주인 없는 지문» 을 알게 — 브로커에 붙기 전이면 보관했다가 보낸다
     } else {
         fpAvailable = false;
@@ -228,49 +249,111 @@ void fpEnrollStep() {
 }
 
 void fpResetStats() {
-    fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0};
+    fpStats = {0, 0, 0, 0, 0, 0, 0, 0xFFFF, 0, 0};
+}
+
+// 터치 기록에 이번 장의 결과 하나를 붙인다 (FP_TRACE_MAX 를 넘으면 개수만 센다)
+static void fpTraceAdd(const char* tok) {
+    if (fpTraceN >= FP_TRACE_MAX) {
+        if (fpTraceMore < 0xFFFF) fpTraceMore++;
+        return;
+    }
+    size_t len = strlen(fpTrace);
+    snprintf(fpTrace + len, sizeof(fpTrace) - len, "%s%s", len ? " " : "", tok);
+    fpTraceN++;
+}
+
+static void fpTraceAddCode(char kind, uint8_t code) {
+    char tok[6];
+    snprintf(tok, sizeof(tok), "%c%u", kind, code);
+    fpTraceAdd(tok);
+}
+
+// 짧은 불일치 — 틀린 횟수·제한·알림은 그대로 두고 기록만 (소리·LCD 도 없다: 불빛이면 밤에 울리고, 진짜 손가락이면 다시 대면 된다)
+static void fpShortNoMatch() {
+    fpStats.shortNoMatch++;
+    unsigned long ms = millis() - fpTouchStart;
+    char detail[48];
+    snprintf(detail, sizeof(detail), "frames=%u,ms=%lu,min=%u", fpTouchFrames, ms, fpMinFrames);
+    snprintf(fpVerdict, sizeof(fpVerdict), "짧은 불일치 — %u장 미만이라 틀린 횟수에 안 넣음 (지금 %u회)", fpMinFrames, fpFailCount);
+    publishEvent("FP_SHORT_NOMATCH", detail);   // 리스너는 FP_ 이름을 기록만 한다 — 카드 없음
+}
+
+// 터치가 끝났다 (손가락 없음을 봤거나, 일치했거나, 잠김이 아니게 됐다) — 판정한 터치면 한 줄을 남기고 터치 기록을 비운다.
+// 시도를 다 썼지만 FP_MIN_FRAMES 장이 안 된 채 끝난 불일치는 여기서 짧은 불일치가 된다
+static void fpTouchEnd() {
+    if (fpNoMatchPending) {
+        fpNoMatchPending = false;
+        fpShortNoMatch();
+    }
+    if (fpVerdict[0]) {
+        char more[12] = "";
+        if (fpTraceMore) snprintf(more, sizeof(more), " …+%u", fpTraceMore);
+        Serial.printf("[FP 터치] %u장 · %lu ms · 장별 %s%s · %s\n", fpTouchFrames, millis() - fpTouchStart, fpTrace, more, fpVerdict);
+    }
+    fpTouchFrames = 0;
+    fpTrace[0] = '\0';
+    fpTraceN = 0;
+    fpTraceMore = 0;
+    fpVerdict[0] = '\0';
+}
+
+// 불일치 1회를 센다 — 5회마다 제한·알림, 15회 봉인 (사용자 2026-11-10 결정)
+static void fpCountNoMatch() {
+    fpStats.mismatched++;
+    char detail[32];
+    if (fpFailCount < 255) fpFailCount++;
+    fpStore.putUChar("fails", fpFailCount);
+    snprintf(detail, sizeof(detail), "fail=%u", fpFailCount);
+    Serial.printf("[FP] 불일치 (%u회째 — %u회마다 제한 · %u회 봉인)\n", fpFailCount, FP_FAIL_STEP, FP_SEAL_AT);
+    publishEvent("FP_NOMATCH", detail);   // 채널 카드는 안 띄운다 — 리스너가 기록만 (알림은 아래 5회마다)
+    snprintf(fpVerdict, sizeof(fpVerdict), "불일치 %u회째", fpFailCount);
+    unsigned long lock = fpLockoutFor(fpFailCount);
+    if (fpFailCount >= FP_SEAL_AT) {
+        fpSealed = true;
+        fpStore.putBool("sealed", true);
+        snprintf(detail, sizeof(detail), "fails=%u", fpFailCount);
+        Serial.printf("[FP] %u회 틀림 — 지문 봉인 (키패드·디스코드로 열면 풀림)\n", fpFailCount);
+        lcdNote("FP SEALED", 5000);
+        notifyLock();
+        publishEvent("FP_SEALED", detail);
+    } else if (lock > 0) {
+        fpLockedOut = true;
+        fpLockoutUntil = millis() + lock;
+        fpStore.putUInt("lockms", lock);
+        snprintf(detail, sizeof(detail), "%lus fails=%u", lock / 1000, fpFailCount);
+        Serial.printf("[FP] %u회 틀림 — %lu초 동안 지문 읽기 중지\n", fpFailCount, lock / 1000);
+        char note[17];
+        snprintf(note, sizeof(note), "FP LOCKED %lus", lock / 1000);
+        lcdNote(note, lock);
+        notifyLock();
+        publishEvent("FP_LOCKOUT", detail);
+    } else {
+        lcdNote("FINGER NO MATCH");
+        notifyFail();
+    }
 }
 
 // 한 번 대는 동안의 판정을 마무리한다 — 시도를 다 썼거나(손가락은 아직 센서 위), 시도 도중 손가락이 떨어졌을 때(fingerStillOn=false).
-// «못 찾음» 이 한 번이라도 있었으면 불일치 1회로 센다 (R4). 특징을 못 뽑았거나 통신 오류만 있었으면 횟수에 안 넣는다
+// «못 찾음» 이 한 번이라도 있었으면 불일치 1회로 센다 (R4). 특징을 못 뽑았거나 통신 오류만 있었으면 횟수에 안 넣는다.
+// 단 터치가 FP_MIN_FRAMES 장이 안 되면 — 떨어졌으면 짧은 불일치(기록만), 아직 올려져 있으면 그 장 수가 될 때까지 미룬다
 void fpTouchFinish(bool fingerStillOn) {
     fpStats.touches++;
     if (fpSawNoMatch) {
-        fpStats.mismatched++;
-        char detail[32];
-        if (fpFailCount < 255) fpFailCount++;
-        fpStore.putUChar("fails", fpFailCount);
-        snprintf(detail, sizeof(detail), "fail=%u", fpFailCount);
-        Serial.printf("[FP] 불일치 (%u회째 — %u회마다 제한 · %u회 봉인)\n", fpFailCount, FP_FAIL_STEP, FP_SEAL_AT);
-        publishEvent("FP_NOMATCH", detail);   // 채널 카드는 안 띄운다 — 리스너가 기록만 (알림은 아래 5회마다)
-        unsigned long lock = fpLockoutFor(fpFailCount);
-        if (fpFailCount >= FP_SEAL_AT) {
-            fpSealed = true;
-            fpStore.putBool("sealed", true);
-            snprintf(detail, sizeof(detail), "fails=%u", fpFailCount);
-            Serial.printf("[FP] %u회 틀림 — 지문 봉인 (키패드·디스코드로 열면 풀림)\n", fpFailCount);
-            lcdNote("FP SEALED", 5000);
-            notifyLock();
-            publishEvent("FP_SEALED", detail);
-        } else if (lock > 0) {
-            fpLockedOut = true;
-            fpLockoutUntil = millis() + lock;
-            fpStore.putUInt("lockms", lock);
-            snprintf(detail, sizeof(detail), "%lus fails=%u", lock / 1000, fpFailCount);
-            Serial.printf("[FP] %u회 틀림 — %lu초 동안 지문 읽기 중지\n", fpFailCount, lock / 1000);
-            char note[17];
-            snprintf(note, sizeof(note), "FP LOCKED %lus", lock / 1000);
-            lcdNote(note, lock);
-            notifyLock();
-            publishEvent("FP_LOCKOUT", detail);
+        if (fpTouchFrames >= fpMinFrames) {
+            fpCountNoMatch();
+        } else if (fingerStillOn) {
+            fpNoMatchPending = true;       // 뗄 때까지 보는 동안 장 수가 차면 그때 센다 (fpPoll 의 «뗄 때까지» 갈래)
+            snprintf(fpVerdict, sizeof(fpVerdict), "불일치 보류 (%u장 미만)", fpMinFrames);
         } else {
-            lcdNote("FINGER NO MATCH");
-            notifyFail();
+            fpShortNoMatch();
         }
     } else if (fpSawSearchErr) {
         fpStats.searchErr++;
+        snprintf(fpVerdict, sizeof(fpVerdict), "검색 오류 — 횟수에 안 넣음");
     } else {
         fpStats.featFail++;
+        snprintf(fpVerdict, sizeof(fpVerdict), "특징 못 뽑음 — 횟수에 안 넣음");
     }
     fpTries = 0;
     fpSawNoMatch = false;
@@ -300,6 +383,7 @@ void fpPoll() {
         fpTries = 0;
         fpSawNoMatch = false;
         fpSawSearchErr = false;
+        if (fpTouchFrames) fpTouchEnd();
         return;
     }
 
@@ -328,6 +412,7 @@ void fpPoll() {
             fpTries = 0;
             fpSawNoMatch = false;
             fpSawSearchErr = false;
+            if (fpTouchFrames) fpTouchEnd();
             Serial.printf("[FP] 센서가 %lu초 안에 %u번 답하지 않습니다 (선 빠짐·흔들림·전원 처짐?) — 키패드가 막히지 않게 지문 읽기를 끕니다. "
                           "키를 안 만지는 동안 %lu초마다 다시 불러 봅니다\n", FP_MISS_WINDOW_MS / 1000, FP_LOST_AFTER, FP_REPROBE_MS / 1000);
             char detail[40];
@@ -349,9 +434,14 @@ void fpPoll() {
         }
         return;
     }
+    if (p == FINGERPRINT_OK) {             // 터치 기록 — «손가락 있음» 장을 센다 (봉인·뗄 때까지 갈래의 장도)
+        if (fpTouchFrames == 0) fpTouchStart = millis();
+        if (fpTouchFrames < 0xFFFF) fpTouchFrames++;
+    }
     if (fpSealed) {                        // 봉인 중 — 판정하지 않고, 손가락을 대면 «봉인» 만 보여 준다 (횟수에도 안 넣는다)
         if (p == FINGERPRINT_NOFINGER) {
             fpWaitLift = false;
+            fpTouchEnd();
         } else if (p == FINGERPRINT_OK && !fpWaitLift) {
             Serial.println("[FP] 지문 봉인 중 — 키패드·디스코드로 열면 풀립니다");
             lcdNote("FP SEALED");
@@ -361,17 +451,32 @@ void fpPoll() {
         return;
     }
     if (fpWaitLift) {                      // 판정한 손가락이 떨어질 때까지는 다시 판정하지 않는다
-        if (p == FINGERPRINT_NOFINGER) fpWaitLift = false;
+        if (p == FINGERPRINT_NOFINGER) {
+            fpWaitLift = false;
+            fpTouchEnd();
+        } else if (p == FINGERPRINT_OK && fpVerdict[0]) {
+            fpTraceAdd("-");
+            if (fpNoMatchPending && fpTouchFrames >= fpMinFrames) {   // 미뤄 둔 불일치 — 장 수가 찼으니 이제 센다
+                fpNoMatchPending = false;
+                fpCountNoMatch();
+            }
+        }
         return;
     }
     if (p == FINGERPRINT_NOFINGER) {       // 손가락이 없다 — 시도 도중이었다면 그 터치를 여기서 마무리한다
         if (fpTries > 0) fpTouchFinish(false);
+        fpTouchEnd();
         return;
     }
-    if (p != FINGERPRINT_OK) return;       // 읽기 실패 — 로그 없이 돌아간다
+    if (p != FINGERPRINT_OK) {             // 읽기 실패 — 터치 도중이면 기록에만 남긴다
+        if (fpTouchFrames) fpTraceAddCode('I', p);
+        return;
+    }
 
     fpTries++;
-    if (finger.image2Tz(1) != FINGERPRINT_OK) {   // 덜 댄 경우 — 불일치로 세지 않는다. 시도가 남았으면 다음 사진을 본다
+    uint8_t tz = finger.image2Tz(1);
+    if (tz != FINGERPRINT_OK) {            // 덜 댄 경우 — 불일치로 세지 않는다. 시도가 남았으면 다음 사진을 본다
+        fpTraceAddCode('T', tz);
         if (fpTries >= fpRetryFrames) fpTouchFinish(true);
         return;
     }
@@ -395,6 +500,9 @@ void fpPoll() {
         fpWaitLift = true;                 // 한 번 판정한 손가락은 뗄 때까지 다시 판정하지 않는다 (틀린 횟수는 열림 전이에서 fpOnSafeOpened 가 지운다)
         snprintf(detail, sizeof(detail), "id=%u,conf=%u", finger.fingerID, finger.confidence);
         Serial.printf("[FP] 일치 id=%u 신뢰도=%u\n", finger.fingerID, finger.confidence);
+        fpTraceAdd("M");
+        snprintf(fpVerdict, sizeof(fpVerdict), "일치 id=%u", finger.fingerID);
+        fpTouchEnd();
         char note[17];
         snprintf(note, sizeof(note), "FINGER OK #%u", finger.fingerID);
         lcdNote(note);
@@ -403,10 +511,12 @@ void fpPoll() {
         changeState(STATE_OPENING_WINDOW, "FINGERPRINT_VERIFIED");
         tempPullNow("지문");   // ⚠ 임시 ③ — 뚜껑 스위치 없이 바로 솔레노이드 (TEMP_LOCK_NO_LID 일 때만)
     } else if (p == FINGERPRINT_NOTFOUND) {
+        fpTraceAdd("NF");
         fpSawNoMatch = true;
         if (fpTries >= fpRetryFrames) fpTouchFinish(true);
     } else {
         Serial.printf("[FP] 검색 실패 (코드 %u)\n", p);   // 센서 통신 오류 등 — 횟수에 넣지 않고 로그만
+        fpTraceAddCode('S', p);
         fpSawSearchErr = true;
         if (fpTries >= fpRetryFrames) fpTouchFinish(true);
     }
@@ -524,8 +634,8 @@ void fpPrintStats() {
         return;
     }
     unsigned long firstOnly = fpStats.matched - fpStats.matchedRetry;
-    Serial.printf("[FP 통계] 터치 %lu · 일치 %lu (그중 다시 찍어서 %lu) · 불일치 %lu · 특징 추출 실패 %lu · 검색 오류 %lu · 일치율 %lu%% (첫 사진만이면 %lu%%)",
-                  fpStats.touches, fpStats.matched, fpStats.matchedRetry, fpStats.mismatched,
+    Serial.printf("[FP 통계] 터치 %lu · 일치 %lu (그중 다시 찍어서 %lu) · 불일치 %lu · 짧은 불일치 %lu · 특징 추출 실패 %lu · 검색 오류 %lu · 일치율 %lu%% (첫 사진만이면 %lu%%)",
+                  fpStats.touches, fpStats.matched, fpStats.matchedRetry, fpStats.mismatched, fpStats.shortNoMatch,
                   fpStats.featFail, fpStats.searchErr,
                   fpStats.matched * 100UL / fpStats.touches, firstOnly * 100UL / fpStats.touches);
     if (fpStats.matched > 0) {

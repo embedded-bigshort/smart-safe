@@ -1,4 +1,4 @@
-// 호스트 시뮬레이션 — 저장소 src/main.cpp 의 «6. 지문 인식» 블록을 그대로 뽑아(fp_block.inc) 가짜 센서에 붙여 돌린다.
+// 호스트 시뮬레이션 — 저장소 include/fingerprint.h · src/fingerprint.cpp 를 #include 만 빼고 그대로(fp_block.inc) 가짜 센서에 붙여 돌린다.
 // 하드웨어 시험이 아니다: 센서 응답은 이 파일이 정한 대본이고, 보는 것은 상태 머신 논리뿐이다.
 #include <cstdio>
 #include <cstdint>
@@ -45,7 +45,9 @@ struct HardwareSerial {};
 HardwareSerial Serial2;
 
 #define FINGERPRINT_OK 0x00
+#define FINGERPRINT_PACKETRECIEVEERR 0x01
 #define FINGERPRINT_NOFINGER 0x02
+#define FINGERPRINT_IMAGEFAIL 0x03
 #define FINGERPRINT_IMAGEMESS 0x06
 #define FINGERPRINT_NOTFOUND 0x09
 #define FINGERPRINT_ENROLLMISMATCH 0x0A
@@ -87,6 +89,7 @@ struct Adafruit_Fingerprint {
     uint8_t storeModel(uint16_t) { return storeCode; }
     uint8_t emptyDatabase() { return 0; }
     uint8_t deleteModel(uint16_t) { return 0; }   // 관리자 메뉴의 «지문 한 개 지우기» (fpDeleteOne) — 판정 대본엔 안 씀
+    uint8_t loadModel(uint16_t) { return 0; }     // 지문 목록 보내기(fpSendSlots) — 판정 대본엔 안 씀
     uint8_t setSecurityLevel(uint8_t l) { if (!ignoreSecWrite) security_level = l; return 0; }
 };
 
@@ -119,6 +122,9 @@ void lcdNote(const char*, unsigned long = 3000) {}
 void notifyOk() {}
 void notifyFail() {}
 void notifyLock() {}
+// 키패드 모듈 — 센서 다시 붙이기(키를 안 만질 때만)와 임시 바로 당기기. 판정 논리와 상관없다
+bool keypadIdleFor(unsigned long) { return true; }
+void tempPullNow(const char*) {}
 
 // ---------- 실제 소스 블록 ----------
 #include "fp_block.inc"
@@ -157,6 +163,17 @@ static void resetAll(uint8_t retry) {
     fpSawNoMatch = false;
     fpSawSearchErr = false;
     fpResetStats();
+    fpBootGuard = false;                   // 부팅 보호는 G7 에서만 켠다
+    fpBootSeenAt = 0;
+    fpNoReply = 0;
+    fpLost = false;
+    fpMinFrames = 1;                       // 짧은 터치 거르기 — Q 절에서만 바꾼다
+    fpNoMatchPending = false;
+    fpTouchFrames = 0;
+    fpTrace[0] = '\0';
+    fpTraceN = 0;
+    fpTraceMore = 0;
+    fpVerdict[0] = '\0';
     fpEnrollStage = FP_ENROLL_IDLE;
     currentState = STATE_LOCKED;
     g_log.clear();
@@ -421,6 +438,100 @@ int main() {
     EXPECT(countLog("[FP] 터치당 시도 5회로 바꿈 — 통계를 지웁니다") == 1, "t 로그");
     fpPrintStats();
     EXPECT(countLog("[FP 통계] 아직 판정한 터치 없음") == 1, "통계 없을 때 문구");
+
+    // ----- Q. 짧은 터치 거르기 · 터치 기록 (2026-11-29 — 방 불을 켜고 끌 때 불일치가 쌓임) -----
+    title("Q1. 거르지 않음(1장): 1장짜리 불일치도 센다 — 이전과 같음 · 뗄 때 터치 기록 한 줄");
+    resetAll(3);
+    fingerOn(); tick(); fingerOff(); tick();
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && fpFailCount == 1, "1장 불일치도 1회");
+    EXPECT(countLog("[FP 터치] 1장 · 200 ms · 장별 NF · 불일치 1회째") == 1, "터치 기록 줄 (장 수·시간·장별·판정)");
+    EXPECT(countEvent("FP_SHORT_NOMATCH") == 0, "짧은 불일치 이벤트 없음");
+
+    title("Q2. 2장 미만 거름: 1장짜리 불일치(불빛)는 안 세고 FP_SHORT_NOMATCH 로 기록만");
+    resetAll(3); fpMinFrames = 2;
+    fingerOn(); tick(); fingerOff(); tick();
+    EXPECT(countLog("[FP] 불일치") == 0 && fpFailCount == 0 && fpStore.kv.count("fails") == 0, "틀린 횟수 그대로 0 (NVS 도 안 씀)");
+    EXPECT(countEvent("FP_SHORT_NOMATCH", "frames=1,ms=200,min=2") == 1, "FP_SHORT_NOMATCH frames=1,ms=200,min=2");
+    EXPECT(countEvent("FP_NOMATCH") == 0, "FP_NOMATCH 는 안 감");
+    EXPECT(countLog("[FP 터치] 1장 · 200 ms · 장별 NF · 짧은 불일치 — 2장 미만이라 틀린 횟수에 안 넣음 (지금 0회)") == 1, "터치 기록 줄");
+    EXPECT(fpStats.shortNoMatch == 1 && fpStats.mismatched == 0 && fpStats.touches == 1, "통계: 짧은 불일치 1");
+    fpPrintStats();
+    EXPECT(countLog("· 불일치 0 · 짧은 불일치 1 ·") == 1, "통계 줄에 짧은 불일치");
+
+    title("Q3. 2장 미만 거름: 다른 손가락을 올려 둠(3장 다 못 찾음) → 3장째에 센다 · 뗄 때까지 본 장도 기록");
+    resetAll(3); fpMinFrames = 2;
+    fingerOn(); tick(); tick();
+    EXPECT(fpFailCount == 0, "2장째까지는 아직");
+    tick();
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && fpFailCount == 1, "3장째 1회째");
+    tick(); tick(); fingerOff(); tick();
+    EXPECT(countLog("[FP 터치] 5장 · 1000 ms · 장별 NF NF NF - - · 불일치 1회째") == 1, "5장 기록 (판정 뒤 2장은 «-»)");
+
+    title("Q4. 2장 미만 거름: 다른 손가락 2장 뒤 뗌 → 센다 (2장이면 짧지 않음)");
+    resetAll(3); fpMinFrames = 2;
+    fingerOn(); tick(); tick(); fingerOff(); tick();
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && countEvent("FP_SHORT_NOMATCH") == 0, "2장 = 1회째");
+
+    title("Q5. 3장 미만 거름이어도 일치는 첫 장에서 바로 연다");
+    resetAll(3); fpMinFrames = 3;
+    fingerOn(); finger.searchQ = {{FINGERPRINT_OK, 1, 130}}; tick();
+    EXPECT(currentState == STATE_OPENING_WINDOW && countEvent("FP_MATCH", "id=1,conf=130") == 1, "첫 장 일치 → 열림");
+    EXPECT(countLog("[FP 터치] 1장 · 0 ms · 장별 M · 일치 id=1") == 1, "일치는 그 자리에서 기록");
+
+    title("Q6. 5장 미만 거름(시도 3회보다 큼): 3장 못 찾음 → 보류 → 5장째에 센다");
+    resetAll(3); fpMinFrames = 5;
+    fingerOn(); tick(); tick(); tick();
+    EXPECT(fpFailCount == 0 && fpNoMatchPending && fpWaitLift, "3장째: 보류 (뗄 때까지 봄)");
+    tick();
+    EXPECT(fpFailCount == 0, "4장째: 아직");
+    tick();
+    EXPECT(countLog("[FP] 불일치 (1회째") == 1 && !fpNoMatchPending, "5장째: 1회째");
+    EXPECT(finger.searchCalls == 3, "검색은 3번뿐 (보류 중엔 다시 안 찾음)");
+    fingerOff(); tick();
+    EXPECT(countLog("[FP 터치] 5장 · 1000 ms · 장별 NF NF NF - - · 불일치 1회째") == 1, "기록 줄 (5장 뒤 뗌 = 1000 ms)");
+    EXPECT(countEvent("FP_SHORT_NOMATCH") == 0, "짧은 불일치 아님");
+
+    title("Q7. 5장 미만 거름: 3장 못 찾고 4장째에 뗌 → 짧은 불일치");
+    resetAll(3); fpMinFrames = 5;
+    fingerOn(); tick(); tick(); tick(); tick(); fingerOff(); tick();
+    EXPECT(fpFailCount == 0 && countEvent("FP_SHORT_NOMATCH", "frames=4,ms=800,min=5") == 1, "frames=4 짧은 불일치");
+    EXPECT(countLog("[FP 터치] 4장 · 800 ms · 장별 NF NF NF - · 짧은 불일치") == 1, "기록 줄");
+
+    title("Q8. 오래 올려 둔 것 — 장별은 16장까지, 나머지는 개수만");
+    resetAll(3);
+    fingerOn(); for (int i = 0; i < 30; i++) tick();
+    fingerOff(); tick();
+    EXPECT(countLog("[FP 터치] 30장 · 6000 ms · 장별 NF NF NF - - - - - - - - - - - - - …+14 · 불일치 1회째") == 1, "…+14");
+
+    title("Q9. 특징 못 뽑음·사진 읽기 오류도 기록 — 횟수엔 안 넣음 (읽기 오류는 장 수에도 안 넣음)");
+    resetAll(3); fpMinFrames = 2;
+    fingerOn(); finger.tzQ = {FINGERPRINT_IMAGEMESS}; tick();
+    finger.img = FINGERPRINT_IMAGEFAIL; tick();
+    fingerOn(); finger.tzQ = {FINGERPRINT_IMAGEMESS, FINGERPRINT_IMAGEMESS}; tick(); tick();
+    fingerOff(); tick();
+    EXPECT(countLog("[FP 터치] 3장 · 800 ms · 장별 T6 I3 T6 T6 · 특징 못 뽑음 — 횟수에 안 넣음") == 1, "T6 I3 T6 T6 · 3장");
+    EXPECT(fpFailCount == 0, "횟수 0");
+
+    title("Q10. 2장 미만 거름: 1장짜리 불빛 10번 → 제한·알림 없음");
+    resetAll(3); fpMinFrames = 2;
+    for (int i = 0; i < 10; i++) { fingerOn(); tick(); fingerOff(); tick(); }
+    EXPECT(fpFailCount == 0 && countEvent("FP_LOCKOUT") == 0 && !fpLockedOut, "횟수 0 · 제한 없음");
+    EXPECT(countEvent("FP_SHORT_NOMATCH") == 10, "짧은 불일치 10건 기록");
+
+    title("Q11. 부팅 직후 — 보호가 풀린 뒤 1장 깜빡임 (11-29 19:00:57 의 «1회째») · 2장 미만 거름이면 안 셈");
+    resetAll(3); fpMinFrames = 2; fpBootGuard = true;
+    fingerOn(); tick(); tick();
+    fingerOff(); tick();
+    EXPECT(!fpBootGuard && countLog("부팅 때 센서 위에 있던 것이 떨어졌습니다") == 1, "부팅 보호 풀림");
+    fingerOn(); tick(); fingerOff(); tick();
+    EXPECT(fpFailCount == 0 && countEvent("FP_SHORT_NOMATCH", "frames=1,ms=200,min=2") == 1, "그 뒤 1장 깜빡임은 짧은 불일치");
+
+    title("Q12. 보류 중 키패드로 열림 → 짧은 불일치로 정리 (열리면 횟수는 어차피 0)");
+    resetAll(3); fpMinFrames = 5;
+    fingerOn(); tick(); tick(); tick();
+    changeState(STATE_OPENING_WINDOW, "KEYPAD_VERIFIED"); tick();
+    EXPECT(!fpNoMatchPending && fpFailCount == 0 && countEvent("FP_SHORT_NOMATCH") == 1, "보류 정리");
+    EXPECT(fpTouchFrames == 0, "터치 기록 비움");
 
     printf("\n결과: 통과 %d · 실패 %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
