@@ -113,7 +113,7 @@ body.hasdraft{padding-bottom:84px}
     <div class="hd">
       <img class="ico" width="56" height="56" alt="">
       <div style="font-size:20px;font-weight:700">스마트 금고</div>
-      <div class="muted small" id="lgSub">ss-esp32.local</div>
+      <div class="muted small" id="lgSub">smart-safe-e2dc70.local</div>
     </div>
     <div class="banner hide" id="lgSetup"><span id="lgSetupT"></span> <b id="lgLeft"></b></div>
     <form class="card" id="fLogin" autocomplete="off">
@@ -138,7 +138,7 @@ body.hasdraft{padding-bottom:84px}
 <section id="vMain" class="hide">
   <header class="top">
     <img class="ico" width="30" height="30" alt="">
-    <div><div class="nm">스마트 금고</div><div class="sub" id="hdSub">ss-esp32.local</div></div>
+    <div><div class="nm">스마트 금고</div><div class="sub" id="hdSub">smart-safe-e2dc70.local</div></div>
     <div class="sp"></div>
     <span class="chip" id="chWifi"><i class="dot"></i><span></span></span>
     <span class="chip" id="chSrv"><i class="dot"></i><span></span></span>
@@ -288,7 +288,7 @@ body.hasdraft{padding-bottom:84px}
 <script>
 var Q=new URLSearchParams(location.search),MOCK=location.protocol=='file:'||Q.has('draft'),$=function(s){return document.querySelector(s)},H=document.documentElement;
 var ST={LOCKED:['잠김','ok','걸쇠가 걸려 있어요.'],OPENING_WINDOW:['열 수 있음','wa','뚜껑을 당기면 열려요.',15],SOLENOID_ACTIVE:['걸쇠 푸는 중','wa','뚜껑을 살짝 밀었다가 당겨 주세요.',4],OPEN:['열림','wa','뚜껑이 열려 있어요.'],CLOSING:['닫는 중','in','스위치가 3초 눌려 있으면 잠겨요.',15],AJAR_WARNING:['덜 닫힘','ba','하이박스 잠금고리를 걸어 주세요.'],FORCED_ENTRY:['강제 개방','ba','풀지 않았는데 뚜껑이 열렸어요.']};
-var S={view:'login',mode:'normal',via:'discord',first:false,name:'ss-esp32',ip:'',st:null,sess:null,dv:'',okAt:0,done:null};
+var S={view:'login',mode:'normal',via:'discord',first:false,name:'smart-safe-e2dc70',ip:'',st:null,sess:null,dv:'',okAt:0,done:null};
 /* ==CRYPTO== 암호 도구 — HTTP 화면에서는 브라우저가 crypto.subtle 을 주지 않아(보안 연결에서만 줌) 직접 둔다.
    SHA-256 · HMAC-SHA256 · PBKDF2(32바이트) · X25519(RFC 7748). 금고 쪽은 mbedtls 의 같은 함수를 쓴다 (src/web_admin.cpp). */
 var C=(function(){
@@ -386,7 +386,7 @@ function mock(p,b,h,txt,opt){
   var sec=Math.round((Date.now()-M.since)/1000);
   var first=M.mode=='setup'&&M.factory,linked=M.mode!='setup'||M.try=='ok',ipNow=linked?'192.168.0.37':'192.168.4.1';
   if(M.try=='run'&&Date.now()-M.tryAt>2500){M.try=M.tryPass=='12345678'?'fail':'ok';linked=M.try=='ok';ipNow=linked?'192.168.0.37':'192.168.4.1'}
-  if(p=='/api/hello')return r({_code:200,mode:M.mode,first:first,via:first?'first':(M.mode=='setup'||!M.linked)?'lcd':'discord',link:M.linked?'done':'none',ip:ipNow,dsn:first?'SSPI-SAFE-E2DC70':undefined,name:'ss-esp32',build:'2026-11-29 17:40',lock:M.lockLeft,sealed:M.sealed,setupLeft:M.left});
+  if(p=='/api/hello')return r({_code:200,mode:M.mode,first:first,via:first?'first':(M.mode=='setup'||!M.linked)?'lcd':'discord',link:M.linked?'done':'none',ip:ipNow,dsn:first?'SSPI-SAFE-E2DC70':undefined,name:'smart-safe-e2dc70',build:'2026-11-29 17:40',lock:M.lockLeft,sealed:M.sealed,setupLeft:M.left});
   if(p=='/api/login/start'){if(M.sealed)return r({_code:423,err:'sealed'});if(M.lockLeft)return r({_code:423,err:'locked',wait:M.lockLeft});
     var bk=C.rnd(32),B=C.x25519(bk,C.BASE),n=C.rnd(16);M.hs={b:bk,B:B,n:n};return r({_code:200,b:C.hex(B),n:C.hex(n),salt:C.hex(M.salt),rounds:M.rounds})}
   if(p=='/api/login/finish'){var hs=M.hs;M.hs=null;if(!hs)return r({_code:409,err:'hs'});if(!first&&!M.code)return r({_code:401,err:'nocode'});
@@ -445,7 +445,7 @@ function scopeUi(){var sc=S.sess&&S.sess.scope,all=sc=='all',init=sc=='init';
   $('#mSetupT').textContent=init?'처음 설정 — 집 Wi-Fi 를 고르고 붙어 본 뒤 «마치기» 를 눌러 주세요.':'설정 모드 — 집 Wi-Fi 를 저장하면 붙어 보고 결과를 보여 드려요.'}
 
 function hello(){return api('/api/hello',null,{open:true}).then(function(h){
-  S.mode=h.mode;S.via=h.via||'discord';S.first=!!h.first;S.link=h.link||'done';S.name=h.name||'ss-esp32';S.ip=h.ip||'';codeUi();
+  S.mode=h.mode;S.via=h.via||'discord';S.first=!!h.first;S.link=h.link||'done';S.name=h.name||'smart-safe-e2dc70';S.ip=h.ip||'';codeUi();
   $('#lgSub').textContent=(S.first?'처음 설정 · ':'')+addr(S.ip)+' · 펌웨어 '+(h.build||'');
   $('#hdSub').textContent=addr(S.ip);if(h.dsn)$('#fDsn').textContent=h.dsn;
   $('#lgSetupT').textContent=S.first?'처음 설정이에요. 비밀번호만으로 들어와 금고를 집 Wi-Fi 에 붙이는 것만 할 수 있어요.':'설정 모드예요. 금고가 저장된 Wi-Fi 에 붙지 못해 직접 Wi-Fi 를 열었어요. 여기서는 Wi-Fi 설정만 할 수 있어요.';

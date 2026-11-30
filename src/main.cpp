@@ -2,7 +2,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>         // 저장된 Wi-Fi 이름 읽기 (포털 중 훑기)
 #include <WiFiClientSecure.h> // TLS 클라이언트 진단용
-#include <ESPmDNS.h>          // 로컬 mDNS (ss-esp32.local)
+#include <ESPmDNS.h>          // 로컬 mDNS (smart-safe-<MAC 뒤 6자리>.local — MDNS_NAME)
 #include <ArduinoOTA.h>        // 기본 무선 펌웨어 업로드
 #include <ArduinoJson.h>       // JSON 파싱/생성
 #include <time.h>             // NTP 시간 동기화
@@ -58,6 +58,9 @@ char MQTT_USER[32]  = "SSPI-SAFE-UNKNOWN";
 // 공유기·핫스팟의 «연결된 기기» 목록에 뜨는 이름(DHCP 호스트 이름) — 정하지 않으면 코어 기본값 «esp32-<MAC 뒤 3바이트>» 가 나간다.
 //   호스트 이름에는 영문·숫자·하이픈만 쓸 수 있어서(RFC 952·1123 — 밑줄 안 됨) «Smart-Safe-E2DC70» 꼴로 둔다 (2026-12-01, 사용자 «Smart_Safe-E2DC70 같은 식으로 뜨게 하되 … 문법이 맞는건지 일반적인지도 찾아보고 진행해줘» — 밑줄을 하이픈으로 바꾼 것은 에이전트 판단)
 char NET_HOST_NAME[24] = "Smart-Safe-UNKNOWN";
+// 같은 망에서 부르는 이름(mDNS · 웹 주소 · 무선 업로드) — 호스트 이름을 소문자로(주소창은 이름을 소문자로 바꿔 보낸다) · 예전 이름 ss-esp32 (2026-12-01, 사용자 «추천대로 해주고»)
+//   설정용 Wi-Fi 이름은 NET_HOST_NAME + "-Setup" (web_admin.cpp webSetupBegin)
+char MDNS_NAME[24] = "smart-safe-unknown";
 const char* MQTT_PASS  = SECRET_MQTT_PASS;
 
 // 방어선 2: 명령 무결성 및 리플레이 공격 방어용 시스템 마스터 키 (KDF 파생 원본)
@@ -79,6 +82,7 @@ void initDeviceIdentity() {
     snprintf(DEVICE_DSN, sizeof(DEVICE_DSN), "SSPI-SAFE-%02X%02X%02X", mac[3], mac[4], mac[5]);
     strncpy(MQTT_USER, DEVICE_DSN, sizeof(MQTT_USER));
     snprintf(NET_HOST_NAME, sizeof(NET_HOST_NAME), "Smart-Safe-%02X%02X%02X", mac[3], mac[4], mac[5]);   // 기기 번호와 같은 뒤 3바이트
+    snprintf(MDNS_NAME, sizeof(MDNS_NAME), "smart-safe-%02x%02x%02x", mac[3], mac[4], mac[5]);
 
     // KDF 연산: SHA256(HMAC_MASTER_KEY + ":" + macStr)
     char seed[128];
@@ -1579,8 +1583,8 @@ void startNetworkServices(bool atBoot) {
 }
 
 void setupOTA() {
-    if (MDNS.begin("ss-esp32")) {
-        Serial.println("[mDNS] ss-esp32.local 활성화 완료");
+    if (MDNS.begin(MDNS_NAME)) {
+        Serial.printf("[mDNS] %s.local 활성화 완료\n", MDNS_NAME);
     }
 
 #ifndef SECRET_OTA_PASSWORD
@@ -1589,7 +1593,7 @@ void setupOTA() {
     return;
 #else
     ArduinoOTA.setPort(3232);
-    ArduinoOTA.setHostname("ss-esp32");
+    ArduinoOTA.setHostname(MDNS_NAME);
     ArduinoOTA.setPassword(SECRET_OTA_PASSWORD);   // 값은 빌드 때 src/.env 에서 (scripts/load_firmware_secrets.py)
 
     ArduinoOTA
@@ -1613,7 +1617,7 @@ void setupOTA() {
         });
 
     ArduinoOTA.begin();
-    Serial.println("[OTA] ArduinoOTA 준비 완료 (ss-esp32.local:3232)");
+    Serial.printf("[OTA] ArduinoOTA 준비 완료 (%s.local:3232)\n", MDNS_NAME);
 #endif
 }
 

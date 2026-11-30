@@ -81,7 +81,7 @@
 | `src/.env.example` | `DERIVED_HMAC_KEY` | 참고용(빌드가 읽지 않음). 펌웨어가 실행 중에 SHA256(HMAC_MASTER_KEY + MAC) 으로 계산하는 64자리 기기별 서명 키 |
 | `src/.env.example` | `MQTT_PASS` | 금고의 브로커 계정 비밀번호. 두 브로커 passwd 의 SSPI-SAFE-XXXXXX 계정 비밀번호와 같은 값 (빌드 때 펌웨어에 들어감) |
 | `src/.env.example` | `OTA_PASSWORD` | 무선 업로드(OTA) 비밀번호. 펌웨어의 ArduinoOTA 와 esp32_ota 업로드가 같이 쓴다 (없으면 펌웨어가 OTA 를 켜지 않음) |
-| `src/.env.example` | `SETUP_AP_PASS` | 설정 모드 Wi-Fi(SSPI-SmartSafe-AP) 비밀번호, 8자 이상. 없으면 비밀번호 없이 열리고 설정은 관리자 로그인 뒤에만 된다 (빌드 때 펌웨어에 들어감) |
+| `src/.env.example` | `SETUP_AP_PASS` | 설정 모드 Wi-Fi(Smart-Safe-<기기 번호 끝 6자리>-Setup) 비밀번호, 8자 이상. 없으면 비밀번호 없이 열리고 설정은 관리자 로그인 뒤에만 된다 (빌드 때 펌웨어에 들어감) |
 <!-- doc-check:env-keys 끝 -->
 
 ---

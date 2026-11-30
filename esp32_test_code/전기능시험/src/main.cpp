@@ -1,8 +1,8 @@
 // 스마트 금고 — 전 기능 시험 스케치 v2.8 (2026-11-26 — v2.8: 게이트 켜 두기 G 를 웹(/cmd?c=G)에서도 받음 — USB 없이 5V 레귤레이터로만 켠 판을 와이파이로 시험(사용자 지시) · v2.7: 직렬 G = 게이트(IO33)를 켜 둔 채 두고 G 를 다시 보내면 끔 — 솔레노이드를 뺀 채 드레인↔GND 도통을 오래 재기(사용자 지시), 30분 상한·통전 명령이 오면 먼저 끔 · v2.6: 직렬 k = 12V 가 있을 때만 솔레노이드 1초(사용자 지시) · 직렬 g = 12V 가 없을 때만 솔레노이드 게이트(IO33)를 최대 15초 켬(도통 시험용 — 12V 있으면 거부) · v2.5: 키패드가 없을 때 ESP32 보드 BOOT 단추(IO0) = 솔레노이드 1초(사람 손으로만) · v2.4: 직렬 m = 5초마다 음계(도~도 6옥타브) 켜고 끄기, 5분 뒤 저절로 끔 · 2026-11-21 v2.3: 직렬 l = 송신 세기를 가장 낮춰 와이파이 켜기(순간 전류 가르기) · v2.2: 바로 전 재부팅이 브라운아웃이면 와이파이를 자동으로 안 켬(직렬 w) · v2.1: I2C 선 높낮이 먼저 보고 붙잡혔으면 훑기 건너뜀 · 네트워크를 맨 먼저)
 // 원래 펌웨어가 아니다. 판에 붙인 부품이 하나씩 다 도는지만 본다.
 // 핀 = 조립 배선도 ④ v7(hardware/조립 배선도).
-// v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(ss-esp32.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
-//     웹 http://ss-esp32.local/ 에서 기록을 보고 시험 단추를 누른다(/log?since=N 은 글자 그대로라 curl 로도 읽힌다).
+// v2: USB 없이 — 저장된 와이파이로 붙고, ArduinoOTA(smart-safe-<MAC 뒤 6자리>.local:3232 · 원래 펌웨어와 같은 비밀번호)로 무선 올리기,
+//     웹 http://smart-safe-<MAC 뒤 6자리>.local/ 에서 기록을 보고 시험 단추를 누른다(/log?since=N 은 글자 그대로라 curl 로도 읽힌다).
 // 기록은 사건 한 줄씩(아무 일 없는 주기 출력은 안 한다) — 직렬 115200 과 웹 둘 다로.
 //
 // 명령(직렬 글자 · 웹 단추): s 상태 · i I2C 훑기 · r RGB 돌리기 · b 부저 2.7kHz 1초 · c 부저 계속(10초 뒤 자동 끔, 다시 c = 끔)
@@ -33,7 +33,12 @@ static const uint8_t PIN_R = 26, PIN_G = 27, PIN_B = 32, PIN_BUZ = 25, PIN_SOL =
 static const uint8_t PIN_LID = 34, PIN_OT = 35, PIN_12V = 36;
 static const uint8_t CH_R = 0, CH_G = 1, CH_B = 2, CH_BUZ = 6;  // 6 = 따로 쓰는 타이머(3) — RGB 주파수와 안 엮인다
 static const float DIVIDER = (10.0f + 2.2f) / 2.2f;          // 12V 감지 분압 10k / 2.2k
-static const char *HOST = "ss-esp32";                         // 원래 펌웨어와 같은 이름 — 무선 올리기 자리가 그대로
+static char HOST[24] = "smart-safe";                          // 원래 펌웨어와 같은 이름 smart-safe-<MAC 뒤 6자리 소문자> — 무선 올리기 자리가 그대로 (hostInit)
+static void hostInit() {
+  uint8_t m[6];
+  esp_read_mac(m, ESP_MAC_WIFI_STA);
+  snprintf(HOST, sizeof(HOST), "smart-safe-%02x%02x%02x", m[3], m[4], m[5]);
+}
 
 // ---------- 기록 (직렬 + 웹용 고리 버퍼) ----------
 static const int RING = 150, LINE = 256;
@@ -726,12 +731,13 @@ static void startNet() {
 }
 static void wifiStart(bool low) {
   wifiEnabled = true;
+  hostInit();
+  WiFi.setHostname(HOST);  // WiFi.mode 보다 먼저 — 뒤에 부르면 DHCP 에 안 실린다
   WiFi.mode(WIFI_STA);
   if (low) {
     WiFi.setTxPower(WIFI_POWER_2dBm);  // 송신 세기 가장 낮게 — 이걸로는 붙고 보통 세기로만 떨어지면 전원이 순간 전류를 못 대는 것
     logf("와이파이 송신 세기 2dBm(가장 낮게)로 켬");
   }
-  WiFi.setHostname(HOST);
   WiFi.begin();
   wifiRetryAt = millis() + 30000;
 }

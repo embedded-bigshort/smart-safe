@@ -1,4 +1,4 @@
-// 웹 관리 화면 — 설정 모드(금고가 직접 여는 Wi-Fi) + 평소 화면(ss-esp32.local) — 구현은 src/web_admin.cpp
+// 웹 관리 화면 — 설정 모드(금고가 직접 여는 Wi-Fi) + 평소 화면(smart-safe-<기기 번호 끝 6자리>.local) — 구현은 src/web_admin.cpp
 //   WiFiManager 기본 포털을 대신한다. 화면 원본은 web/index.html(빌드 때 gzip 으로 줄여 넣음 — scripts/web_embed.py).
 //   ⚠ 초안 — 보드에서 아직 돌려 보지 않았다.
 //

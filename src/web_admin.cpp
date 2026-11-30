@@ -31,8 +31,9 @@ extern char DERIVED_HMAC_KEY[65];        // 기기 고유 서명 키 — 디스�
 extern char DEVICE_DSN[32];              // 기기 번호(SSPI-SAFE-MAC 뒤 6자리) — 서버가 이 번호로 금고를 알아본다 (처음 설정 화면에 보인다)
 
 // ---------- 값 ---------- (시간 값은 전부 임시값 — 에이전트 판단, 이유는 줄 끝)
-static const char SETUP_AP_SSID[] = "SSPI-SmartSafe-AP";   // 옛 WiFiManager 포털과 같은 이름 (사용 설명서와 맞추려고)
-static const char HOST_NAME[]     = "ss-esp32";
+extern char NET_HOST_NAME[24];           // 공유기 목록 이름 Smart-Safe-<MAC 뒤 6자리> (main.cpp initDeviceIdentity)
+extern char MDNS_NAME[24];               // 같은 망 주소 smart-safe-<소문자 6자리> → <이름>.local (main.cpp) — 예전 ss-esp32
+static char setupApSsid[33];             // 설정용 Wi-Fi 이름 = <공유기 목록 이름>-Setup (webSetupBegin 에서 만든다 — 예전 SSPI-SmartSafe-AP · 2026-12-01 사용자 «추천대로 해주고»)
 const unsigned long SESSION_IDLE_MS    = 10UL * 60UL * 1000UL;   // 10분 안 쓰면 끝 (공유기 관리 화면 흔한 값)
 const unsigned long SESSION_MAX_MS     = 30UL * 60UL * 1000UL;   // 써도 30분이면 끝 — 코드 한 장으로 여는 시간의 상한
 const unsigned long HANDSHAKE_MS       = 60UL * 1000UL;          // 열쇠를 맞춘 뒤 확인값이 올 때까지 (비번 해시 계산 + 여유)
@@ -208,7 +209,7 @@ static bool hostOk() {
     int colon = h.indexOf(':');
     if (colon >= 0) h = h.substring(0, colon);
     h.toLowerCase();
-    if (h == String(HOST_NAME) + ".local") return true;
+    if (h == String(MDNS_NAME) + ".local") return true;
     if (WiFi.status() == WL_CONNECTED && h == WiFi.localIP().toString()) return true;
     if (setupActive && h == WiFi.softAPIP().toString()) return true;
     return false;
@@ -321,7 +322,7 @@ static void handleHello() {
     if (linkOn && linkName[0]) d["linkName"] = linkName;
     d["ip"] = addrNow();
     if (first) d["dsn"] = DEVICE_DSN;    // 서버가 이 번호로 금고를 알아본다 — 처음 설정 화면에 보여 서버 등록과 맞춰 보게
-    d["name"] = HOST_NAME;
+    d["name"] = MDNS_NAME;
     d["build"] = buildStamp();
     d["lock"] = lockLeft;
     d["sealed"] = sealed;
@@ -801,19 +802,20 @@ void webBegin() {
 void webSetupBegin(unsigned long sec) {
     if (setupActive) return;
     WiFi.mode(WIFI_AP);                  // 옛 WiFiManager 와 같다 — 설정 모드 동안 접속 기능은 끄고 훑을 때만 켠다
+    snprintf(setupApSsid, sizeof(setupApSsid), "%s-Setup", NET_HOST_NAME);
 #ifdef SECRET_SETUP_AP_PASS
-    bool locked = strlen(SECRET_SETUP_AP_PASS) >= 8 && WiFi.softAP(SETUP_AP_SSID, SECRET_SETUP_AP_PASS);
-    if (!locked) WiFi.softAP(SETUP_AP_SSID);
+    bool locked = strlen(SECRET_SETUP_AP_PASS) >= 8 && WiFi.softAP(setupApSsid, SECRET_SETUP_AP_PASS);
+    if (!locked) WiFi.softAP(setupApSsid);
 #else
     bool locked = false;
-    WiFi.softAP(SETUP_AP_SSID);
+    WiFi.softAP(setupApSsid);
 #endif
     dns.start(53, "*", WiFi.softAPIP());
     setupActive = true;
     setupLimitMs = sec * 1000UL;
     setupLastTouchMs = millis();
     Serial.printf("[웹] 설정 모드를 열었습니다 — Wi-Fi '%s' (%s) · http://%s/ · 마지막 손길 뒤 %lu초까지 · 로그인 = 관리자 비번 + LCD 코드 (출고 비번이면 비번만 — 처음 설정)\n",
-                  SETUP_AP_SSID, locked ? "비밀번호 있음" : "비밀번호 없음 — src/.env 에 SETUP_AP_PASS 가 없거나 8자 미만",
+                  setupApSsid, locked ? "비밀번호 있음" : "비밀번호 없음 — src/.env 에 SETUP_AP_PASS 가 없거나 8자 미만",
                   WiFi.softAPIP().toString().c_str(), sec);
 }
 

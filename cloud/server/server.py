@@ -2012,7 +2012,7 @@ def _web_code_interaction(action, key, grade, channel_id, user_id, who):
                                                 "components": [], "allowed_mentions": NO_MENTIONS}}
     return 200, {"type": R_UPDATE, "data": {"content": (
         f"**🌐 웹 관리 코드 · {'열기 포함' if scope == 'a' else '설정만'}**\n# `{code}`\n"
-        f"-# {safe_link.WEB_CODE_MINUTES}분 안에 한 번 · 같은 Wi-Fi 에서 ss-esp32.local 을 열고 관리자 비번과 함께 넣어요 · 나에게만 보임 · 표식 {tag}"),
+        f"-# {safe_link.WEB_CODE_MINUTES}분 안에 한 번 · 같은 Wi-Fi 에서 smart-safe-{dsn[-6:].lower()}.local 을 열고 관리자 비번과 함께 넣어요 · 나에게만 보임 · 표식 {tag}"),
         "components": [], "allowed_mentions": NO_MENTIONS}}
 
 

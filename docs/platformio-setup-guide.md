@@ -89,7 +89,7 @@ upload_speed = 921600
 
 [env:esp32_ota]
 upload_protocol = espota
-upload_port = ss-esp32.local
+upload_port = smart-safe-e2dc70.local
 ; 무선 업로드 비밀번호는 src/.env 의 OTA_PASSWORD 를 업로드 직전에 붙인다 (scripts/load_firmware_secrets.py)
 ```
 
@@ -188,13 +188,13 @@ pio run -e esp32_ota -t upload
 
 1. 보드가 **이미 Wi-Fi 에 붙어 있어야** 합니다. 첫 업로드는 반드시 USB 입니다.
 2. 내 PC 와 보드가 **같은 네트워크**에 있어야 합니다. 게스트 Wi-Fi 나 기기 간 통신을 막는 학교 Wi-Fi 에서는 안 됩니다.
-3. `ping ss-esp32.local` 에 응답이 와야 합니다. `cannot resolve` 면 업로드도 안 됩니다.
+3. `ping smart-safe-e2dc70.local`(다른 보드는 `smart-safe-<기기 번호 끝 6자리 소문자>.local`)에 응답이 와야 합니다. `cannot resolve` 면 업로드도 안 됩니다.
 
-mDNS(같은 네트워크에서 `.local` 이름으로 기기를 찾는 방법) 이름 `ss-esp32` 와 포트 `3232` 는 `main.cpp` 와 `platformio.ini` 에 **짝으로** 들어 있고, 비밀번호는 `src/.env` 의 `OTA_PASSWORD` 하나를 펌웨어와 업로드가 같이 씁니다(값은 관리자에게 받습니다). `src/.env` 에 값이 없으면 펌웨어가 무선 업로드를 아예 켜지 않습니다.
+mDNS(같은 네트워크에서 `.local` 이름으로 기기를 찾는 방법) 이름은 펌웨어가 MAC 주소로 `smart-safe-<기기 번호 끝 6자리 소문자>` 를 만들고(`main.cpp`), `platformio.ini` 의 `upload_port` 는 그 보드 이름에 맞춥니다(지금은 `smart-safe-e2dc70.local`). 포트 `3232` 는 둘에 **짝으로** 들어 있고, 비밀번호는 `src/.env` 의 `OTA_PASSWORD` 하나를 펌웨어와 업로드가 같이 씁니다(값은 관리자에게 받습니다). `src/.env` 에 값이 없으면 펌웨어가 무선 업로드를 아예 켜지 않습니다.
 
 > **이름·포트를 한쪽만 고치면 OTA 가 깨집니다.** 바꿀 일이 생기면 두 파일을 같은 커밋에서 고치고 PR 본문에 적으세요.
 
-자세한 설명은 [ESP32 펌웨어 문서](esp32-development.md#32-mdns-ss-esp32local--arduinoota) 의 «mDNS ss-esp32.local · ArduinoOTA» 절(3-2)에 있습니다.
+자세한 설명은 [ESP32 펌웨어 문서](esp32-development.md) 의 «mDNS 이름 & ArduinoOTA» 절(3-2)에 있습니다.
 
 ---
 
@@ -209,7 +209,7 @@ Wi-Fi 이름과 비밀번호는 소스에 없습니다(깃허브에 올라가면
 > - 안드로이드: 모바일 핫스팟 → **AP 대역** → **2.4GHz**
 > - 아이폰: 개인용 핫스팟 → **«호환성 최대화»** 켜기
 
-1. 보드에 전원을 넣으면 **`SSPI-SmartSafe-AP`** 라는 Wi-Fi 가 뜹니다(비밀번호 없음).
+1. 보드에 전원을 넣으면 **`Smart-Safe-<기기 번호 끝 6자리>-Setup`** 라는 Wi-Fi 가 뜹니다(비밀번호 없음).
 2. 폰으로 거기 접속합니다. 설정 화면이 저절로 안 뜨면 브라우저에서 **`192.168.4.1`** 로 들어갑니다.
 3. 쓸 Wi-Fi 를 고르고 비밀번호를 넣어 저장합니다.
    - 목록에 안 보이면 위 2.4GHz 문제일 가능성이 가장 큽니다.
