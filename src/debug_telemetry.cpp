@@ -87,8 +87,10 @@ static unsigned long dbgOnAt = 0, lastSnapAt = 0, lastInfoAt = 0, lastModAt = 0,
 static bool snapWanted = false, infoWanted = false, modWanted = false;
 static uint32_t lastSig = 0;
 
-// 루프 간격 (구간마다 다시 센다)
+// 루프 간격 (구간마다 다시 센다) + 부팅·켬 뒤 쌓이는 것 (snap 이 칸 넘침으로 버려져도 남게)
 static uint32_t loopPrevUs = 0, loopMaxUs = 0, loopCount = 0;
+static uint32_t loopMaxEverUs = 0, loopSlowCount = 0;
+const uint32_t DBG_LOOP_SLOW_US = 500000;     // 금고 태스크가 이보다 오래 한 바퀴를 못 돌면 «느린 바퀴» 로 세고 기록 한 줄 (키패드·뚜껑 감시가 그만큼 멈춤)
 // 구간의 핀 바뀜 (쌓이는 수의 차)
 static uint32_t lidFlipsAtSnap = 0, otFlipsAtSnap = 0;
 // 아날로그 구간 통계
@@ -344,6 +346,8 @@ static void sendSnap(unsigned long now) {
     // 루프 · 힙 · 연결
     d["loop_max_ms"] = (loopMaxUs + 500) / 1000;
     d["loop_n"] = loopCount;
+    d["loop_max_all_ms"] = (loopMaxEverUs + 500) / 1000;   // 켠 뒤 가장 긴 한 바퀴
+    d["loop_slow"] = loopSlowCount;                       // 켠 뒤 DBG_LOOP_SLOW_US 넘은 바퀴 수
     loopMaxUs = 0;
     loopCount = 0;
     d["heap"] = ESP.getFreeHeap();
@@ -540,6 +544,7 @@ static void dbgStartNow(unsigned long now) {
     dbgOnAt = now;
     loopPrevUs = 0;
     loopMaxUs = loopCount = 0;
+    loopMaxEverUs = loopSlowCount = 0;
     lidFlipsAtSnap = lidFlipTotal;
     otFlipsAtSnap = otFlipTotal;
     adcReset();
@@ -605,6 +610,12 @@ void dbgLoopMark() {
     if (loopPrevUs) {
         uint32_t d = us - loopPrevUs;
         if (d > loopMaxUs) loopMaxUs = d;
+        if (d > loopMaxEverUs) loopMaxEverUs = d;
+        if (d >= DBG_LOOP_SLOW_US) {
+            loopSlowCount++;
+            Serial.printf("[디버그] 금고 태스크 한 바퀴가 %lu ms — 그동안 키패드·뚜껑 감시가 멈춰 있었음 (%lu번째 · MQTT %s · Wi-Fi %d)\n",
+                          (unsigned long)(d / 1000), (unsigned long)loopSlowCount, mqttConnected ? "붙음" : "끊김", (int)WiFi.status());
+        }
     }
     loopPrevUs = us;
     loopCount++;
