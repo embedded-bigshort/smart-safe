@@ -100,6 +100,71 @@ services:
       - sscloud-net
 
   # ----------------------------------------------------------------------------
+  # [컨테이너 5] 시계열 DB (VictoriaMetrics 단일 노드) — 금고 전체 디버그 모드 값 저장
+  # - 고른 이유: 이 서버(2코어 · 2.4GB)에 메모리를 적게 먹는 단일 실행 파일이고, 보존 기간이 플래그 하나·HTTP 로 넣고 꺼낸다
+  #   (InfluxDB·TimescaleDB 보다 가볍다 — 글자 값은 safe_info 의 표로 넣는다)
+  # - 보존 30일 (디버그 기록 · 학기 시연까지) · 메모리 256MiB 상한 · 포트는 호스트 안(127.0.0.1)에서만 — 밖으로 안 연다
+  #   (scripts/safe_debug.py 가 ssh 로 이 서버에 들어와 curl 로 읽는다)
+  # ----------------------------------------------------------------------------
+  sscloud-tsdb:
+    image: victoriametrics/victoria-metrics:v1.157.0
+    container_name: sscloud-tsdb
+    restart: always
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=30d
+      - -httpListenAddr=:8428
+      - -memory.allowedBytes=256MiB
+      - -search.latencyOffset=2s
+    volumes:
+      - tsdb-data:/storage
+    ports:
+      - "127.0.0.1:8428:8428"
+    mem_limit: 384m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - sscloud-net
+
+  # ----------------------------------------------------------------------------
+  # [컨테이너 6] 디버그 값 수집기 — safe/01/debug·safe/01/event 를 두 브로커에서 받아 시계열 DB 에 넣는다
+  # - 원본 = cloud/collector/collector.py · 사건 기록 = /app/logs/debug-collector.jsonl (2MB × 5 회전)
+  # ----------------------------------------------------------------------------
+  sscloud-debug-collector:
+    build:
+      context: ./collector
+      dockerfile: Dockerfile
+    container_name: sscloud-debug-collector
+    restart: always
+    environment:
+      - NODE_NAME=sscloud
+      - LOCAL_BROKER_NAME=sscloud
+      - LOCAL_MQTT_HOST=sscloud-mosquitto
+      - LOCAL_MQTT_PORT=1883
+      - REMOTE_BROKER_NAME=sspi
+      - REMOTE_WSS_HOST=sspi-mqtt.hwaserbit.kr
+      - MQTT_USER=${MQTT_USER}
+      - MQTT_PASS=${MQTT_PASS}
+      - VM_URL=http://sscloud-tsdb:8428
+      - EVENT_LOG=/app/logs/debug-collector.jsonl
+    volumes:
+      - collector-logs:/app/logs
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      - sscloud-mosquitto
+      - sscloud-tsdb
+    networks:
+      - sscloud-net
+
+  # ----------------------------------------------------------------------------
   # [컨테이너 3] Cloudflare Tunnel 데몬 (Zero Trust)
   # - 외부 트래픽을 호스트 포트 개방 없이 도커 내부 네트워크(sscloud-net)로 안전하게 터널링
   # - .env 파일의 TUNNEL_TOKEN 값을 자동으로 읽어 실행합니다.
@@ -116,7 +181,7 @@ services:
       - sscloud-net
 
 # ------------------------------------------------------------------------------
-# 4개 컨테이너 간의 독립 가상 브리지 네트워크 (호스트 포트 충돌 방지)
+# 컨테이너 간의 독립 가상 브리지 네트워크 (호스트 포트 충돌 방지 — 시계열 DB 만 127.0.0.1 로 연다)
 # ------------------------------------------------------------------------------
 networks:
   sscloud-net:
@@ -126,3 +191,5 @@ volumes:
   mosquitto-data:
   mosquitto-log:
   listener-logs:
+  tsdb-data:
+  collector-logs:

@@ -228,3 +228,11 @@ void lcdEmergencyScreen() {
     lcdBacklightOff();
     Serial.printf("[LCD] 비상 화면 — 1줄 «%s»+배터리 그림 · 2줄 «OFFLINE: NO 12V» (백라이트 끔)\n", top);
 }
+
+// 디버그 모드가 읽는 값 (include/lcd.h LcdDbg) — 글자는 넣지 않는다
+void lcdDebug(LcdDbg* o) {
+    o->ok = lcdOk;
+    o->backlight = lcdOk && lcdBlBit != 0;
+    o->addr = lcdAddr;
+    o->noteOn = lcdNoteUntil != 0 && (long)(lcdNoteUntil - millis()) > 0;
+}

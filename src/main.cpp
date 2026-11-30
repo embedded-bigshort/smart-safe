@@ -26,6 +26,7 @@
 #include "notify.h"
 #include "keypad.h"
 #include "web_admin.h"
+#include "debug_telemetry.h"
 void logPump();   // 9 «부속 모듈» — 담아 둔 줄을 서버로
 
 // ==========================================
@@ -46,6 +47,7 @@ unsigned long otRetractedAfterMs = 0;
 int otAtSolenoidOn = -1;           // 켤 때의 OT — 이미 1 이었으면 바뀜으로는 확인할 수 없다
 int otStable = -1, otRaw = -1;     // 걸쇠 신호 OT (아래 otPoll 이 쓴다)
 unsigned long otRawSince = 0;
+uint32_t otFlipTotal = 0;          // 날값이 바뀐 횟수 (쌓이기만 — 디버그 모드가 구간마다 차를 본다)
 
 void solenoidOn() {
     digitalWrite(PIN_SOLENOID, HIGH);
@@ -84,6 +86,7 @@ void otPoll() {
     if (v != otRaw) {
         otRaw = v;
         otRawSince = now;
+        otFlipTotal++;
         return;
     }
     if (v == otStable || now - otRawSince < OT_DEBOUNCE_MS) return;
@@ -414,6 +417,7 @@ const unsigned long LID_PULL_SUM_MS = 120;
 const uint8_t LID_WIN_FLIP_LOG = 24;  // 대기 끝에 적는 «처음 바뀐 시각» 개수 (시리얼 → 서버 기록 칸이 64줄이라 한 줄로)
 unsigned long lidWinAt = 0;           // 지켜보는 열림 대기의 시작 시각(stateTimer) — 0 = 지켜보는 중 아님
 uint16_t lidWinFlips = 0;             // 그동안 날값이 바뀐 횟수
+uint32_t lidFlipTotal = 0;            // 날값이 바뀐 횟수 (쌓이기만 — 디버그 모드가 구간마다 차를 본다)
 uint16_t lidSecFlips = 0;             // ⚠ 진단 — 상태와 상관없이 날값이 바뀐 횟수 (v12Poll 이 1초마다 찍고 지운다 · 2026-11-30 9V 에서 뚜껑을 못 잡은 까닭 재기)
 unsigned long lidWinMaxOpenMs = 0;    // 날값 1(풀림)이 가장 길게 이어진 시간
 unsigned long lidWinOpenSumMs = 0;    // 날값 1(풀림)인 시간을 모두 더한 것 (끝난 구간만 — 지금 이어지는 몫은 lidWinOpenNow 로)
@@ -469,6 +473,7 @@ void lidPoll() {
     bool flipped = false;
     if (v != lidRaw) {
         if (lidSecFlips < 0xFFFF) lidSecFlips++;
+        lidFlipTotal++;
         if (window) {
             if (lidWinFlips < LID_WIN_FLIP_LOG) {
                 unsigned long at = now - lidWinAt;
@@ -790,6 +795,18 @@ void notifyAllOff() {
     rgbWrite(0, 0, 0);
 }
 
+// 디버그 모드가 읽는 값 (include/notify.h NotifyDbg) — 부저는 LEDC 에 실제로 걸린 값(듀티·주파수)을 읽는다
+void notifyDebug(NotifyDbg* o) {
+    o->buzzing = buzzSeq != NULL;
+    o->buzzDuty = ledcRead(LEDC_CH_BUZZER);
+    o->buzzHz = o->buzzDuty ? (uint32_t)ledcReadFreq(LEDC_CH_BUZZER) : 0;
+    o->rgb[0] = rgbShown[0];
+    o->rgb[1] = rgbShown[1];
+    o->rgb[2] = rgbShown[2];
+    o->netLoss = netLossActive;
+    o->netLossMuted = netLossMuted;
+}
+
 // ==========================================
 // 6. 지문 인식 (AS608) — 등록·인식·잠금 해제 = src/fingerprint.cpp · include/fingerprint.h (2026-11-29 옮김)
 // ==========================================
@@ -886,6 +903,7 @@ static int64_t emergencySinceIndicateMs() {
     return d < 0 ? (int64_t)EMERGENCY_INDICATE_MS : d;
 }
 unsigned long v12LastPoll = 0, v12LowSince = 0;
+int v12LastMv = -1;                                 // 마지막으로 읽은 IO36 mV (디버그 모드가 읽는다)
 volatile int mqttLastAckId = -1;                    // MQTT_EVENT_PUBLISHED 가 적는다 (전원 끊김 알림이 나갔는지 보려고)
 Preferences powerStore;                             // NVS 이름공간 "power" — "batt_s" = 지금 배터리로 비상 모드에 있던 누적 초
 
@@ -1026,6 +1044,7 @@ void v12Poll() {
     if (now - v12LastPoll < V12_POLL_MS) return;
     v12LastPoll = now;
     int mv = read12mv();
+    v12LastMv = mv;
     // IO36 값 기록 (2026-11-30 — DC 잭을 뽑아도 끊김을 못 알아챈 까닭을 재려고. 사용자 «… 값을 뽑을수 있게 니가 셋팅하고
     //   내가 일정시간 뽑아봐?»). 아무 일 없을 때는 찍지 않는다: 마지막으로 찍은 값에서 100 mV 넘게 움직였을 때,
     //   또는 평소 12V(약 2000 mV)보다 낮은 동안 10초마다 한 줄. 1초에 한 줄을 넘지 않는다.
@@ -1219,6 +1238,12 @@ void processIncomingCommand(const char* jsonStr) {
                           battOnline ? " · 12V 없음 — 솔레노이드가 안 움직임" : TEMP_REMOTE_FORCE_PULL ? "" : " · TEMP_REMOTE_FORCE_PULL 꺼짐");
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL_REFUSED");
         }
+    } else if (strcmp(cmd, "DEBUG_ON") == 0 || strcmp(cmd, "DEBUG_OFF") == 0) {
+        // 전체 디버그 모드 켜기·끄기 (include/debug_telemetry.h) — 값을 보내기만 하고 부품은 안 움직여서 상태와 상관없이 받는다.
+        //   «받았다» 를 지금 상태 그대로 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
+        bool on = strcmp(cmd, "DEBUG_ON") == 0;
+        dbgSet(on, source);
+        publishEvent(stateCode(currentState), on ? "REMOTE_DEBUG_ON" : "REMOTE_DEBUG_OFF");
     } else if (strncmp(cmd, "WEB_CODE_SET:", 13) == 0) {
         // 디스코드 «🔔 알림 설정 → 🌐 웹 관리 코드» — 서버가 만든 6자리를 기기 키로 가려 보낸다 (풀기·범위·시간은 src/web_admin.cpp)
         webCodeSetCommand(cmd + 13, timestamp, nonce);
@@ -1429,7 +1454,10 @@ void setup() {
                   netOk == pdPASS ? "시작" : "못 만듦", (int)NET_TASK_CORE, (unsigned)NET_TASK_PRIO, (unsigned long)NET_TASK_STACK, xPortGetCoreID());
 
     lcdRefresh();   // 부팅 안내를 지우고 지금 상태로
-    if (powerRestored) lcdNote("12V RESTORED", 5000);   // 비상 모드에서 12V 가 돌아와 켜졌다 (디스코드에는 «금고 전원 돌아옴» 카드가 따로 간다)
+    if (powerRestored) lcdNote("12V RESTORED", 5000);
+
+    // [디버그 모드] 켜 둔 채 재부팅했으면 다시 켠다 (include/debug_telemetry.h)
+    dbgInit();   // 비상 모드에서 12V 가 돌아와 켜졌다 (디스코드에는 «금고 전원 돌아옴» 카드가 따로 간다)
 
     // 부팅 및 플래싱 잔류 시리얼 버퍼 플러시
     while (Serial.available() > 0) {
@@ -1438,6 +1466,8 @@ void setup() {
 }
 
 void loop() {
+    dbgLoopMark();   // 디버그 모드 — 루프 한 바퀴 간격 (꺼져 있으면 아무것도 안 함)
+
     // 0. MQTT 수신 큐 처리 (태스크 분리 보장)
     if (mqttCmdQueue != NULL) {
         MqttCommandMsg msg;
@@ -1491,6 +1521,9 @@ void loop() {
 
     // 3-3. 부저 다음 칸 · RGB 상태 색
     notifyTick();
+
+    // 3-4. 디버그 모드 — 아날로그 샘플 · 값 묶음 (꺼져 있으면 아무것도 안 함 · 보내는 것은 통신 태스크)
+    dbgSafeStep();
 
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
@@ -1668,6 +1701,7 @@ static void netStep() {
         flushPendingAndSync();
     }
     logPump();   // 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
+    dbgPump();   // 디버그 모드 묶음을 서버로 (꺼져 있으면 칸이 비어 있다)
 
     // Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
     //        처음 붙는 순간 네트워크 기능 시작
@@ -1865,12 +1899,16 @@ void initNTP() {
     configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com");
 }
 
+// 접속·끊김·오류 횟수 (부팅 뒤 쌓이기만 — 디버그 모드가 읽는다)
+volatile uint32_t mqttConnCount = 0, mqttDiscCount = 0, mqttErrCount = 0;
+volatile int mqttLastTlsErr = 0;
 static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
     esp_mqtt_client_handle_t client = event->client;
     switch (event->event_id) {
         case MQTT_EVENT_CONNECTED:
             Serial.println("[MQTT] MQTT_EVENT_CONNECTED - 브로커 연결 성공!");
             mqttConnected = true;
+            mqttConnCount++;
             esp_mqtt_client_subscribe(client, TOPIC_CMD, 0);
             Serial.printf("[MQTT] %s 토픽 구독 요청 완료\n", TOPIC_CMD);
 
@@ -1888,6 +1926,7 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
         case MQTT_EVENT_DISCONNECTED:
             Serial.println("[MQTT] MQTT_EVENT_DISCONNECTED - 연결 끊김");
             mqttConnected = false;
+            mqttDiscCount++;
             break;
 
         case MQTT_EVENT_SUBSCRIBED:
@@ -1923,7 +1962,9 @@ static esp_err_t mqttEventHandler(esp_mqtt_event_handle_t event) {
 
         case MQTT_EVENT_ERROR:
             Serial.println("[MQTT] MQTT_EVENT_ERROR 발생!");
+            mqttErrCount++;
             if (event->error_handle != NULL) {
+                mqttLastTlsErr = event->error_handle->esp_tls_last_esp_err;
                 Serial.printf("[MQTT] esp_tls_last_esp_err: 0x%x\n", event->error_handle->esp_tls_last_esp_err);
                 Serial.printf("[MQTT] esp_tls_stack_err: 0x%x\n", event->error_handle->esp_tls_stack_err);
                 Serial.printf("[MQTT] esp_tls_cert_verify_flags: 0x%x\n", event->error_handle->esp_tls_cert_verify_flags);
@@ -2023,6 +2064,7 @@ void changeState(SafeState newState, const char* reason) {
     lcdRefresh();
     notifyState(newState);
     publishEvent(stateCode(newState), reason);
+    dbgStateChanged();
 }
 
 void handleSerialMockInput() {

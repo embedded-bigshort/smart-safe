@@ -905,6 +905,7 @@ uint8_t  keyLastMasks[4] = {0, 0, 0, 0};         // 마지막으로 버린 훑�
 uint8_t  keyLastStuck = 0;                       // 마지막으로 뺀 붙은 행
 uint16_t keyShortCnt[16] = {0};                  // 짧게 읽힌 키 수 (열·행별)
 uint16_t keyStarCnt = 0;                         // * 가 읽힌 수
+uint32_t keyPressTotal = 0;                      // 키가 눌린 횟수 (부팅 뒤 쌓이기만 — 디버그 모드가 읽는다 · 어느 키인지는 안 센다)
 unsigned long keyDiagAt = 0;
 static int8_t keypadScan() {
     for (int r = 0; r < 4; r++) pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);   // ①
@@ -958,6 +959,7 @@ void keypadPoll() {
         keyStable = k;
         keyDownAt = now;
         keyHoldDone = false;
+        if (k >= 0) keyPressTotal++;
         if (k >= 0) netLossMute();   // 네트워크 끊김 소리만 멈춤 (키는 그대로 쓴다)
         // 키를 누르면 떠 있던 2줄 안내(«12V RESTORED» 등)를 내린다 — 안내가 2줄을 덮고 있으면 친 «*» 가 0.25초마다 다시 그리는 화면에서
         //   안내로 되덮여 «입력은 되는데 되돌아가는» 것처럼 보였다 (사용자 2026-11-28 «… 화면이 *이 뜨다가 다시 바뀌고 …»).
@@ -1230,4 +1232,29 @@ void pinWebStatus(uint16_t* fails, uint32_t* lockLeftSec, bool* sealed) {
     *sealed = pinSealed;
     long left = (long)(pinLockUntil - millis());
     *lockLeftSec = (pinLocked && left > 0) ? (uint32_t)((left + 999) / 1000) : 0;
+}
+
+// 디버그 모드가 읽는 값 (include/keypad.h KeypadDbg — 금고 태스크에서 부른다). 비번·해시·친 숫자·어느 키인지는 넣지 않는다
+void keypadDebug(KeypadDbg* o) {
+    unsigned long now = millis();
+    o->fails = pinFails;
+    o->locked = pinLocked;
+    o->lockLeftS = (pinLocked && (long)(pinLockUntil - now) > 0) ? (pinLockUntil - now) / 1000 : 0;
+    o->sealed = pinSealed;
+    o->mode = (uint8_t)keyMode;
+    o->typing = keyLen > 0;
+    o->presses = keyPressTotal;
+    uint32_t sh = 0;
+    for (int i = 0; i < 16; i++) sh += keyShortCnt[i];
+    o->shortPresses = sh;
+    o->multiHits = keyMultiHits;
+    o->stuckScans = keyStuckScans;
+    o->starPresses = keyStarCnt;
+    o->tempOn = tempLive(now);
+    o->tempMin = tempOn ? tempMin : 0;
+    o->tempLeftS = o->tempOn ? ((unsigned long)tempMin * 60000UL - (now - tempSetAt)) / 1000 : 0;
+    o->factory = pinAcc[0].used && pinAcc[0].factory;
+    uint8_t n = 0;
+    for (int i = 0; i < PIN_ACC_MAX; i++) if (pinAcc[i].used) n++;
+    o->accounts = n;
 }

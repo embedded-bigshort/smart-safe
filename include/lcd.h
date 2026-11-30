@@ -14,3 +14,6 @@ const char* lcdLinkText();                            // 통신 상태 글자 (O
 void lcdSetBacklight(bool on);                        // 백라이트 비트 — lcdInit 앞에서 끄면 켜지 않은 채로 시작
 void lcdBacklightOff();                               // 백라이트를 지금 끈다 (글자는 남는다)
 void lcdEmergencyScreen();                            // 비상 잠에 들기 직전 한 번 — 상태 + 배터리 그림 · «OFFLINE: NO 12V»
+// 디버그 모드(src/debug_telemetry.cpp)가 읽는 값 — LCD 글자는 넣지 않는다 (웹·연결 코드가 뜰 수 있다)
+struct LcdDbg { bool ok; bool backlight; uint8_t addr; bool noteOn; };
+void lcdDebug(LcdDbg* o);

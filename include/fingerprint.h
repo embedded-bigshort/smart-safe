@@ -24,3 +24,16 @@ void fpPrintStats();
 void fpSetSecurityLevelCommand(uint8_t level);
 void fpCycleRetryCommand();
 uint16_t fpCapacity();   // 센서에 넣을 수 있는 지문 수 (관리자 메뉴 «지울 번호 1~N» 안내)
+// 디버그 모드(src/debug_telemetry.cpp)가 읽는 값 — 지문 원본·템플릿은 넣지 않는다
+struct FpDbg {
+    bool avail, lost, sealed, lockedOut;
+    uint8_t fails;           // 틀린 횟수 (NVS "fp"/"fails")
+    uint32_t lockLeftS;      // 제한 남은 초
+    uint8_t noReply;         // 창 안에서 센서 답이 없던 횟수
+    uint8_t enrollStage;     // FpEnrollStage 번호 (0 = 등록 안 함)
+    uint16_t nextId;
+    uint8_t retryFrames, minFrames;
+    uint32_t touches, matched, matchedRetry, mismatched, featFail, searchErr, shortNoMatch;
+    uint16_t confMin, confMax, confAvg;
+};
+void fpDebug(FpDbg* o);

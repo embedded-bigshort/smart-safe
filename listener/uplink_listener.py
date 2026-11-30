@@ -706,6 +706,13 @@ def _flow_force_pull(now, control):
     PANEL.show_control(*control)
 
 
+def _flow_debug(on, now, control):
+    """«🧪 디버그 모드 켬/끔» / «@누른 사람 · 시각» — 세부 설정의 단추나 서버 명령줄(server.py --debug)로 바꿨을 때 (재부팅 기록 카드와 같은 꼴)."""
+    PANEL.post_record("🧪 디버그 모드 켬" if on else "🧪 디버그 모드 끔",
+                      _who_line(now, "DEBUG_ON" if on else "DEBUG_OFF"), dp.GRAY)
+    PANEL.show_control(*control)
+
+
 def _flow_force_open(title, now, ping):
     """강제 작동으로 잠김 → 열림 — 연 사람 = 바로 앞 기록 카드의 누른 사람."""
     by = _force_pull_by
@@ -719,6 +726,9 @@ def _panel_event(d, prev, state, detail):
     if detail == "STATUS_QUERY" or str(detail).startswith("RECONNECT_SYNC"):
         if state not in PROGRESS_STATES:
             PANEL.submit("상태 확인 → 조작 카드 고침", PANEL.refresh_control, *_control_args(d))
+        return
+    if detail in ("REMOTE_DEBUG_ON", "REMOTE_DEBUG_OFF"):   # 상태는 그대로 — 디버그 모드 기록 한 장 (잠김·열림 카드로 읽지 않는다)
+        PANEL.submit("디버그 모드", _flow_debug, detail == "REMOTE_DEBUG_ON", now, _control_args(d))
         return
     if detail == "REMOTE_REBOOT":            # 잠김 그대로 다시 켠다 — «잠김» 기록이 아니라 재부팅 기록 한 장
         PANEL.submit("원격 재부팅", _flow_reboot, now, _control_args(d))
@@ -1354,6 +1364,12 @@ def on_event(broker, payload, raw, retained):
         if isinstance(ts, (int, float)) and time.time() - ts > 30:
             # 금고에서 일어난 지 30초 넘게 지나 도착함 — 이 줄의 시각은 «받은 시각» 이다
             common["late_sec"] = int(time.time() - ts)
+        if detail in ("REMOTE_DEBUG_ON", "REMOTE_DEBUG_OFF"):
+            # 디버그 모드 켬·끔의 «받았다» — 금고 상태는 그대로다. 경보·덜 닫힘 중에 눌러도 경보 카드를 다시 띄우지 않게 여기서 가른다
+            record("INFO", device, "디버그 모드 " + ("켬" if detail == "REMOTE_DEBUG_ON" else "끔"), state=state, prev=prev, **common)
+            if not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                _panel_event(d, prev, state, detail)
+            return
         if state == "FORCED_ENTRY_ALARM":
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)

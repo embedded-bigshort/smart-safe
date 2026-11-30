@@ -13,6 +13,7 @@ import hmac
 import http.server
 import json
 import os
+import sys
 import secrets
 import subprocess
 import threading
@@ -242,6 +243,8 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
                    "safe:adv": "ADV_SETTINGS", "safe:reboot": "CONFIRM_REBOOT", "safe:reboot_confirm": "REBOOT",
                    # ⚠ 임시 — 솔레노이드 강제 작동: 세부 설정 → 작동 → 확인 (뺄 때 «forcepull» 로 찾는다)
                    "safe:forcepull": "CONFIRM_FORCE_PULL", "safe:forcepull_confirm": "FORCE_PULL",
+                   # 🧪 전체 디버그 모드 켜기·끄기 (관리자만 · 확인 없음 — 부품을 안 움직인다): 세부 설정 → 켜기 / 끄기
+                   "safe:debug:on": "DEBUG_ON", "safe:debug:off": "DEBUG_OFF",
                    # 👥 사용자 관리 (관리자만) — 아래 «…:» 로 끝나는 이름은 뒤에 디스코드 숫자 ID 가 붙는다
                    "safe:users": "USER_LIST", "safe:users:back": "USER_LIST", "safe:users:pick": "USER_PICK",
                    "safe:fp:enroll:": "USER_ENROLL", "safe:fp:bind:": "USER_BIND", "safe:pw:bind:": "USER_PW_BIND",
@@ -253,7 +256,8 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
 # 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
 EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY",
                    "REBOOT": ("REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED"),   # 재부팅은 잠김일 때만 — 아니면 거절 응답
-                   "FORCE_PULL": ("REMOTE_FORCE_PULL", "REMOTE_FORCE_PULL_REFUSED")}   # ⚠ 임시 — 잠김·열림 대기일 때만
+                   "FORCE_PULL": ("REMOTE_FORCE_PULL", "REMOTE_FORCE_PULL_REFUSED"),   # ⚠ 임시 — 잠김·열림 대기일 때만
+                   "DEBUG_ON": "REMOTE_DEBUG_ON", "DEBUG_OFF": "REMOTE_DEBUG_OFF"}      # 디버그 모드 — 상태와 상관없이 받음
 REBOOT_BACK_WAIT_SEC = 60      # 재부팅 뒤 금고가 다시 붙기(RECONNECT_SYNC)를 기다리는 상한
 STATE_KO = {"LOCKED": "🔒 잠김", "OPENING_WINDOW": "⏳ 열림 · 곧 자동 잠금", "SOLENOID_ACTIVE": "🚪 문 열림",
             "OPEN": "🚪 문 열림", "CLOSING": "🚪 닫는 중", "AJAR_WARNING": "⚠️ 덜 닫힘", "FORCED_ENTRY_ALARM": "🚨 경보 중"}
@@ -349,12 +353,12 @@ def _settings_message(prefs, ephemeral=True, admin=False):
                  "accessory": {"type": 2, "style": 1, "label": "관리", "custom_id": "safe:users"}},
                 {"type": 9, "components": [{"type": 10, "content": "**🌐 웹 관리 코드**\n-# 관리자만 · 웹 관리 화면 로그인용 6자리"}],
                  "accessory": {"type": 2, "style": 2, "label": "받기", "custom_id": "safe:webcode"}},
-                {"type": 9, "components": [{"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 금고 재부팅 · 강제 작동"}],
+                {"type": 9, "components": [{"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 금고 재부팅 · 강제 작동 · 디버그 모드"}],
                  "accessory": {"type": 2, "style": 2, "label": "열기", "custom_id": "safe:adv"}}] if admin else [])}]}
 
 
 def _adv_message():
-    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 금고 재부팅 · ⚠ 임시 솔레노이드 강제 작동."""
+    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 금고 재부팅 · ⚠ 임시 솔레노이드 강제 작동 · 🧪 디버그 모드."""
     return {"flags": EPHEMERAL | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS, "components": [
         {"type": 17, "accent_color": 0x99AAB5, "components": [
             {"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 나에게만 보임"},
@@ -364,7 +368,13 @@ def _adv_message():
             # ⚠ 임시 — 솔레노이드 강제 작동 (사용자 2026-11-30 «임시로 디코에 강제 재부팅 밑에 강제 솔레노이드 작동 하는걸로 넣어둬줘»)
             {"type": 9, "components": [{"type": 10, "content": "**⚡ 솔레노이드 강제 작동 (임시)**\n"
                                                                "-# 뚜껑 스위치가 말을 안 들을 때만 · 잠김일 때만 · 걸쇠가 4초 풀려요"}],
-             "accessory": {"type": 2, "style": 4, "label": "작동", "custom_id": "safe:forcepull"}}]}]}
+             "accessory": {"type": 2, "style": 4, "label": "작동", "custom_id": "safe:forcepull"}},
+            # 🧪 전체 디버그 모드 (사용자 2026-11-30 «디코에 강제 솔레노이드 구동 밑에 모드 켜고 끄고 하는 거 넣어주고»)
+            #   켜면 금고가 값 묶음을 safe/01/debug 로 보내고 수집기가 시계열 DB 에 넣는다 — 펌웨어 include/debug_telemetry.h
+            {"type": 10, "content": "**🧪 디버그 모드**\n-# 금고 값을 2초마다 서버 기록으로 보내요 · 재부팅해도 켜진 채예요"},
+            {"type": 1, "components": [
+                {"type": 2, "style": 1, "label": "켜기", "custom_id": "safe:debug:on"},
+                {"type": 2, "style": 2, "label": "끄기", "custom_id": "safe:debug:off"}]}]}]}
 
 
 def _reboot_confirm_message():
@@ -551,6 +561,14 @@ def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
             text, result = f"잠김일 때만 돼요 (지금 {STATE_KO.get(state, state)}).", f"거절 — 금고 상태 {state}"
         st, err = _webhook("PATCH", app_id, token, data={"content": text, "components": [], "allowed_mentions": NO_MENTIONS})
         log(f"[인터랙션 결과] action=FORCE_PULL {result} broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
+            f"디스코드={st}" + (f" 이유={err}" if err else ""))
+        return
+    if row and mode == "debug":   # 🧪 디버그 모드 — 누른 사람에게만 결과 한 줄 (채널에는 리스너가 기록 카드)
+        on = row.get("detail") == "REMOTE_DEBUG_ON"
+        text = ("🧪 디버그 모드를 켰어요. 금고 값이 2초마다 서버 기록에 쌓여요. 다 보면 끄기를 눌러 주세요." if on
+                else "🧪 디버그 모드를 껐어요.")
+        st, err = _webhook("PATCH", app_id, token, data={"content": text, "components": [], "allowed_mentions": NO_MENTIONS})
+        log(f"[인터랙션 결과] action={action} 금고가 받음 broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
             f"디스코드={st}" + (f" 이유={err}" if err else ""))
         return
     if row:
@@ -912,7 +930,8 @@ def handle_discord_interaction(raw_bytes, headers):
         log(f"[알림 설정] {name}={prefs[name]} user_id={user_id} 이름={who} 발행={ok}")
         # 버튼 달린 메시지를 그 자리에서 고친다 (고칠 때는 «나에게만» 플래그를 다시 주지 않는다)
         return 200, {"type": R_UPDATE, "data": _settings_message(prefs, ephemeral=False, admin=(grade == "관리자"))}
-    if action in ("ADV_SETTINGS", "CONFIRM_REBOOT", "REBOOT", "CONFIRM_FORCE_PULL", "FORCE_PULL") and grade != "관리자":
+    if action in ("ADV_SETTINGS", "CONFIRM_REBOOT", "REBOOT", "CONFIRM_FORCE_PULL", "FORCE_PULL", "DEBUG_ON", "DEBUG_OFF") \
+            and grade != "관리자":
         log(f"[세부 설정] 거부 — 관리자 아님 action={action} user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _eph("세부 설정은 디스코드 관리자 권한이 있는 사람만 쓸 수 있어요.")}
     if action == "ADV_SETTINGS":
@@ -926,7 +945,8 @@ def handle_discord_interaction(raw_bytes, headers):
         return 200, {"type": R_MESSAGE, "data": _forcepull_confirm_message()}
 
     mode = ("confirm" if key == "safe:unlock_confirm" else "reboot" if key == "safe:reboot_confirm"
-            else "forcepull" if key == "safe:forcepull_confirm" else ("slash" if itype == 2 else "card"))
+            else "forcepull" if key == "safe:forcepull_confirm" else "debug" if key.startswith("safe:debug:")
+            else ("slash" if itype == 2 else "card"))
     if mode in ("confirm", "reboot", "forcepull"):
         msg_id = str((inter.get("message") or {}).get("id", ""))
         if not _remember_once(_used_confirm_messages, msg_id):
@@ -2068,7 +2088,29 @@ class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
         # 요청 한 줄 (journald 에 바로 남게 flush)
         log(" - ".join(str(a) for a in args[:3]))
 
+def cli_debug(on):
+    """명령줄 창구 — «python server.py --debug on|off» : 디버그 모드 명령을 서명해 보내고 금고 응답을 기다려 한 줄 JSON 으로 찍는다.
+    디스코드 «🧪 디버그 모드» 단추와 같은 길(같은 명령·같은 응답 확인)이다. 컨테이너 안에서 돌린다 (서명키·브로커 계정이 거기 있다).
+    부품을 움직이는 명령(열기·강제 작동)은 이 창구에 없다. 종료 코드 0 = 금고가 받음 · 1 = 못 보냄·응답 없음."""
+    action = "DEBUG_ON" if on else "DEBUG_OFF"
+    start_offset, sent_at = _log_size(), time.time()
+    _note("ACTOR", "cli", "명령줄 창구", action=action, grade="관리자")   # 리스너 기록 카드의 «누가»
+    payload = create_signed_payload(action, "cli", dict(PAYLOAD_EXTRA_BASE), *_target_of(None))
+    log(f"[명령줄] {action} nonce={payload['nonce']}")
+    sent = publish_mqtt(TOPIC_CMD, json.dumps(payload))
+    row = _wait_for_safe_reply(action, start_offset, sent_at) if sent else None
+    took = round(time.time() - sent_at, 1)
+    out = {"action": action, "sent": sent, "replied": bool(row), "took_s": took,
+           "state": row.get("state") if row else None, "broker": row.get("broker") if row else None}
+    log(f"[명령줄 결과] {action} 보냄={sent} 응답={'있음' if row else '없음'} 걸린시간={took}s")
+    print(json.dumps(out, ensure_ascii=False), flush=True)
+    time.sleep(1.5)   # 상대 브로커 이중 발행(백그라운드)이 나갈 틈
+    return 0 if row else 1
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == "--debug" and sys.argv[2] in ("on", "off"):
+        sys.exit(cli_debug(sys.argv[2] == "on"))
     server = http.server.ThreadingHTTPServer((BIND_HOST, PORT), SafeRequestHandler)
     log(f"SSPI Primary Server running on {BIND_HOST}:{PORT} (이중 발행 대상 {REMOTE_WSS_HOST})")
     closed = discord_closed_reason()

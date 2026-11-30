@@ -671,3 +671,29 @@ uint16_t fpCapacity() {
     return finger.capacity;
 }
 
+
+// 디버그 모드가 읽는 값 (include/fingerprint.h FpDbg — 금고 태스크에서 부른다). 지문 원본·템플릿은 넣지 않는다
+void fpDebug(FpDbg* o) {
+    unsigned long now = millis();
+    o->avail = fpAvailable;
+    o->lost = fpLost;
+    o->sealed = fpSealed;
+    o->lockedOut = fpLockedOut;
+    o->fails = fpFailCount;
+    o->lockLeftS = (fpLockedOut && (long)(fpLockoutUntil - now) > 0) ? (fpLockoutUntil - now) / 1000 : 0;
+    o->noReply = fpNoReply;
+    o->enrollStage = (uint8_t)fpEnrollStage;
+    o->nextId = fpNextId;
+    o->retryFrames = fpRetryFrames;
+    o->minFrames = fpMinFrames;
+    o->touches = fpStats.touches;
+    o->matched = fpStats.matched;
+    o->matchedRetry = fpStats.matchedRetry;
+    o->mismatched = fpStats.mismatched;
+    o->featFail = fpStats.featFail;
+    o->searchErr = fpStats.searchErr;
+    o->shortNoMatch = fpStats.shortNoMatch;
+    o->confMin = fpStats.matched ? fpStats.confMin : 0;
+    o->confMax = fpStats.confMax;
+    o->confAvg = fpStats.matched ? (uint16_t)(fpStats.confSum / fpStats.matched) : 0;
+}

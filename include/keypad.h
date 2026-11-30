@@ -25,3 +25,23 @@ int pinWebAdminCheck(const uint8_t* msg, size_t len, const uint8_t* proof, uint8
 bool pinWebFactory();   // 읽기만 — 관리자 비번이 아직 출고값(0000)인가 (처음 설정 판정 — 통신 태스크에서 불러도 된다)
 bool pinWebKdf(uint8_t* salt16, uint32_t* rounds);   // 읽기만 — 관리자 비번 해시의 소금(16바이트)·반복 횟수
 void pinWebStatus(uint16_t* fails, uint32_t* lockLeftSec, bool* sealed);   // 읽기만 — 통신 태스크에서 불러도 된다
+// 디버그 모드(src/debug_telemetry.cpp)가 읽는 값 — 비번·해시·치고 있는 숫자·어느 키를 눌렀는지·일회용 번호는 넣지 않는다
+struct KeypadDbg {
+    uint16_t fails;          // 틀린 횟수 (NVS "pin"/"fails" 와 같은 값)
+    bool locked;             // 5분·30분 제한 중
+    uint32_t lockLeftS;      // 제한 남은 초
+    bool sealed;             // 30회 봉인
+    uint8_t mode;            // KeyMode 번호 (0 = 평소)
+    bool typing;             // 숫자를 치는 중 (몇 자인지는 안 싣는다)
+    uint32_t presses;        // 키가 눌린 횟수 (부팅 뒤 · 어느 키인지는 안 셈)
+    uint32_t shortPresses;   // KEY_SHORT_MS 보다 짧게 읽힌 키 (유령 키 의심)
+    uint32_t multiHits;      // 두 키 이상이 같이 읽혀 버린 훑기
+    uint32_t stuckScans;     // 붙은 행을 빼고 읽은 훑기
+    uint16_t starPresses;    // * 가 읽힌 수
+    bool tempOn;             // 일회용 비밀번호가 살아 있음
+    uint8_t tempMin;         // 그 번호의 분
+    uint32_t tempLeftS;      // 남은 초
+    bool factory;            // 관리자 비번이 아직 출고값
+    uint8_t accounts;        // 저장된 계정 수 (관리자 포함)
+};
+void keypadDebug(KeypadDbg* o);

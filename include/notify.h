@@ -15,3 +15,6 @@ void notifyTick();                 // loop() 에서 — 부저 다음 칸 · 상
 void notifyAllOff();               // 출력을 다 끈다 (OTA 시작 · 12V 끊김)
 void buzzClick();                  // 키를 누를 때마다 아주 짧은 틱
 void netLossMute();                // 키를 누르면 네트워크 끊김 소리만 멈춤
+// 디버그 모드(src/debug_telemetry.cpp)가 읽는 값 — 지금 내보내는 부저·RGB (구현은 main.cpp «5-2»)
+struct NotifyDbg { bool buzzing; uint32_t buzzDuty; uint32_t buzzHz; uint8_t rgb[3]; bool netLoss; bool netLossMuted; };
+void notifyDebug(NotifyDbg* o);
