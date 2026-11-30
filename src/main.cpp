@@ -415,6 +415,7 @@ const unsigned long LID_PULL_SUM_MS = 120;
 const uint8_t LID_WIN_FLIP_LOG = 24;  // 대기 끝에 적는 «처음 바뀐 시각» 개수 (시리얼 → 서버 기록 칸이 64줄이라 한 줄로)
 unsigned long lidWinAt = 0;           // 지켜보는 열림 대기의 시작 시각(stateTimer) — 0 = 지켜보는 중 아님
 uint16_t lidWinFlips = 0;             // 그동안 날값이 바뀐 횟수
+uint16_t lidSecFlips = 0;             // ⚠ 진단 — 상태와 상관없이 날값이 바뀐 횟수 (v12Poll 이 1초마다 찍고 지운다 · 2026-11-30 9V 에서 뚜껑을 못 잡은 까닭 재기)
 unsigned long lidWinMaxOpenMs = 0;    // 날값 1(풀림)이 가장 길게 이어진 시간
 unsigned long lidWinOpenSumMs = 0;    // 날값 1(풀림)인 시간을 모두 더한 것 (끝난 구간만 — 지금 이어지는 몫은 lidWinOpenNow 로)
 int lidWinStartRaw = -1;              // 대기 시작 때 날값 (처음 바뀐 시각 줄의 시작값)
@@ -468,6 +469,7 @@ void lidPoll() {
     }
     bool flipped = false;
     if (v != lidRaw) {
+        if (lidSecFlips < 0xFFFF) lidSecFlips++;
         if (window) {
             if (lidWinFlips < LID_WIN_FLIP_LOG) {
                 unsigned long at = now - lidWinAt;
@@ -859,6 +861,18 @@ RTC_DATA_ATTR bool     emergencyViaBrownout = false; // 전원이 처져 재부�
 RTC_DATA_ATTR int64_t  emergencyLastIndicateMs = 0; // 마지막으로 빨강·삑을 낸 시스템 시각(ms) — 딥슬립 동안에도 RTC 타이머로 이어진다
 bool v12Present = false;
 
+// ⚠ 시험 — 배터리로도 깨어 있기 (2026-11-30 사용자 «알카라인으로 바꾼거니까 와이파이 유지해서 문제없이 되는지 한번 확인 해줘
+//   펌웨어를 그렇게 해서 고쳐서 만들어봐»). true 면 12V 가 끊겨도 «전원 끊김» 을 보낸 뒤 Wi-Fi·뚜껑·키패드·지문을 그대로 두고
+//   깨어 있는다 — 잠김 중 뚜껑이 들리면 평소처럼 강제 개방 알림이 나간다. 솔레노이드는 12V 줄에만 있어 못 쓰므로 열림은 막는다.
+//   배터리 쪽 IO36 이 BATT_ONLINE_FLOOR_MV 아래로 1초 이어지면 원래대로 Wi-Fi 를 끄고 비상 잠. 처져서 재부팅되면 원래의
+//   브라운아웃 길(setup 의 비상 갈래)로 간다. false 면 예전 그대로(알림 뒤 Wi-Fi 끄고 비상 잠).
+//   계기: 새 알카라인 + 5V 쪽 1000µF 로 DC 잭을 30초 뽑은 동안 Wi-Fi 를 켠 채 재부팅 없이 버텼다(2026-11-30 02:20 실측).
+const bool TEMP_BATTERY_STAY_ONLINE = true;
+const int  BATT_ONLINE_FLOOR_MV = 1300;   // 임시값 — 입력 약 7.2V. 새 알카라인일 때 1519~1549 mV(실측). LM2596 이 버틸 입력 아래로 가기 전에 잠든다 (에이전트 판단)
+const int  V12_EXT0_SAFE_MV = 800;        // ext0 는 IO36 이 확실히 LOW 일 때만 건다 (enterEmergencySleep 주석 — 배터리 쪽 1.5V 에서 걸면 헛깸)
+bool battOnline = false;                  // 12V 없이 배터리로 깨어 있는 중
+unsigned long battOnlineSinceMs = 0, battOnlineLastIndicate = 0, battFloorSince = 0;
+
 #include <sys/time.h>
 // 시스템 시각(ms) — 딥슬립을 지나도 이어진다 (emergencySinceS 와 같은 시계)
 static int64_t sysNowMs() {
@@ -937,12 +951,15 @@ void enterEmergencySleep(int mv) {
     if (untilIndicate > 0 && untilIndicate < (int64_t)sleepMs) sleepMs = (uint64_t)untilIndicate;
     if (sleepMs < 200) sleepMs = 200;
     esp_sleep_enable_timer_wakeup(sleepMs * 1000ULL);
-    if (mv < V12_ABSENT_MV) esp_sleep_enable_ext0_wakeup(GPIO_NUM_36, 1);
+    if (mv < V12_EXT0_SAFE_MV) esp_sleep_enable_ext0_wakeup(GPIO_NUM_36, 1);   // 2026-11-30 문턱을 올리며 V12_ABSENT_MV 를 같이 쓰다 1.5V 에서도 걸렸다 — 따로 둔다
     Serial.flush();
     esp_deep_sleep_start();
 }
 
+void emergencySleepAfterLoss(int mv, int64_t sinceS);
+
 // 정상 동작 중 12V 끊김을 확인했을 때 — 출력 끄기 → «전원 끊김» 한 번 → Wi-Fi 끄기 → 비상 표시 → 딥슬립
+//   (⚠ 시험 TEMP_BATTERY_STAY_ONLINE 이면 «전원 끊김» 뒤 잠들지 않고 배터리로 깨어 있는다)
 void powerLostShutdown(int mv) {
     Serial.printf("[전원] 12V 끊김 — IO36 %d mV(입력 약 %.1fV)가 %lu ms 동안 이어짐 · 비상 모드로 들어갑니다 (상태 %s)\n",
                   mv, mv * V12_DIVIDER / 1000.0f, V12_LOSS_CONFIRM_MS, stateCode(currentState));
@@ -968,8 +985,28 @@ void powerLostShutdown(int mv) {
             }
         }
     }
+    if (TEMP_BATTERY_STAY_ONLINE) {
+        // ⚠ 시험 — 잠들지 않고 배터리로 깨어 있는다 (위 TEMP_BATTERY_STAY_ONLINE 주석). LCD 비상 화면은 지우고 평소 화면(1줄 배터리 그림)으로
+        Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · ⚠ 시험 — 배터리로 깨어 있습니다 (Wi-Fi·뚜껑·키패드·지문 그대로 · 열림은 막음 · IO36 %d mV 아래 1초면 비상 잠)\n",
+                      result, BATT_ONLINE_FLOOR_MV);
+        battOnline = true;
+        battOnlineSinceMs = millis();
+        battOnlineLastIndicate = 0;
+        battFloorSince = 0;
+        v12Present = false;
+        lcdSetBacklight(true);   // 비상 화면이 끈 백라이트를 다시 켜고 평소 화면으로 (1줄 끝 배터리 그림은 v12Present 가 본다)
+        lcdRefresh();
+        lcdNote("ON 9V BATTERY", 5000);
+        return;
+    }
     Serial.printf("[전원] «전원 끊김»(POWER_LOST) 알림 %s · %lu초마다 깨어나 12V 를 보고, %lu초마다 빨강 %lu ms·소리 %lu ms 로 알립니다\n",
                   result, EMERGENCY_CHECK_MS / 1000, EMERGENCY_INDICATE_MS / 1000, EMERGENCY_RED_MS, EMERGENCY_BEEP_MS);
+    emergencySleepAfterLoss(mv, (int64_t)time(nullptr));
+}
+
+// 12V 가 끊긴 뒤 Wi-Fi 를 끄고 비상 잠으로 — sinceS = 비상(배터리)에 들어간 시각 (배터리로 깨어 있다 넘어오면 그만큼 앞)
+void emergencySleepAfterLoss(int mv, int64_t sinceS) {
+    battOnline = false;
     netStopped = true;            // 통신 태스크가 Wi-Fi 를 더 만지지 않게 (docs/tasks.md 규칙 5)
     vTaskDelay(pdMS_TO_TICKS(30)); // 하던 한 차례를 끝낼 틈
     WiFi.disconnect(true);
@@ -977,7 +1014,8 @@ void powerLostShutdown(int mv) {
     emergencyWakes = 0;
     emergencyActive = true;
     emergencyViaBrownout = false;
-    emergencySinceS = (int64_t)time(nullptr);
+    emergencySinceS = sinceS;
+    lcdEmergencyScreen();   // 상태 + 배터리 그림 · «OFFLINE: NO 12V» 를 쓰고 백라이트 끔 (배터리로 깨어 있다 넘어올 때도)
     emergencyIndicate();
     emergencyLastIndicateMs = sysNowMs();
     enterEmergencySleep(mv);
@@ -1002,13 +1040,58 @@ void v12Poll() {
         v12LoggedMv = mv;
         v12LoggedAt = now;
     }
+    // ⚠ 진단 — 뚜껑 스위치 1초 요약: 배터리로 깨어 있는 동안은 늘, 12V 일 때는 날값이 움직였을 때만 (2026-11-30 9V 에서 뚜껑을
+    //   들어도 강제 개방이 안 잡혔다 — 흔들려서 200 ms 판정을 못 넘는지, 풀업이 없어 0 에 붙어 있는지 가르려고)
+    static unsigned long lidSecAt = 0;
+    if (now - lidSecAt >= 1000) {
+        if (battOnline || lidSecFlips > 0) {
+            Serial.printf("[뚜껑] (진단) 1초 동안 날값 바뀜 %u번 · 지금 날값 %d · 확정 %d · %s · 상태 %s\n",
+                          (unsigned)lidSecFlips, lidRaw, lidStable, battOnline ? "배터리" : "12V", stateCode(currentState));
+        }
+        lidSecFlips = 0;
+        lidSecAt = now;
+    }
     if (mv >= V12_PRESENT_MV) {
+        if (!v12Present && battOnline) {
+            // ⚠ 시험 — 배터리로 깨어 있다가 12V 가 돌아옴: 버틴 시간을 배터리 누적에 더하고 «전원 돌아옴» (꼴은 비상 잠에서 돌아올 때와 같다 + online=1)
+            unsigned long onS = (now - battOnlineSinceMs) / 1000;
+            uint32_t battS = battUsedS() + (uint32_t)onS;
+            battStore(battS);
+            battOnline = false;
+            char detail[80];
+            snprintf(detail, sizeof(detail), "12V_BACK mv=%d slept_s=%lu batt_s=%lu online=1", mv, onS, (unsigned long)battS);
+            Serial.printf("[전원] «전원 돌아옴»(POWER_RESTORED) — %s · 배터리로 깨어 있던 %lu초\n", detail, onS);
+            publishEvent("POWER_RESTORED", detail);
+        }
         if (!v12Present) {
             v12Present = true;
             Serial.printf("[전원] 12V 들어옴 — IO36 %d mV(입력 약 %.1fV) · LCD 배터리 그림 내림 · «12V RESTORED» 5초\n", mv, mv * V12_DIVIDER / 1000.0f);
             lcdNote("12V RESTORED", 5000);
         }
         v12LowSince = 0;
+        return;
+    }
+    if (battOnline) {
+        // ⚠ 시험 — 배터리로 깨어 있는 동안: 5초마다 빨강·삑(비상 잠 때와 같은 표시) · 배터리 쪽이 바닥 문턱 아래로 1초면 원래대로 비상 잠
+        if (now - battOnlineLastIndicate >= EMERGENCY_INDICATE_MS) {
+            battOnlineLastIndicate = now;
+            rgbWrite(255, 0, 0);
+            ledcWriteTone(LEDC_CH_BUZZER, BUZZER_HZ);
+            delay(EMERGENCY_BEEP_MS);
+            buzzOff();
+            if (EMERGENCY_RED_MS > EMERGENCY_BEEP_MS) delay(EMERGENCY_RED_MS - EMERGENCY_BEEP_MS);
+            rgbWrite(0, 0, 0);   // 다음 notifyTick 이 상태 색을 다시 칠한다
+        }
+        if (mv >= BATT_ONLINE_FLOOR_MV) {
+            battFloorSince = 0;
+        } else if (battFloorSince == 0) {
+            battFloorSince = now ? now : 1;
+        } else if (now - battFloorSince >= V12_LOSS_CONFIRM_MS) {
+            unsigned long onS = (now - battOnlineSinceMs) / 1000;
+            Serial.printf("[전원] ⚠ 시험 — 배터리 쪽 IO36 %d mV(입력 약 %.1fV)가 %d mV 아래로 이어짐 · 배터리로 깨어 있던 %lu초 뒤 비상 잠으로 넘어갑니다\n",
+                          mv, mv * V12_DIVIDER / 1000.0f, BATT_ONLINE_FLOOR_MV, onS);
+            emergencySleepAfterLoss(mv, (int64_t)time(nullptr) - (int64_t)onS);   // 돌아오면 slept_s 에 깨어 있던 시간까지 든다
+        }
         return;
     }
     if (mv >= V12_ABSENT_MV || !v12Present) {    // 그 사이 값은 앞 판정 유지 · 처음부터 없으면 비상 모드 아님
@@ -1125,7 +1208,7 @@ void processIncomingCommand(const char* jsonStr) {
         //   뚜껑 스위치와 상관없이 tempPullNow 와 같은 길로 솔레노이드 SOLENOID_PULSE_MS → 뒤는 기존대로(통전 끝 → 열림 → 걸쇠 → 닫는 중 → 잠김).
         //   잠김·열림 대기일 때만 받는다 — 그 밖의 상태(열림·닫는 중·경보 중)에는 걸쇠를 풀 까닭이 없다. 안전 상한 SOLENOID_MAX_ON_MS 는 그대로.
         //   «받았다» 를 지금 상태 그대로 먼저 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
-        if (TEMP_REMOTE_FORCE_PULL && (currentState == STATE_LOCKED || currentState == STATE_OPENING_WINDOW)) {
+        if (TEMP_REMOTE_FORCE_PULL && !battOnline && (currentState == STATE_LOCKED || currentState == STATE_OPENING_WINDOW)) {
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL");
             Serial.printf("[명령 집행] ⚠ 임시 — 디스코드 강제 솔레노이드: 뚜껑 스위치 없이 %lu초 켭니다\n", SOLENOID_PULSE_MS / 1000);
             if (currentState == STATE_LOCKED) changeState(STATE_OPENING_WINDOW, "REMOTE_FORCE_PULL");
@@ -1134,7 +1217,7 @@ void processIncomingCommand(const char* jsonStr) {
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
         } else {
             Serial.printf("[안내] 강제 솔레노이드는 잠김·열림 대기일 때만 (지금 %s)%s\n", stateCode(currentState),
-                          TEMP_REMOTE_FORCE_PULL ? "" : " · TEMP_REMOTE_FORCE_PULL 꺼짐");
+                          battOnline ? " · 12V 없음 — 솔레노이드가 안 움직임" : TEMP_REMOTE_FORCE_PULL ? "" : " · TEMP_REMOTE_FORCE_PULL 꺼짐");
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL_REFUSED");
         }
     } else if (strcmp(cmd, "FP_SYNC") == 0) {
@@ -1877,6 +1960,12 @@ const char* stateLabel(SafeState s) {
 }
 
 void changeState(SafeState newState, const char* reason) {
+    // ⚠ 시험 — 배터리로 깨어 있는 동안은 열림 대기로 안 간다: 솔레노이드는 12V 줄에만 있어 움직이지 않는다 (TEMP_BATTERY_STAY_ONLINE)
+    if (battOnline && newState == STATE_OPENING_WINDOW) {
+        Serial.printf("[전원] ⚠ 시험 — 12V 가 없어 열지 않습니다 (이유 %s · 지금 %s · 솔레노이드는 12V 줄에만)\n", reason, stateCode(currentState));
+        lcdNote("NO 12V CANT OPEN", 4000);
+        return;
+    }
     // 통전 상태를 벗어나면 어떤 길로 바뀌든(정해진 시간·강제 잠금·리셋·경보) 솔레노이드를 먼저 끈다
     if (newState != STATE_SOLENOID_ACTIVE) solenoidOff(reason);
     if (newState == STATE_OPENING_WINDOW) pinOnSafeOpened(reason);
