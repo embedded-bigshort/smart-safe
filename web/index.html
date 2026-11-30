@@ -46,6 +46,13 @@ button,input,select{font:inherit;color:inherit}
 .row:first-of-type{border-top:0}.row .k{flex:1}.row .v{font-weight:600;text-align:right}
 input[type=password],input[type=text],select{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--sf2);outline:none}
 input:focus{border-color:var(--ac)}
+/* 비밀번호 칸의 눈 단추 — 누르면 적은 값을 보이고, 다시 누르면 가린다 */
+.pw{position:relative}.pw input{padding-right:48px}
+.pw .eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:36px;height:36px;padding:0;border:0;border-radius:8px;background:none;color:var(--mu);cursor:pointer;display:grid;place-items:center}
+.pw .eye:hover,.pw .eye:focus-visible{color:var(--tx);background:var(--sf)}
+.pw .eye svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.pw .eye .sl{display:none}.pw.on .eye .sl{display:inline}
+img.ico{display:block;border-radius:22%}
 label{display:block;font-size:13px;color:var(--mu);margin:12px 0 6px}
 .msg{margin-top:12px;padding:10px 12px;border-radius:12px;font-size:14px;display:none}
 .msg.show{display:block}.msg.bad{background:var(--bab);color:var(--baf)}.msg.wa{background:var(--wab);color:var(--waf)}.msg.ok{background:var(--okb);color:var(--okf)}.msg.in{background:var(--inb);color:var(--inf)}
@@ -104,14 +111,14 @@ body.hasdraft{padding-bottom:84px}
 <section id="vLogin" class="wrap hide">
   <div class="login">
     <div class="hd">
-      <svg width="56" height="56"><use href="#safe"/></svg>
+      <img class="ico" width="56" height="56" alt="">
       <div style="font-size:20px;font-weight:700">스마트 금고</div>
       <div class="muted small" id="lgSub">ss-esp32.local</div>
     </div>
     <div class="banner hide" id="lgSetup"><span id="lgSetupT"></span> <b id="lgLeft"></b></div>
     <form class="card" id="fLogin" autocomplete="off">
       <label for="pin">관리자 비밀번호</label>
-      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="숫자 4~8자리">
+      <div class="pw"><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" maxlength="8" placeholder="숫자 4~8자리"><button type="button" class="eye" aria-label="비밀번호 보기" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="sl" d="M3 3l18 18"/></svg></button></div>
       <div class="where hide" id="pinWhere"><span class="wk">처음 비밀번호 (키패드에서 바꾸기 전까지)</span><div class="path"><b>0000</b></div></div>
       <div id="codeBox">
         <label for="code">인증 코드 6자리</label>
@@ -130,7 +137,7 @@ body.hasdraft{padding-bottom:84px}
 <!-- 2. 관리 화면 -->
 <section id="vMain" class="hide">
   <header class="top">
-    <svg width="28" height="28"><use href="#safe"/></svg>
+    <img class="ico" width="30" height="30" alt="">
     <div><div class="nm">스마트 금고</div><div class="sub" id="hdSub">ss-esp32.local</div></div>
     <div class="sp"></div>
     <span class="chip" id="chWifi"><i class="dot"></i><span></span></span>
@@ -192,7 +199,7 @@ body.hasdraft{padding-bottom:84px}
         <ul class="net" id="nets" style="margin-top:10px"></ul>
         <form id="fWifi" class="hide">
           <label>고른 Wi-Fi</label><input type="text" id="wfSsid" readonly>
-          <label for="wfPass">비밀번호</label><input type="password" id="wfPass" autocomplete="off">
+          <label for="wfPass">비밀번호</label><div class="pw"><input type="password" id="wfPass" autocomplete="off"><button type="button" class="eye" aria-label="비밀번호 보기" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="sl" d="M3 3l18 18"/></svg></button></div>
           <button class="btn pri wide" style="margin-top:14px" id="bWfSave">저장하고 다시 붙기</button>
         </form>
         <div class="msg" id="wfMsg"></div>
@@ -230,7 +237,7 @@ body.hasdraft{padding-bottom:84px}
         <div class="row"><span class="k">열 수 있는 시간<br><span class="muted small">인증된 뒤 뚜껑을 당길 수 있는 시간</span></span><span class="v">15초</span></div>
         <div class="row"><span class="k">걸쇠 푸는 시간<br><span class="muted small">솔레노이드에 전기를 주는 시간</span></span><span class="v">4초</span></div>
         <div class="row"><span class="k">닫힘 확인<br><span class="muted small">스위치가 이만큼 눌려 있으면 잠김</span></span><span class="v">3초</span></div>
-        <div class="row"><span class="k">덜 닫힘 알림<br><span class="muted small">이 안에 잠기지 않으면 주의음</span></span><span class="v">15초</span></div>
+        <div class="row"><span class="k">덜 닫힘 알림<br><span class="muted small">이 안에 잠기지 않으면 주의음</span></span><span class="v">5초</span></div>
       </div>
       <div class="card">
         <h2>디스코드 연결</h2>
@@ -277,6 +284,7 @@ body.hasdraft{padding-bottom:84px}
 
 <div id="modal" class="modal hide"><div class="card"><h2 id="mdT"></h2><p id="mdB" class="muted"></p><div class="ctl"><button class="btn" id="mdNo">그만두기</button><button class="btn bad" id="mdYes">확인</button></div></div></div>
 
+<script type="image/svg+xml" id="icoSvg"><!--ICON_SVG--></script>
 <script>
 var Q=new URLSearchParams(location.search),MOCK=location.protocol=='file:'||Q.has('draft'),$=function(s){return document.querySelector(s)},H=document.documentElement;
 var ST={LOCKED:['잠김','ok','걸쇠가 걸려 있어요.'],OPENING_WINDOW:['열 수 있음','wa','뚜껑을 당기면 열려요.',15],SOLENOID_ACTIVE:['걸쇠 푸는 중','wa','뚜껑을 살짝 밀었다가 당겨 주세요.',4],OPEN:['열림','wa','뚜껑이 열려 있어요.'],CLOSING:['닫는 중','in','스위치가 3초 눌려 있으면 잠겨요.',15],AJAR_WARNING:['덜 닫힘','ba','하이박스 잠금고리를 걸어 주세요.'],FORCED_ENTRY:['강제 개방','ba','풀지 않았는데 뚜껑이 열렸어요.']};
@@ -596,6 +604,16 @@ if(MOCK){
   if(Q.has('fwcheck'))setTimeout(function(){$('#bCheck').click()},900);
   if(Q.has('linkcode'))setTimeout(function(){$('#bLinkCode').click()},1500);
 }
+/* 비밀번호 칸 눈 단추 — 값을 보이기·가리기 (로그인한 뒤 칸을 비울 때는 다시 가린다) */
+function pwHide(w){var i=w.querySelector('input'),b=w.querySelector('.eye');i.type='password';w.classList.remove('on');b.setAttribute('aria-pressed','false');b.setAttribute('aria-label','비밀번호 보기')}
+[].forEach.call(document.querySelectorAll('.pw .eye'),function(b){b.onclick=function(){var w=b.parentNode,i=w.querySelector('input');
+  if(i.type!='password'){pwHide(w)}else{i.type='text';w.classList.add('on');b.setAttribute('aria-pressed','true');b.setAttribute('aria-label','비밀번호 가리기')}
+  i.focus()}});
+['#fLogin','#fWifi'].forEach(function(f){$(f).addEventListener('submit',function(){[].forEach.call(this.querySelectorAll('.pw'),pwHide)})});
+/* 아이콘 — 원본 assets/smart-safe-icon.svg 를 빌드 때 scripts/web_embed.py 가 아래 icoSvg 에 넣는다 (초안 보기는 파일 경로로) */
+(function(){var t=($('#icoSvg')||{}).textContent||'',u=t.indexOf('<svg')>=0?'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(t.trim()):'../assets/smart-safe-icon.svg';
+  var l=document.createElement('link');l.rel='icon';l.type='image/svg+xml';l.href=u;document.head.appendChild(l);
+  [].forEach.call(document.querySelectorAll('img.ico'),function(i){i.src=u})})();
 (MOCK&&Q.get('view')?draftView(Q.get('view')):hello()).then(draftSync);
 </script>
 </body>
