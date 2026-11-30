@@ -6,7 +6,7 @@
 enum SafeState {
     STATE_LOCKED,            // 닫힘/잠김 (기본)
     STATE_OPENING_WINDOW,    // 인증 성공 후 15초 열림 유예 상태 (솔레노이드 미통전)
-    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 순간 통전(SOLENOID_PULSE_MS) (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
+    STATE_SOLENOID_ACTIVE,   // 뚜껑 당김 감지 -> 솔레노이드 순간 통전(tSolMs — include/timing.h) (지금 «뚜껑 당김» = 시리얼 o 뿐 — 아래 «뚜껑 스위치»)
     STATE_OPEN,              // 열림 상태
     STATE_CLOSING,           // 닫는 중 — 걸쇠가 체결된 뒤(혀 눌림 → 펴짐) 스위치 3초 연속 눌림 대기 · 15초 안에 안 되면 덜 닫힘
     STATE_AJAR_WARNING,      // 덜 닫힘 경고 — CLOSING 에서 15초 안에 «3초 이어서 눌림» 이 안 되면 (lidPoll·loop)

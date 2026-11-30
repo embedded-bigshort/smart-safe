@@ -494,7 +494,7 @@ void tempPullNow(const char* via) {
     if (!TEMP_LOCK_NO_LID || currentState != STATE_OPENING_WINDOW) return;
     Serial.printf("[임시] ⚠ %s 인증 — 뚜껑 스위치 없이 곧바로 당긴 것으로 쳐서 솔레노이드를 켭니다 (TEMP_LOCK_NO_LID)\n", via);
     lidClosedSince = 0;
-    solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+    solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
 }
 

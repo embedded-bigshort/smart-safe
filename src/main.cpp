@@ -25,6 +25,7 @@
 #include "fingerprint.h"
 #include "notify.h"
 #include "solenoid.h"
+#include "timing.h"       // 열고 닫는 시간 (웹에서 바꿈 — NVS times)
 #include "keypad.h"
 #include "web_admin.h"
 #include "debug_telemetry.h"
@@ -252,7 +253,7 @@ QueueHandle_t mqttCmdQueue = NULL;
 
 SafeState currentState = STATE_LOCKED;
 unsigned long stateTimer = 0;
-// 열림 유예·통전·닫힘 확인 시간 = include/config.h (WINDOW_TIMEOUT_MS · SOLENOID_PULSE_MS · CLOSE_HOLD_MS)
+// 열림 유예·통전 시간 = include/timing.h (tWindowMs · tSolMs — 웹에서 바꿈, 기본값은 config.h) · 닫힘 확인 = config.h CLOSE_HOLD_MS
 
 // ---------- 뚜껑 스위치 (IO34) — 코드는 아래 «5. 뚜껑 스위치» 바로 위 lidInit()·lidPoll() ----------
 
@@ -454,7 +455,7 @@ void lidPoll() {
             Serial.printf("[뚜껑] 열림 대기 중 흔들림 — 풀림 누적 %lu ms · 바뀜 %u번 → 당긴 것으로 보고 솔레노이드를 켭니다\n",
                           lidWinOpenSumMs + openNow, (unsigned)lidWinFlips);
             lidClosedSince = 0;
-            solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+            solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
             return;
         }
@@ -467,7 +468,7 @@ void lidPoll() {
     if (v == 1) {   // 닫힘 → 열림
         lidClosedSince = 0;
         if (currentState == STATE_OPENING_WINDOW) {
-            solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+            solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
         } else if (currentState == STATE_LOCKED) {
             if (TEMP_LOCK_NO_LID) {
@@ -902,15 +903,15 @@ void processIncomingCommand(const char* jsonStr) {
         }
     } else if (strcmp(cmd, "FORCE_PULL") == 0) {
         // ⚠ 임시 — 디스코드 «⚡ 솔레노이드 강제 작동» (사유·뺄 때 = include/config.h TEMP_REMOTE_FORCE_PULL 주석).
-        //   뚜껑 스위치와 상관없이 tempPullNow 와 같은 길로 솔레노이드 SOLENOID_PULSE_MS → 뒤는 기존대로(통전 끝 → 열림 → 걸쇠 → 닫는 중 → 잠김).
+        //   뚜껑 스위치와 상관없이 tempPullNow 와 같은 길로 솔레노이드 tSolMs → 뒤는 기존대로(통전 끝 → 열림 → 걸쇠 → 닫는 중 → 잠김).
         //   잠김·열림 대기일 때만 받는다 — 그 밖의 상태(열림·닫는 중·경보 중)에는 걸쇠를 풀 까닭이 없다. 안전 상한 SOLENOID_MAX_ON_MS 는 그대로.
         //   «받았다» 를 지금 상태 그대로 먼저 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
         if (TEMP_REMOTE_FORCE_PULL && !battOnline && (currentState == STATE_LOCKED || currentState == STATE_OPENING_WINDOW)) {
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL");
-            Serial.printf("[명령 집행] ⚠ 임시 — 디스코드 강제 솔레노이드: 뚜껑 스위치 없이 %lu초 켭니다\n", SOLENOID_PULSE_MS / 1000);
+            Serial.printf("[명령 집행] ⚠ 임시 — 디스코드 강제 솔레노이드: 뚜껑 스위치 없이 %lu ms 켭니다\n", tSolMs);
             if (currentState == STATE_LOCKED) changeState(STATE_OPENING_WINDOW, "REMOTE_FORCE_PULL");
             lidClosedSince = 0;
-            solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+            solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
             changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
         } else {
             Serial.printf("[안내] 강제 솔레노이드는 잠김·열림 대기일 때만 (지금 %s)%s\n", stateCode(currentState),
@@ -1103,6 +1104,7 @@ void setup() {
     otStable = otRaw = digitalRead(PIN_OT);
     otRawSince = millis();
     Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
+    timesLoad(); // 열고 닫는 시간 — NVS times (없으면 config.h 기본값)
     lidInit();   // 뚜껑 스위치 IO34 (5 절 «뚜껑 스위치»)
 
     // [전원] 처음 12V — 부팅 때부터 없으면 비상 모드는 12V 가 한 번 들어온 뒤에만 (USB 개발 중 잠들지 않게)
@@ -1244,11 +1246,11 @@ void loop() {
             if (lidStable == 1) {
                 Serial.println("[뚜껑] 열림 대기 중 스위치가 풀려 있음 — 당긴 것으로 보고 솔레노이드를 켭니다");
                 lidClosedSince = 0;
-                solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 아래 SOLENOID_ACTIVE · 안전 상한)
+                solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 아래 SOLENOID_ACTIVE · 안전 상한)
                 changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 break;
             }
-            if (now - stateTimer >= WINDOW_TIMEOUT_MS) {
+            if (now - stateTimer >= tWindowMs) {
                 changeState(STATE_LOCKED, "TIMEOUT_EXPIRED_AUTO_LOCK");
             }
             break;
@@ -1264,7 +1266,7 @@ void loop() {
                 }
                 if (lidStable == 1) pullSeenOpen = true;
             }
-            if (now - stateTimer >= SOLENOID_PULSE_MS) {
+            if (now - stateTimer >= tSolMs) {
                 changeState(STATE_OPEN, "SOLENOID_CUTOFF");   // 통전 종료는 changeState 가 한다
             }
             break;
@@ -1759,13 +1761,13 @@ const char* stateCode(SafeState s) {
 }
 
 // 시리얼에만 쓰는 사람용 설명
-// 시간은 config.h 상수에서 만든다 — 손으로 쓴 숫자가 상수와 어긋나 «2.5s» 가 남았던 일이 있었다(2026-11-29).
+// 시간은 지금 쓰는 값(timing.h — 웹에서 바꾼 값)·config.h 상수에서 만든다 — 손으로 쓴 숫자가 상수와 어긋나 «2.5s» 가 남았던 일이 있었다(2026-11-29).
 // 부르는 곳은 changeState() 하나(금고 태스크)라 버퍼 하나로 충분하다.
 const char* stateLabel(SafeState s) {
     static char buf[32];
     switch (s) {
-        case STATE_OPENING_WINDOW:  snprintf(buf, sizeof buf, "OPENING_WINDOW (%lus)", WINDOW_TIMEOUT_MS / 1000); return buf;
-        case STATE_SOLENOID_ACTIVE: snprintf(buf, sizeof buf, "SOLENOID_ACTIVE (%lus)", SOLENOID_PULSE_MS / 1000); return buf;
+        case STATE_OPENING_WINDOW:  snprintf(buf, sizeof buf, "OPENING_WINDOW (%lu.%lus)", tWindowMs / 1000, tWindowMs % 1000 / 100); return buf;
+        case STATE_SOLENOID_ACTIVE: snprintf(buf, sizeof buf, "SOLENOID_ACTIVE (%lu.%lus)", tSolMs / 1000, tSolMs % 1000 / 100); return buf;
         case STATE_CLOSING:         snprintf(buf, sizeof buf, "CLOSING (%lus wait)", CLOSE_HOLD_MS / 1000); return buf;
         default:                    return stateCode(s);
     }
@@ -1817,7 +1819,7 @@ void handleSerialMockInput() {
             case 'o': // Open (뚜껑 당김 흉내) — lidPoll() 이 실제 들림을 볼 때와 같다 (5 절 «뚜껑 스위치»)
                 lidClosedSince = 0;
                 if (currentState == STATE_OPENING_WINDOW) {
-                    solenoidOn();   // 솔레노이드 통전 SOLENOID_PULSE_MS (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+                    solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
                     changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
                 } else if (currentState == STATE_LOCKED) {
                     lidLiftedWhileLocked(millis());   // 강제 개방 (잠근 지 2분 안이면 기록에 «최근 잠금»)

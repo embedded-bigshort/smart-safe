@@ -18,6 +18,7 @@
 #include "keypad.h"
 #include "fingerprint.h"
 #include "lcd.h"
+#include "timing.h"         // 열고 닫는 시간 — 기기 설정 탭에서 읽고 바꾼다
 #include "log_serial.h"       // ⚠ 라이브러리 include 뒤 — Serial 을 기록용으로 바꿔 끼운다
 
 // main.cpp 가 정의 — 상태 화면이 읽기만 한다 (docs/tasks.md 규칙 1)
@@ -69,14 +70,14 @@ static unsigned long hsAt = 0, lastStartMs = 0, lastLcdMs = 0;
 static uint8_t hsPriv[32], hsPub[32], hsNonce[16];
 
 // 통신 태스크 — 세션 (한 번에 하나 — 새로 로그인하면 옛 세션은 끝난다). 열쇠는 RAM 에만
-static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned long last, start; uint8_t scope; bool lcd; } sess;
+static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned long last, start; uint8_t scope; bool lcd; char tag[9]; } sess;   // tag = 로그인한 코드의 표식 (누가 바꿨나 — 서버가 표식과 받은 사람을 이어 둔다)
 
 // 금고 태스크 — 지금 살아 있는 인증 코드 (디스코드 또는 LCD). 값은 찍지 않는다
 static struct { char code[7]; uint8_t scope; bool lcd; unsigned long setAt, life; uint8_t tries; char tag[9]; } wcode;
 
 // 통신 태스크 → 금고 태스크 일 · 답 (한 번에 하나 — 웹 서버가 요청을 하나씩 처리한다)
-struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; };
-struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; char link[7]; };
+struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; uint32_t tWin, tSol; uint8_t scope; char tag[9]; };   // tWin·tSol·scope·tag = 열고 닫는 시간 저장
+struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; char link[7]; char tag[9]; };
 static QueueHandle_t jobQ = NULL, doneQ = NULL;
 static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 답을 보낸 뒤 이때 다시 켠다
 
@@ -418,6 +419,7 @@ static void handleLoginFinish() {
         sess.last = sess.start = millis();
         sess.scope = done.scope;
         sess.lcd = done.lcd;
+        strlcpy(sess.tag, done.tag, sizeof(sess.tag));
         sess.live = true;
         uint8_t conf[32];
         char confHex[65];
@@ -522,6 +524,8 @@ static void handleStatus() {
     d["up"] = millis() / 1000;
     d["scope"] = scopeName(sess.scope);
     d["sessLeft"] = (SESSION_MAX_MS - (millis() - sess.start)) / 1000;
+    d["tWin"] = tWindowMs;   // 열고 닫는 시간 — 화면의 «남은 초» 고리·열기 확인 문구가 이 값을 쓴다
+    d["tSol"] = tSolMs;
     sendJson(200, d);
 }
 
@@ -551,6 +555,56 @@ static void handleReboot() {
     WebDoneMsg done;
     if (!askSafeKind(WEB_JOB_REBOOT, &done)) { sendErr(503, "busy"); return; }
     replyCmd(done.code, "다시 켜기");
+}
+
+// 열고 닫는 시간 (기기 설정 탭) — 지금 값 · 기본값 · 받는 범위 (include/timing.h).
+//   닫힘 확인·덜 닫힘은 아직 상수라 화면에 글자로만 있다 — 뚜껑 모듈 이슈 #3 뒤에 같은 방식으로 붙인다
+static void handleTimes() {
+    if (!guard(NEED_SET)) return;
+    JsonDocument d;
+    d["win"] = tWindowMs;
+    d["sol"] = tSolMs;
+    d["winDef"] = WINDOW_TIMEOUT_MS;
+    d["solDef"] = SOLENOID_PULSE_MS;
+    d["winMin"] = TIMES_WIN_MIN_MS;
+    d["winMax"] = TIMES_WIN_MAX_MS;
+    d["solMin"] = TIMES_SOL_MIN_MS;
+    d["solMax"] = TIMES_SOL_MAX_MS;
+    d["step"] = TIMES_STEP_MS;
+    sendJson(200, d);
+}
+
+// 저장 — 몸통 win=<ms>&sol=<ms>. 범위는 여기서 한 번 보고, 잠김 확인·NVS 쓰기·기록·사건은 금고 태스크가 한다 (값은 다음 열기부터).
+//   «설정만» 코드로 연 세션도 된다 (사용자 2026-12-01 «설정만으로도» — 범위가 정해져 있고 금고를 열지는 않는다). 처음 설정 세션은 안 된다
+static void handleTimesSave() {
+    if (!guard(NEED_SET)) return;
+    String w = bodyArg("win"), s = bodyArg("sol");
+    char *e1 = NULL, *e2 = NULL;
+    unsigned long win = strtoul(w.c_str(), &e1, 10), sol = strtoul(s.c_str(), &e2, 10);
+    if (w.length() == 0 || w.length() > 6 || *e1 || s.length() == 0 || s.length() > 6 || *e2 || !timesValid(win, sol)) {
+        Serial.printf("[웹] 열고 닫는 시간 — 범위 밖 값이라 받지 않았습니다 (win=%.8s · sol=%.8s)\n", w.c_str(), s.c_str());
+        sendErr(400, "range");
+        return;
+    }
+    WebJobMsg j;
+    memset(&j, 0, sizeof(j));
+    j.kind = WEB_JOB_TIMES;
+    j.tWin = win;
+    j.tSol = sol;
+    j.scope = sess.scope;
+    strlcpy(j.tag, sess.tag, sizeof(j.tag));
+    strlcpy(j.ip, server.client().remoteIP().toString().c_str(), sizeof(j.ip));
+    WebDoneMsg done;
+    if (!askSafe(&j, &done)) { sendErr(503, "busy"); return; }
+    if (done.code == WEB_REFUSED_STATE) { sendErr(409, "state"); return; }
+    if (done.code == WEB_BAD_VALUE) { sendErr(400, "range"); return; }
+    if (done.code == WEB_FAILED) { sendErr(500, "nvs"); return; }
+    JsonDocument d;
+    d["ok"] = true;
+    d["same"] = done.code == WEB_UNCHANGED;
+    d["win"] = tWindowMs;
+    d["sol"] = tSolMs;
+    sendJson(200, d);
 }
 
 static void handleScan() {
@@ -791,6 +845,8 @@ void webBegin() {
     server.on("/api/wifi/forget", HTTP_POST, handleWifiForget);
     server.on("/api/setup/finish", HTTP_POST, handleSetupFinish);
     server.on("/api/link/code", HTTP_POST, handleLinkCode);
+    server.on("/api/times", HTTP_GET, handleTimes);
+    server.on("/api/times", HTTP_POST, handleTimesSave);
     server.on("/api/fw/check", HTTP_GET, handleFwCheck);
     server.on("/api/fw/upload", HTTP_POST, handleUploadDone, handleUploadChunk);
     server.onNotFound(handleNotFound);
@@ -995,6 +1051,7 @@ void webSafeStep() {
         pinWebStatus(&before, &w2, &s2);
         d.code = (int8_t)pinWebAdminCheck(j.msg, LOGIN_MSG_BASE, j.proof, d.key, &d.wait, &d.fails, true);
         d.scope = SCOPE_INIT;
+        strlcpy(d.tag, "first", sizeof(d.tag));
         char detail[48];
         if (d.code == PIN_WEB_FACTORY) {
             snprintf(detail, sizeof(detail), "tag=first,scope=init,ip=%s", j.ip);
@@ -1018,6 +1075,7 @@ void webSafeStep() {
             if (d.code == PIN_WEB_OK || d.code == PIN_WEB_FACTORY) {
                 d.scope = wcode.scope;
                 d.lcd = wcode.lcd;
+                strlcpy(d.tag, wcode.lcd ? "lcd" : wcode.tag, sizeof(d.tag));
                 if (d.code == PIN_WEB_OK) {
                     snprintf(detail, sizeof(detail), "tag=%s,scope=%s,ip=%s", wcode.lcd ? "lcd" : wcode.tag, scopeName(wcode.scope), j.ip);
                     publishEvent("PIN_WEB_LOGIN", detail);   // 디스코드에 «웹 관리자 로그인» — 모르는 로그인이면 바로 알게
@@ -1077,6 +1135,38 @@ void webSafeStep() {
             strlcpy(d.link, lcode.code, sizeof(d.link));
             Serial.printf("[웹] 디스코드 연결 코드를 띄웠습니다 (%lu분 · 값은 찍지 않음)\n", LINK_CODE_MS / 60000UL);
             d.code = WEB_DONE;
+        }
+    } else if (j.kind == WEB_JOB_TIMES) {
+        // 열고 닫는 시간 — 잠김일 때만 바꾼다(열려 있는 도중에 시간이 바뀌지 않게 → 다음 열기부터). 누가 = 코드 표식(서버가 표식과
+        //   디스코드에서 코드를 받은 사람을 이어 둔다 · LCD 코드면 lcd) · IP. 사건 PIN_WEB_TIMES_SET 은 리스너가 기록만 한다
+        const unsigned long ow = tWindowMs, os = tSolMs;
+        char a[12], b2[12], c[12], e[12], wTxt[48], sTxt[48];
+        if (currentState != STATE_LOCKED) {
+            d.code = WEB_REFUSED_STATE;
+            Serial.printf("[웹] 열고 닫는 시간 바꾸기를 받지 않았습니다 — 잠김일 때만 바꿉니다 (지금 %s · 표식 %s · %s)\n", stateCode(currentState), j.tag, j.ip);
+        } else {
+            TimesResult r = timesSet(j.tWin, j.tSol);
+            if (r == TIMES_BAD) {
+                d.code = WEB_BAD_VALUE;
+            } else if (r == TIMES_NVS_FAIL) {
+                d.code = WEB_FAILED;
+                Serial.printf("[웹] ⚠ 열고 닫는 시간을 NVS 에 쓰지 못했습니다 — 지금 값 그대로 (열 수 있는 시간 %s · 걸쇠 푸는 시간 %s)\n",
+                              timesSec(ow, a, sizeof a), timesSec(os, b2, sizeof b2));
+            } else if (r == TIMES_SAME) {
+                d.code = WEB_UNCHANGED;
+                Serial.printf("[웹] 열고 닫는 시간 — 지금 값과 같아 저장하지 않았습니다 (표식 %s · %s)\n", j.tag, j.ip);
+            } else {
+                d.code = WEB_DONE;
+                if (ow == tWindowMs) snprintf(wTxt, sizeof wTxt, "%s 그대로", timesSec(ow, a, sizeof a));
+                else snprintf(wTxt, sizeof wTxt, "%s → %s", timesSec(ow, a, sizeof a), timesSec(tWindowMs, b2, sizeof b2));
+                if (os == tSolMs) snprintf(sTxt, sizeof sTxt, "%s 그대로", timesSec(os, c, sizeof c));
+                else snprintf(sTxt, sizeof sTxt, "%s → %s", timesSec(os, c, sizeof c), timesSec(tSolMs, e, sizeof e));
+                Serial.printf("[웹] 열고 닫는 시간을 바꿨습니다 — 열 수 있는 시간 %s · 걸쇠 푸는 시간 %s (표식 %s · %s · %s) — 다음 열기부터\n",
+                              wTxt, sTxt, j.tag, j.ip, scopeKo(j.scope));
+                char detail[96];
+                snprintf(detail, sizeof(detail), "win=%lu>%lu,sol=%lu>%lu,tag=%s,scope=%s,ip=%s", ow, tWindowMs, os, tSolMs, j.tag, scopeName(j.scope), j.ip);
+                publishEvent("PIN_WEB_TIMES_SET", detail);
+            }
         }
     } else if (j.kind == WEB_JOB_SETUP_DONE) {
         char detail[48];

@@ -7,6 +7,7 @@
 #include "fsm.h"
 #include "lcd.h"
 #include "web_admin.h"
+#include "timing.h"       // tWindowMs · tSolMs — 남은 초
 #include "solenoid.h"     // otStable — 통전 중 «PUSH LID IN / PULL NOW» 를 가른다
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤 — Serial 을 기록용으로 바꿔 끼운다
 
@@ -94,14 +95,14 @@ static const char* lcdStateText(char* buf, size_t len) {
         case STATE_LOCKED:          return "LOCKED";
         case STATE_OPENING_WINDOW: {
             unsigned long elapsed = millis() - stateTimer;
-            unsigned long left = elapsed >= WINDOW_TIMEOUT_MS ? 0 : (WINDOW_TIMEOUT_MS - elapsed + 999) / 1000;
+            unsigned long left = elapsed >= tWindowMs ? 0 : (tWindowMs - elapsed + 999) / 1000;
             snprintf(buf, len, "UNLOCKED %2lus", left);
             return buf;
         }
         case STATE_SOLENOID_ACTIVE: {
             // 통전 중 — 혀가 아직 나와 있으면(OT 0) 뚜껑을 밀어 마찰을 풀라고, 들어갔으면(OT 1) 지금 당기라고 남은 초와 함께 띄운다
             unsigned long elapsed = millis() - stateTimer;
-            unsigned long left = elapsed >= SOLENOID_PULSE_MS ? 0 : (SOLENOID_PULSE_MS - elapsed + 999) / 1000;
+            unsigned long left = elapsed >= tSolMs ? 0 : (tSolMs - elapsed + 999) / 1000;
             snprintf(buf, len, otStable == 1 ? "PULL NOW    %2lus" : "PUSH LID IN %2lus", left);
             return buf;
         }

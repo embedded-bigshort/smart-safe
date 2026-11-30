@@ -17,7 +17,7 @@
 //
 // 태스크 (docs/tasks.md 규칙):
 //   - 웹 서버·설정 모드·Wi-Fi 바꾸기·열쇠 맞추기·요청 서명 확인은 통신 태스크(netTask)가 돌린다 — webBegin · webStep · webSetup*.
-//   - 로그인 확인·코드 칸·열기·잠그기·다시 켜기·LCD 코드는 큐로 금고 태스크에 넘긴다 — loop() 의 webSafeStep 이 처리한다
+//   - 로그인 확인·코드 칸·열기·잠그기·다시 켜기·LCD 코드·열고 닫는 시간 저장은 큐로 금고 태스크에 넘긴다 — loop() 의 webSafeStep 이 처리한다
 //     (규칙 1 «상태는 금고 태스크만» · 규칙 4 «부품은 금고 태스크만» · 비번 칸·틀린 횟수도 키패드와 같은 태스크에서).
 //   - 상태 화면 값(currentState·뚜껑·걸쇠 등)은 통신 태스크가 읽기만 한다.
 #pragma once
@@ -41,7 +41,8 @@ void webLinkCommand(const char* args);
 bool webLinked();                        // 읽기만 — 디스코드에 연결된 금고인가 (config.h DISCORD_LINK_PRESET 또는 LINK_OK 를 받음)
 
 // 웹이 금고 태스크에 넘기는 일 — webCommand 의 인자 (LOGIN·LCD·SETUP_DONE·LINK_CODE 는 web_admin.cpp 가 직접 처리)
-enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD, WEB_JOB_SETUP_DONE, WEB_JOB_LINK_CODE };
+enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD, WEB_JOB_SETUP_DONE, WEB_JOB_LINK_CODE,
+                        WEB_JOB_TIMES };   // 열고 닫는 시간 저장 (web_admin.cpp 가 직접 처리 — include/timing.h)
 // webCommand 의 답
-enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1 };
+enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1, WEB_BAD_VALUE = 2, WEB_FAILED = 3, WEB_UNCHANGED = 4 };
 int webCommand(uint8_t job);             // main.cpp 가 정의 — 열기·잠그기·다시 켜기 판정은 상태 머신 쪽에 둔다

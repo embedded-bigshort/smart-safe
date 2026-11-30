@@ -25,6 +25,7 @@
 #include "mbedtls/base64.h"
 #include "pins.h"
 #include "config.h"
+#include "timing.h"   // c_win_ms · c_sol_ms = 지금 쓰는 값
 #include "fsm.h"
 #include "keypad.h"
 #include "fingerprint.h"
@@ -451,8 +452,8 @@ static void sendMod(unsigned long now) {
     d["lcd_ok"] = l.ok;
     d["lcd_addr"] = l.addr;
     // 설정 상수 (판을 바꿀 때 값이 실제로 바뀌었는지 보려고)
-    d["c_sol_ms"] = SOLENOID_PULSE_MS;
-    d["c_win_ms"] = WINDOW_TIMEOUT_MS;
+    d["c_sol_ms"] = tSolMs;      // 웹에서 바꾼 값이면 그 값 (include/timing.h)
+    d["c_win_ms"] = tWindowMs;
     d["c_close_ms"] = CLOSE_HOLD_MS;
     d["c_no_lid"] = TEMP_LOCK_NO_LID;
     d["c_force_pull"] = TEMP_REMOTE_FORCE_PULL;

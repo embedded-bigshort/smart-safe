@@ -3,11 +3,13 @@
 #include "pins.h"       // PIN_SOLENOID · PIN_OT
 #include "config.h"
 #include "solenoid.h"
+#include "timing.h"     // 웹에서 받는 걸쇠 푸는 시간 상한 — 안전 상한과 대조
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤 — Serial 을 기록용으로 바꿔 끼운다
 
 // ---------- 솔레노이드 구동 (Q1) ----------
-// 상태 머신이 SOLENOID_PULSE_MS 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
+// 상태 머신이 tSolMs(웹 «걸쇠 푸는 시간» · 기본 SOLENOID_PULSE_MS) 만큼만 켠다. 그와 따로, 어떤 길로 켜졌든 SOLENOID_MAX_ON_MS 를 넘기면 loop() 가 끈다(코일 과열을 막는 안전 상한).
 static const unsigned long SOLENOID_MAX_ON_MS = 5000;  // 판매처 표기 통전 한도 10초 안쪽 (에이전트 판단)
+static_assert(TIMES_SOL_MAX_MS < SOLENOID_MAX_ON_MS, "웹에서 받는 걸쇠 푸는 시간 상한은 안전 상한보다 짧아야 한다 (include/timing.h)");
 unsigned long solenoidOnAt = 0;    // 켠 시각 — 0 = 꺼짐
 bool otSeenRetracted = false;      // 이번 통전 동안 OT 가 0 → 1(걸쇠 들어감)로 바뀐 적이 있는가
 static unsigned long otRetractedAfterMs = 0;
