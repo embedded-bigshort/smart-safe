@@ -7,10 +7,10 @@
 #include "fsm.h"
 #include "lcd.h"
 #include "web_admin.h"
+#include "solenoid.h"     // otStable — 통전 중 «PUSH LID IN / PULL NOW» 를 가른다
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤 — Serial 을 기록용으로 바꿔 끼운다
 
 // main.cpp 에 있는 값 (읽기만)
-extern int otStable;                    // 걸쇠 신호 — 통전 중 «PUSH LID IN / PULL NOW» 를 가른다
 extern volatile bool mqttConnected;     // 서버에 붙어 있나
 // ==========================================
 // 5-1. LCD 상태 표시 (I2C 1602 · PCF8574 뒷판 · 라이브러리 없이)
