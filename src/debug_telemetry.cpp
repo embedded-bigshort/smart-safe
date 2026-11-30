@@ -90,7 +90,11 @@ static uint32_t lastSig = 0;
 // 루프 간격 (구간마다 다시 센다) + 부팅·켬 뒤 쌓이는 것 (snap 이 칸 넘침으로 버려져도 남게)
 static uint32_t loopPrevUs = 0, loopMaxUs = 0, loopCount = 0;
 static uint32_t loopMaxEverUs = 0, loopSlowCount = 0;
-const uint32_t DBG_LOOP_SLOW_US = 500000;     // 금고 태스크가 이보다 오래 한 바퀴를 못 돌면 «느린 바퀴» 로 세고 기록 한 줄 (키패드·뚜껑 감시가 그만큼 멈춤)
+const uint32_t DBG_LOOP_SLOW_US = 500000;
+// loop 구간별 시간 (main.cpp loop() 의 dbgSeg(번호) — 느린 바퀴가 어디서 시간을 썼는지 가르려고). 이름은 기록 줄에만 쓴다
+static const char* const SEG_NAME[DBG_SEGS] = {"?", "명령큐", "웹", "시리얼", "지문", "키패드", "12V", "뚜껑·걸쇠", "LCD", "부저·RGB",
+                                               "디버그", "상태기계", "쉼(delay)"};
+static uint32_t segPrevUs = 0, segCur[DBG_SEGS], segMaxInfo[DBG_SEGS];     // 금고 태스크가 이보다 오래 한 바퀴를 못 돌면 «느린 바퀴» 로 세고 기록 한 줄 (키패드·뚜껑 감시가 그만큼 멈춤)
 // 구간의 핀 바뀜 (쌓이는 수의 차)
 static uint32_t lidFlipsAtSnap = 0, otFlipsAtSnap = 0;
 // 아날로그 구간 통계
@@ -411,6 +415,13 @@ static void sendInfo(unsigned long now) {
     TaskHandle_t tm = xTaskGetHandle("esp_timer");
     if (tm) d["stk_timer"] = uxTaskGetStackHighWaterMark(tm);
     d["cpu_mhz"] = ESP.getCpuFreqMHz();
+    // loop 구간별 가장 길었던 한 바퀴 몫 (지난 info 뒤 · ms) — sg1 명령큐 … sg12 쉼 (SEG_NAME 순서)
+    for (int i = 1; i < DBG_SEGS; i++) {
+        char k[6];
+        snprintf(k, sizeof k, "sg%d", i);
+        d[k] = (segMaxInfo[i] + 500) / 1000;
+        segMaxInfo[i] = 0;
+    }
     dbgQueue(d);
     lastInfoAt = now;
 }
@@ -604,21 +615,46 @@ void dbgSet(bool on, const char* via) {
     }
 }
 
+void dbgSeg(uint8_t id) {
+    if (!dbgOn || id >= DBG_SEGS) return;
+    uint32_t us = micros();
+    segCur[id] += us - segPrevUs;
+    segPrevUs = us;
+}
+
 void dbgLoopMark() {
     if (!dbgOn) return;
     uint32_t us = micros();
+    if (segPrevUs) segCur[DBG_SEGS - 1] += us - segPrevUs;   // 앞 바퀴 끝 표시부터 지금까지 = delay(10) 과 그사이 다른 태스크
+    for (int i = 0; i < DBG_SEGS; i++) if (segCur[i] > segMaxInfo[i]) segMaxInfo[i] = segCur[i];
     if (loopPrevUs) {
         uint32_t d = us - loopPrevUs;
         if (d > loopMaxUs) loopMaxUs = d;
         if (d > loopMaxEverUs) loopMaxEverUs = d;
         if (d >= DBG_LOOP_SLOW_US) {
             loopSlowCount++;
-            Serial.printf("[디버그] 금고 태스크 한 바퀴가 %lu ms — 그동안 키패드·뚜껑 감시가 멈춰 있었음 (%lu번째 · MQTT %s · Wi-Fi %d)\n",
-                          (unsigned long)(d / 1000), (unsigned long)loopSlowCount, mqttConnected ? "붙음" : "끊김", (int)WiFi.status());
+            // 어느 구간이 시간을 썼나 — 큰 셋
+            int top[3] = {-1, -1, -1};
+            for (int i = 1; i < DBG_SEGS; i++) {
+                for (int j = 0; j < 3; j++) {
+                    if (top[j] < 0 || segCur[i] > segCur[top[j]]) {
+                        for (int k = 2; k > j; k--) top[k] = top[k - 1];
+                        top[j] = i;
+                        break;
+                    }
+                }
+            }
+            char seg[96];
+            snprintf(seg, sizeof seg, "%s %lu · %s %lu · %s %lu ms", SEG_NAME[top[0]], (unsigned long)(segCur[top[0]] / 1000),
+                     SEG_NAME[top[1]], (unsigned long)(segCur[top[1]] / 1000), SEG_NAME[top[2]], (unsigned long)(segCur[top[2]] / 1000));
+            Serial.printf("[디버그] 금고 태스크 한 바퀴가 %lu ms — 그동안 키패드·뚜껑 감시가 멈춰 있었음 (%lu번째 · MQTT %s · Wi-Fi %d · 구간 %s)\n",
+                          (unsigned long)(d / 1000), (unsigned long)loopSlowCount, mqttConnected ? "붙음" : "끊김", (int)WiFi.status(), seg);
         }
     }
     loopPrevUs = us;
     loopCount++;
+    memset(segCur, 0, sizeof segCur);
+    segPrevUs = us;
 }
 
 void dbgStateChanged() {

@@ -19,6 +19,8 @@ void dbgInit();                            // setup() 끝에서 한 번 — NVS 
 bool dbgEnabled();
 void dbgSet(bool on, const char* via);     // 금고 태스크 — 원격 명령에서. 바뀌면 NVS 에 적는다
 void dbgLoopMark();                        // loop() 맨 앞 — 루프 한 바퀴 간격을 잰다 (꺼져 있으면 아무것도 안 함)
+const uint8_t DBG_SEGS = 13;               // loop 구간 수 (0 = 안 씀 · 12 = 끝 표시부터 다음 바퀴까지 = delay)
+void dbgSeg(uint8_t id);                   // loop() 각 구간 끝 — 그 구간이 쓴 시간을 더한다 (느린 바퀴의 원인 가르기)
 void dbgSafeStep();                        // loop() 에서 — 아날로그 샘플 · 묶음 만들기 (꺼져 있으면 아무것도 안 함)
 void dbgStateChanged();                    // changeState 끝 — 다음 dbgSafeStep 에 곧바로 snap 한 장
 void dbgPump();                            // netStep 에서 — 만든 묶음을 브로커로 (통신 태스크)

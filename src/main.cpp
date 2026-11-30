@@ -1475,9 +1475,11 @@ void loop() {
             processIncomingCommand(msg.payload);
         }
     }
+    dbgSeg(1);
 
     // 0-0. 웹 관리 화면이 넘긴 일 — 로그인 확인·열기·잠그기·다시 켜기 (통신 태스크 → 금고 태스크, src/web_admin.cpp)
     webSafeStep();
+    dbgSeg(2);
 
     // 0-1. 무선 업로드가 시작됐으면(통신 태스크가 otaActive 를 세움) 출력을 끄고 LCD 에 안내한 뒤, 끝날 때까지 금고 동작을 멈춘다
     //      — 전에 loop 하나일 때도 업로드 중에는 아무것도 안 돌았다(같은 동작). 부품은 금고 태스크만 만진다 (docs/tasks.md 규칙 4)
@@ -1500,30 +1502,38 @@ void loop() {
 
     // 2. 시리얼 가상 테스트 명령어 입력 처리
     handleSerialMockInput();
+    dbgSeg(3);
 
     // 3. 지문 — 등록 단계 진행, 잠김 상태에서 인식 (센서가 없으면 둘 다 바로 돌아간다)
     fpEnrollStep();
     fpPoll();
+    dbgSeg(4);
 
     // 3-0. 키패드 — 비밀번호 입력·등록 (잠김 상태에서만 열기)
     keypadPoll();
+    dbgSeg(5);
 
     // 3-0-1. 12V 감지 — 있다가 끊기면 비상 모드(딥슬립)로 들어가고 돌아오지 않는다
     v12Poll();
+    dbgSeg(6);
 
     // 3-1. 걸쇠 신호(OT) · 뚜껑 스위치(IO34) 읽기 · 솔레노이드 안전 상한
     otPoll();
     lidPoll();
     solenoidGuard();
+    dbgSeg(7);
 
     // 3-2. LCD — 남은 초·통신 상태 (바뀐 줄만 쓴다)
     lcdTick();
+    dbgSeg(8);
 
     // 3-3. 부저 다음 칸 · RGB 상태 색
     notifyTick();
+    dbgSeg(9);
 
     // 3-4. 디버그 모드 — 아날로그 샘플 · 값 묶음 (꺼져 있으면 아무것도 안 함 · 보내는 것은 통신 태스크)
     dbgSafeStep();
+    dbgSeg(10);
 
     // 4. 상태 머신 시간 기반 전이 로직
     unsigned long now = millis();
@@ -1686,6 +1696,7 @@ void loop() {
         default:
             break;
     }
+    dbgSeg(11);
 
     delay(10);
 }
