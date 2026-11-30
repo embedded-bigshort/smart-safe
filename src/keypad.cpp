@@ -11,11 +11,11 @@
 #include "fsm.h"
 #include "keypad.h"
 #include "security.h"     // 일회용 비밀번호 암호문 풀기 (tempPinDecrypt)
+#include "solenoid.h"     // solenoidOn — tempPullNow 가 통전
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤
 
 // main.cpp 에 있는 것
 extern unsigned long lidClosedSince;   // 뚜껑 스위치 닫힘이 시작된 시각 (tempPullNow 가 지운다)
-void solenoidOn();                     // 솔레노이드 통전 (이슈 #2 로 solenoid 모듈이 되면 그 헤더로)
 uint32_t battUsedS();                  // 6-2 — 지금 배터리로 비상 모드에 있던 누적 초
 void battReplaced();                   // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 // ==========================================
