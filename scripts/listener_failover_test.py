@@ -62,6 +62,9 @@ class FakePanel:
     def refresh_control(self, *args, **kwargs):   # 상태 확인·재접속 동기화가 넘기는 함수 (submit 이 부르지 않으므로 이름만)
         pass
 
+    def show_progress(self, *args, **kwargs):     # 닫는 중·문 열림 진행 카드가 넘기는 함수 (이름만 — 10번 경우가 처음 밟음)
+        pass
+
 
 class Bus:
     """브로커 두 개. 노드마다 브로커별 연결(살았나)과, 연결이 끊긴 동안 쌓이는 메시지(지속 세션 · QoS 1)를 흉내 낸다."""
@@ -331,6 +334,27 @@ def t9():
             ("패널 연결 줄 = 라즈베리파이", int("라즈베리파이" in bus.nodes["sspi"]._conn_line(d)), 1)]
 
 
+
+def t10():
+    """경보 중 닫다가 닫힘 확인이 안 되면 덜 닫힘이 아니라 경보로 돌아간다 (펌웨어 ALARM_NOT_CLOSED · 2026-11-30)."""
+    bus, peer = world()
+    bus.safe_event("sspi", "FORCED_ENTRY_ALARM", "ILLEGAL_OPEN_ATTEMPT")   # 잠긴 채 들림
+    run(bus, 2)
+    bus.safe_event("sspi", "CLOSING", "SWITCH_PRESSED")                   # 경보 중 눌림 → 닫는 중
+    run(bus, 40)                                                          # 경보 쿨다운(30초)이 지난 뒤에 돌아와도
+    bus.safe_event("sspi", "FORCED_ENTRY_ALARM", "ALARM_NOT_CLOSED")      # 닫힘 확인 안 됨 → 경보로 돌아감
+    run(bus, 2)
+    bus.safe_event("sspi", "CLOSING", "SWITCH_PRESSED")
+    run(bus, 3)
+    bus.safe_event("sspi", "LOCKED", "CLOSED_CONFIRMED")
+    run(bus, 2)
+    nodes = bus.nodes.values()
+    return [("경보 카드", sum(m.PANEL.count("경보 FORCED") for m in nodes), 1),
+            ("덜 닫힘 카드", sum(m.PANEL.count("경보 AJAR") for m in nodes), 0),
+            ("경보로 돌아감 (조작 카드만)", sum(m.PANEL.count("경보로 돌아감") for m in nodes), 1),
+            ("잠김 카드", sum(m.PANEL.count("잠김") for m in nodes), 1)]
+
+
 def main():
     import io
     import contextlib
@@ -338,7 +362,8 @@ def main():
              ("3 핫스팟 꺼짐 (라즈베리파이 고립)", t3), ("4 라즈베리파이 전원 꺼짐 → 재시작", t4),
              ("5 클라우드 ↔ 라즈베리파이 연결만 끊김", t5), ("6 라즈베리파이만 죽고 금고는 클라우드로", t6),
              ("7 라즈베리파이 브로커만 죽음", t7), ("8 전원 끊김 알림 뒤 끊김", t8),
-             ("9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK)", t9)]
+             ("9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK)", t9),
+             ("10 경보 중 닫기 실패 → 덜 닫힘 아니라 경보로 (ALARM_NOT_CLOSED)", t10)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()

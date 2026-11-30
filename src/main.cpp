@@ -342,6 +342,9 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //     사용자 2026-11-28 «혀가 눌렸다 펴짐 -> 그후에 스위치가 눌림이 일정 시간 되면 잠김처리»). 스위치만 눌려서는 닫는 중으로 안 간다.
 //   - 경보 중 열림→닫힘 = CLOSING("SWITCH_PRESSED") (시리얼 'c' 와 같다 — 경보 해제는 지금까지와 같다)
 //   - CLOSING 에서 날값이 흔들림 없이 3초(CLOSE_HOLD_MS) 이어서 눌려 있으면 LOCKED("CLOSED_CONFIRMED") (2026-11-30 — 예전엔 0.2초 거른 값으로 셌다). 5초(AJAR_AFTER_MS) 안에 안 되면 AJAR_WARNING("CLOSE_NOT_CONFIRMED")
+//     — 단 강제 개방에서 들어온 닫는 중(경보 표시 NVS alarm 이 아직 켜짐)은 덜 닫힘으로 내리지 않고 FORCED_ENTRY("ALARM_NOT_CLOSED")
+//       로 돌아간다 — 정확히 닫혀 잠김이 될 때까지 경보다 (2026-11-30 사용자 «… 강제개방중 덜닫힌건 덜닫힘 판정이 아니라 그냥
+//       강제개방으로 회귀하는 그런 느낌으로 해달라고 정확하게 닫힐떄 까지»). 경보에서 스위치를 잠깐 눌러 덜 닫힘으로 낮추는 길도 막힌다.
 //     — 닫힘이 안 되는 경우(잠금고리를 안 걸어 뚜껑이 뜬 상자)를 알리는 마감. 닫는 중에 다시 들려도 CLOSING 에 머문다.
 //   - 덜 닫힘(AJAR_WARNING)에서 스위치 날값이 흔들림 없이 0.2초(LID_DEBOUNCE_MS) 넘게 눌리면 CLOSING("SWITCH_PRESSED") — 소리가 멈추고
 //     LCD 가 CLOSING 이 된 뒤 3초가 차면 잠김 (2026-11-30, 사용자 «뜨고나서 스위치 눌리면 클로징이 뜨다가 닫혀야 할듯? … 덜닫힘에서
@@ -1419,15 +1422,20 @@ void loop() {
             if (lidClosedSince != 0 && now - lidClosedSince >= CLOSE_HOLD_MS) {
                 changeState(STATE_LOCKED, "CLOSED_CONFIRMED");
             } else if (now - stateTimer >= AJAR_AFTER_MS && !(lidClosedSince != 0 && now - lidClosedSince >= LID_DEBOUNCE_MS)) {
+                // 강제 개방에서 들어온 닫는 중이면 덜 닫힘이 아니라 경보로 돌아간다 (위 «동작» 주석). 경보 표시는 잠김이 돼야
+                //   풀리므로(changeState) 재부팅으로 되살아난 경보에서 들어온 닫는 중도 같은 길이다. NVS 는 이 마감 때 한 번만 읽는다.
+                const bool fromAlarm = alarmStore.getBool("alarm", false);
+                const char* toWhat = fromAlarm ? "강제 개방 경보로 돌아감 (경보 중 닫기 — 잠김이 될 때까지 경보)" : "덜 닫힘";
                 if (lidClosedSince != 0) {
-                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → 덜 닫힘\n",
-                                  AJAR_AFTER_MS / 1000, now - lidClosedSince, CLOSE_HOLD_MS / 1000);
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 눌린 지 %lu ms 라 아직 안 잠김 (%lu초 차면 잠김) → %s\n",
+                                  AJAR_AFTER_MS / 1000, now - lidClosedSince, CLOSE_HOLD_MS / 1000, toWhat);
                 } else if (lidStable == 0) {
-                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치 날값이 흔들림 (문턱 — 잠금고리를 안 건 채 뚜껑이 떠 있음) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치 날값이 흔들림 (문턱 — 잠금고리를 안 건 채 뚜껑이 떠 있음) → %s\n", AJAR_AFTER_MS / 1000, toWhat);
                 } else {
-                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → 덜 닫힘\n", AJAR_AFTER_MS / 1000);
+                    Serial.printf("[뚜껑] 닫는 중 %lu초 — 스위치가 풀려 있음 (잠금고리를 안 건 채 뚜껑이 뜸) → %s\n", AJAR_AFTER_MS / 1000, toWhat);
                 }
-                changeState(STATE_AJAR_WARNING, "CLOSE_NOT_CONFIRMED");
+                if (fromAlarm) changeState(STATE_FORCED_ENTRY, "ALARM_NOT_CLOSED");
+                else changeState(STATE_AJAR_WARNING, "CLOSE_NOT_CONFIRMED");
             }
             break;
 

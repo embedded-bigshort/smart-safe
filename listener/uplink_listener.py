@@ -667,6 +667,13 @@ def _flow_alert(first, title, detail, color, ping, control, stop_why="경보로 
     PANEL.show_control(*control)
 
 
+def _flow_alarm_back(control):
+    """닫는 중에 닫힘 확인이 안 돼 경보로 돌아감 — 진행 카드를 멈추고 조작 카드를 경보로 (부르기·경보 카드 없음)."""
+    if PANEL.find(dp.CARD_PROGRESS):
+        PANEL.freeze_progress("⏹ 진행 중단", "경보로 멈춤", dp.GRAY)
+    PANEL.show_control(*control)
+
+
 def _flow_failover(layer, src, dst, control):
     """페일오버 알림 카드 (시연용 — 사용자 2026-11-17 «시연으로 보여주기 위함 … 형식을 카드로 동일하게»).
     «🔁 페일오버 · 서버» / «라즈베리파이 → 클라우드 · 시각», 1순위로 돌아오면 «🔁 복귀 · …»."""
@@ -1385,6 +1392,16 @@ def on_event(broker, payload, raw, retained):
         if state == "FORCED_ENTRY_ALARM":
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
+            elif detail == "ALARM_NOT_CLOSED":
+                # 경보 → 닫는 중 → 닫힘 확인 안 됨 → 경보로 돌아감 (펌웨어 2026-11-30 · 사용자 «… 덜닫힘 판정이 아니라 그냥 강제개방으로
+                #   회귀하는 그런 느낌으로 해달라고 정확하게 닫힐떄 까지»). 새 침입이 아니라 이어지는 경보라 경보 카드·부르기는 없이
+                #   «🚪 닫는 중» 진행 카드를 멈추고 조작 카드만 «🚨 경보 중» 으로 — 감지 시각(alarm_at)은 처음 것 그대로
+                if d.alarm_at is None:
+                    d.alarm_at = time.time()
+                record("WARN", device, "닫는 중에 닫힘 확인이 안 돼 강제 개방 경보로 돌아감 — 새 경보 카드 없음",
+                       state=state, prev=prev, **common)
+                if not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                    PANEL.submit("경보로 돌아감", _flow_alarm_back, _control_args(d))
             else:
                 d.alarm_at = ts if isinstance(ts, (int, float)) and not common.get("late_sec") else time.time()
                 record("ALERT", device, "강제 개방 감지: FORCED_ENTRY_ALARM", state=state, **common)
