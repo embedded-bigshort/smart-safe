@@ -58,7 +58,6 @@ extern bool otSeenRetracted, pullSeenOpen;
 extern bool v12Present, battOnline;
 extern unsigned long battOnlineSinceMs;
 extern int v12LastMv;
-extern unsigned long netDownSince;
 extern int pendingCount, pendingDropped;
 extern uint32_t emergencyWakes;
 uint32_t battUsedS();

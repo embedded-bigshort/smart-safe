@@ -13,9 +13,6 @@ extern volatile bool mqttConnected;   // 서버에 붙어 있나 — 네트워�
 // ==========================================
 // 5-2. 부저 · RGB 상태 알림
 // ==========================================
-// ▶ 이슈 #4 — 이 절 전체(소리표 · 색 · notify* · notifyTick · 네트워크 끊김 표시)를 src/notify.cpp 로. 선언은 include/notify.h 에 이미 있다.
-//   6-2 의 emergencyIndicate 가 쓰는 buzzOff · rgbWrite 는 notify 쪽에 «비상 표시 한 번» 함수를 두고 그걸 부르게 바꾼다.
-//   색을 고를 때 쓰는 currentState(fsm.h) · keypadSetupMode(keypad.h) · mqttConnected(extern)는 읽기만 한다. 규칙 = docs/refactoring.md
 // 구동은 시험 스케치 v2.8 과 같다 — RGB = LEDC 0·1·2번 채널(5kHz·8비트) · 부저 = LEDC 6번 채널(따로 쓰는 타이머라 RGB 주파수와 안 엮임).
 // 부저(9055)는 소리판을 PWM 으로 흔드는 수동 부저라 ledcWriteTone(채널, Hz) 한 줄로 음 높이를 바꾼다 (코어 3.20017 은 부를 때마다
 // 6번 채널의 타이머 3 을 그 주파수·50% 로 다시 잡는다). 같은 회로에서 시험 스케치 v2.4 가 1047~2093Hz 음계를 냈고(2026-11-24),
