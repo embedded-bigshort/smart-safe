@@ -11,8 +11,12 @@ const unsigned long WINDOW_TIMEOUT_MS = 15000;    // 열기 유예 15초
 //   안전 상한 SOLENOID_MAX_ON_MS(5초) 안쪽이다.
 const unsigned long SOLENOID_PULSE_MS = 4000;
 const unsigned long CLOSE_HOLD_MS = 3000;         // 닫힘 확정 판정 3초
+// 흔들림 거르기 — 2026-11-28 30ms → 200ms (사용자 «지금 꽉닫혔고 지글링 떄문아님?» · «그렇게 하고 테스트 해볼꼐»).
+//   닫는 중 스위치가 한 번만 풀려도 3초를 다시 세는데, 잠금고리를 걸 때의 떨림이 30ms 로는 «풀림» 으로 잡혀 14:39·14:40 에
+//   «덜 닫힘» 이 났다(서버 기록 — 떨림 횟수는 못 셌다). 당김·강제 개방 감지가 0.2초 늦어지는 것은 쓰는 데 차이가 없다(에이전트 판단).
+const unsigned long LID_DEBOUNCE_MS = 200;
 
-// ⚠ 임시 — 뚜껑 스위치 없이 열던 시절의 길(인증되면 곧바로 솔레노이드 · 잠김 중 풀림을 경보로 안 봄). 사유·경과는 main.cpp lidPoll 위 주석.
+// ⚠ 임시 — 뚜껑 스위치 없이 열던 시절의 길(인증되면 곧바로 솔레노이드 · 잠김 중 풀림을 경보로 안 봄). 사유·경과는 main.cpp lidOnEvent 위 주석.
 //   지금은 false = 계획대로(당겨서 스위치가 풀리면 솔레노이드). 키패드(tempPullNow·# 길게)와 뚜껑 처리가 같이 본다.
 const bool TEMP_LOCK_NO_LID = false;
 // ⚠ 임시 — 디스코드 «⚙️ 세부 설정» 의 «⚡ 솔레노이드 강제 작동» (명령 FORCE_PULL · main.cpp processIncomingCommand).
