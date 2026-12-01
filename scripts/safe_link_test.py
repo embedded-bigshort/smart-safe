@@ -225,18 +225,38 @@ def part2(rel):
     check("연결된 채널은 허용 채널로 봄", "C-safe" in srv.LINKS.channels())
 
     sent.clear()
-    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:all", "금고 사용자", "C-safe", "U8", "가족")
+    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:all", "금고 사용자", "C-safe", "U8", "가족", "A1", "T1")
     check("웹 관리 코드 — 관리자 아니면 거절 · 안 보냄", "관리자만" in json.dumps(res, ensure_ascii=False) and not sent, res)
-    code, res = srv._web_code_interaction("WEB_CODE_ASK", "safe:webcode", "관리자", "C-safe", "U7", "주인")
-    ids = [c["custom_id"] for row in res["data"].get("components", []) for c in row["components"]]
-    check("웹 관리 코드 — 받기 누르면 «설정만 / 열기 포함» 고르기", ids == ["safe:webcode:set", "safe:webcode:all"], ids)
-    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:set", "관리자", "C-safe", "U7", "주인")
+    code, res = srv._web_code_interaction("WEB_CODE_ASK", "safe:webcode", "관리자", "C-safe", "U7", "주인", "A1", "T1")
+    def walk(cs):   # Components V2 카드 안의 단추·글을 다 꺼낸다
+        for c in cs or []:
+            yield c
+            yield from walk(c.get("components"))
+    ids = [c["custom_id"] for c in walk(res["data"].get("components")) if c.get("type") == 2]
+    check("웹 관리 코드 — 받기 누르면 알림 설정 카드 자리에서(R_UPDATE) «설정만 / 열기 포함» 고르기",
+          res["type"] == srv.R_UPDATE and ids == ["safe:webcode:set", "safe:webcode:all"], (res["type"], ids))
+    watch = []
+    real_thread = srv.threading.Thread
+    srv.threading.Thread = lambda target=None, args=(), daemon=None, **kw: type("T", (), {"start": lambda self: watch.append((target, args))})()
+    code, res = srv._web_code_interaction("WEB_CODE", "safe:webcode:set", "관리자", "C-safe", "U7", "주인", "A1", "T1")
+    srv.threading.Thread = real_thread
     cmds = [json.loads(x) for t, x, r in sent if t == srv.TOPIC_CMD]
     pl = cmds[0] if cmds else {}
     got = device_decrypt(pl.get("cmd", ""), pl.get("timestamp"), pl.get("nonce")) if pl else None
-    shown = res["data"]["content"]
+    shown = " ".join(c.get("content", "") for c in walk(res["data"].get("components")) if c.get("type") == 10)
     check("웹 관리 코드 — 연결된 금고 앞으로 · 금고가 푼 코드 = 보여 준 코드 · 설정만",
           pl.get("device") == DSN and device_sig_ok(pl) and got and got[1] == "s" and f"`{got[3]}`" in shown, (pl, got, shown))
+    # 코드가 로그인에 쓰이면 카드에서 숫자를 지우고 까닭을 적는다 — 리스너 기록 줄(event·detail)을 흉내 낸다
+    tag = got[2] if got else ""
+    edits = []
+    srv._follow_log = lambda off, wait, on_row: on_row({"event": "PIN_WEB_LOGIN", "detail": f"tag={tag},scope=set,ip=10.0.0.2"})
+    srv._webhook = lambda method, app_id, token, suffix="/messages/@original", data=None: edits.append((method, data)) or (200, "")
+    if watch:
+        watch[0][0](*watch[0][1])
+    after = json.dumps(edits[-1][1], ensure_ascii=False) if edits else ""
+    check("웹 관리 코드 — 로그인에 쓰이면 그 카드를 고쳐 숫자를 지우고 «로그인에 쓰여 사라졌어요»",
+          len(watch) == 1 and edits and edits[-1][0] == "PATCH" and "로그인에 쓰여 사라졌어요" in after and f"`{got[3]}`" not in after,
+          (watch, edits))
     check("웹 관리 코드 — 모든 서버 단추 표에 있음", all(k in srv.DISCORD_BUTTONS for k in ("safe:webcode", "safe:webcode:set", "safe:webcode:all")))
 
 

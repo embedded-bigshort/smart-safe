@@ -359,9 +359,10 @@ def _settings_message(prefs, ephemeral=True, admin=False):
                  "accessory": {"type": 2, "style": 2, "label": "열기", "custom_id": "safe:adv"}}] if admin else [])}]}
 
 
-def _adv_message():
-    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 금고 재부팅 · ⚠ 임시 솔레노이드 강제 작동 · 🧪 디버그 모드."""
-    return {"flags": EPHEMERAL | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS, "components": [
+def _adv_message(ephemeral=True):
+    """⚙️ 세부 설정 카드 (관리자만 · 나에게만 보임) — 금고 재부팅 · ⚠ 임시 솔레노이드 강제 작동 · 🧪 디버그 모드.
+    알림 설정 카드의 «열기» 로 그 카드를 제자리에서 바꿀 때는 ephemeral=False (고칠 때는 «나에게만» 플래그를 다시 주지 않는다)."""
+    return {"flags": (EPHEMERAL if ephemeral else 0) | COMPONENTS_V2, "allowed_mentions": NO_MENTIONS, "components": [
         {"type": 17, "accent_color": 0x99AAB5, "components": [
             {"type": 10, "content": "**⚙️ 세부 설정**\n-# 관리자만 · 나에게만 보임"},
             {"type": 14, "divider": True, "spacing": 1},
@@ -892,7 +893,7 @@ def handle_discord_interaction(raw_bytes, headers):
     if action in USER_ADMIN_ACTIONS:
         return handle_user_admin(action, arg, inter, grade, user_id, who)
     if action in ("WEB_CODE_ASK", "WEB_CODE"):
-        return _web_code_interaction(action, key, grade, channel_id, user_id, who)
+        return _web_code_interaction(action, key, grade, channel_id, user_id, who, app_id, token)
     if action == "PANEL":
         _note("PANEL", user_id, who)
         threading.Thread(target=_delete_later, args=(app_id, token, 6), daemon=True).start()
@@ -938,7 +939,9 @@ def handle_discord_interaction(raw_bytes, headers):
         return 200, {"type": R_MESSAGE, "data": _eph("세부 설정은 디스코드 관리자 권한이 있는 사람만 쓸 수 있어요.")}
     if action == "ADV_SETTINGS":
         log(f"[세부 설정] 열기 user_id={user_id} 이름={who}")
-        return 200, {"type": R_MESSAGE, "data": _adv_message()}
+        # 누른 알림 설정 카드를 그 자리에서 세부 설정으로 바꾼다 — 새 메시지를 띄우지 않는다 (사용자 2026-12-01 «발급하면 그 카드는
+        #   사라져야 하는게 우리 기본 틀 아니야?» → «세부 설정까지 같은 틀» · 기준은 2026-11-17 H3 «누르면 … 카드만 남고»)
+        return 200, {"type": R_UPDATE, "data": _adv_message(ephemeral=False)}
     if action == "CONFIRM_REBOOT":
         log(f"[세부 설정] 재부팅 확인 물음 user_id={user_id} 이름={who}")
         return 200, {"type": R_MESSAGE, "data": _reboot_confirm_message()}
@@ -1992,32 +1995,86 @@ def _target_of(channel_id):
     hit = LINKS.for_channel(channel_id)
     return (hit[1], hit[0]) if hit else (None, None)
 
+def _webcode_card(title, sub, body=None, buttons=None, color=0x5865F2):
+    """🌐 웹 관리 코드 카드 — 누른 알림 설정 카드를 그 자리에서 «범위 고르기 → 코드 → 사라짐» 으로 바꾼다 (일회용 비밀번호 카드와 같은 틀).
+    알림 설정 카드가 Components V2 라 이 카드도 V2 다 (V2 메시지는 content 로 고칠 수 없다). «나에게만» 은 처음 카드의 것이 그대로 간다."""
+    parts = [{"type": 10, "content": f"**🌐 웹 관리 코드{title}**\n-# {sub}"}]
+    if body:
+        parts += [{"type": 14, "divider": True, "spacing": 1}, {"type": 10, "content": body}]
+    if buttons:
+        parts.append({"type": 1, "components": buttons})
+    return {"flags": COMPONENTS_V2, "allowed_mentions": NO_MENTIONS,
+            "components": [{"type": 17, "accent_color": color, "components": parts}]}
+
+
+def _webcode_card_event(start_offset, tag, wait_sec):
+    """코드 카드를 고칠 일 — 이 표식이 로그인에 쓰임·시간 다 됨·3번 틀려 지움·금고가 못 읽음, 또는 다른 표식이 새로 옴(REPLACED). 없으면 None."""
+    found = []
+
+    def on_row(row):
+        ev, kv = row.get("event"), _kv(row.get("detail"))
+        if ev in ("PIN_WEB_LOGIN", "PIN_WEB_CODE_EXPIRED", "PIN_WEB_CODE_BURNED", "PIN_WEB_CODE_BAD") and kv.get("tag") == tag:
+            found.append(ev)
+            return True
+        if ev == "PIN_WEB_CODE_SET" and kv.get("tag") not in (None, tag):
+            found.append("REPLACED")
+            return True
+        return False
+    _follow_log(start_offset, max(0.0, wait_sec), on_row)
+    return found[0] if found else None
+
+
+def _watch_webcode_card(app_id, token, tag, scope_ko, until, start_offset, issued_at):
+    """코드 카드를 띄운 뒤 (토큰이 사는 15분 안에서만) 코드가 쓰이거나·지나거나·지워지거나·새 코드로 바뀌면 숫자를 지우고 그 까닭을 적는다.
+    금고가 끊겨 사건이 안 와도 코드가 사는 시간이 지나면 «시간이 지나 사라졌어요» 로 바꾼다 — 그 뒤엔 어차피 못 쓰는 코드다."""
+    edit_end = issued_at + TEMP_PIN_CARD_EDIT_SEC
+    ev = _webcode_card_event(start_offset, tag, min(until + 60, edit_end) - time.time())
+    now = f"<t:{int(time.time())}:t>"
+    text = {"PIN_WEB_LOGIN": f"{now}에 로그인에 쓰여 사라졌어요.",
+            "PIN_WEB_CODE_EXPIRED": f"{safe_link.WEB_CODE_MINUTES}분 동안 쓰이지 않아 사라졌어요.",
+            "PIN_WEB_CODE_BURNED": "같은 코드로 3번 틀려 금고가 지웠어요. 새로 받아 주세요.",
+            "PIN_WEB_CODE_BAD": "금고가 코드를 읽지 못했어요. 새로 받아 주세요.",
+            "REPLACED": "새 코드를 받아서 이 코드는 사라졌어요.",
+            None: f"{safe_link.WEB_CODE_MINUTES}분이 지나 사라졌어요."}[ev]
+    st, err = _webhook("PATCH", app_id, token, data=_webcode_card(
+        f" · {scope_ko}", "나에게만 보임", text, color=0x99AAB5 if ev != "PIN_WEB_CODE_BURNED" else 0xED4245))
+    log(f"[웹 관리 코드] 코드 카드에서 숫자 지움 표식={tag} 까닭={ev or '시간 지남(사건 없음)'} 디스코드={st}" + (f" 이유={err}" if err else ""))
+
+
 # --- 웹 관리 코드 («🔔 알림 설정 › 🌐 웹 관리 코드» — 관리자만 · 식은 safe_link.py) -------------------------
-def _web_code_interaction(action, key, grade, channel_id, user_id, who):
+#   누르면 알림 설정 카드가 그 자리에서 «범위 고르기» → «코드» 로 바뀌고, 코드가 쓰이면 숫자를 지우고 까닭을 적는다
+#   (사용자 2026-12-01 «저 6자리 값이 사용되어서 로그인 되었으면 로그인을 했다는 식으로 변경하거나 삭제 하는게 일반적이지 않아?»)
+def _web_code_interaction(action, key, grade, channel_id, user_id, who, app_id, token):
     if grade != "관리자":
         log(f"[웹 관리 코드] 거부 — 관리자 아님 user_id={user_id} 이름={who} 등급={grade}")
         return 200, {"type": R_MESSAGE, "data": _eph("웹 관리 코드는 디스코드 관리자만 받을 수 있어요.")}
     if action == "WEB_CODE_ASK":
-        return 200, {"type": R_MESSAGE, "data": _eph(
-            "🌐 웹 관리 코드 — 어디까지 쓸 코드인가요? «열기 포함» 이어야 웹에서 금고를 열고 펌웨어를 올릴 수 있어요.",
-            [{"type": 1, "components": [
-                {"type": 2, "style": 2, "label": "설정만", "custom_id": "safe:webcode:set"},
-                {"type": 2, "style": 4, "label": "열기 포함", "custom_id": "safe:webcode:all"}]}])}
+        return 200, {"type": R_UPDATE, "data": _webcode_card(
+            "", "관리자만 · 나에게만 보임",
+            "어디까지 쓸 코드인가요? «열기 포함» 이어야 웹에서 금고를 열고 펌웨어를 올릴 수 있어요.",
+            buttons=[{"type": 2, "style": 2, "label": "설정만", "custom_id": "safe:webcode:set"},
+                     {"type": 2, "style": 4, "label": "열기 포함", "custom_id": "safe:webcode:all"}])}
     scope = "a" if key.endswith(":all") else "s"
+    scope_ko = "열기 포함" if scope == "a" else "설정만"
     mac, dsn = _target_of(channel_id)
     mac, dsn = mac or DEFAULT_TARGET_MAC, dsn or DEFAULT_TARGET_DSN
     payload, code, tag = safe_link.web_code_payload(derive_device_hmac_key(HMAC_MASTER_KEY, mac), dsn, scope, "discord",
                                                      dict(PAYLOAD_EXTRA_BASE, discord_user=user_id))
+    issued_at = time.time()
+    start_offset = _log_size()   # 발행 «전» 위치부터 봐야 빠른 사건을 놓치지 않는다
     sent = publish_mqtt(TOPIC_CMD, json.dumps(payload))
-    log(f"[웹 관리 코드] 보냄 dsn={dsn} 범위={'열기 포함' if scope == 'a' else '설정만'} 표식={tag} "
+    log(f"[웹 관리 코드] 보냄 dsn={dsn} 범위={scope_ko} 표식={tag} "
         f"{safe_link.WEB_CODE_MINUTES}분 발행={sent} nonce={payload['nonce']} user_id={user_id} 이름={who} (코드 값은 찍지 않음)")
     if not sent:
-        return 200, {"type": R_UPDATE, "data": {"content": "금고에 코드를 보내지 못했어요. 잠시 후 다시 눌러 주세요.",
-                                                "components": [], "allowed_mentions": NO_MENTIONS}}
-    return 200, {"type": R_UPDATE, "data": {"content": (
-        f"**🌐 웹 관리 코드 · {'열기 포함' if scope == 'a' else '설정만'}**\n# `{code}`\n"
-        f"-# {safe_link.WEB_CODE_MINUTES}분 안에 한 번 · 같은 Wi-Fi 에서 smart-safe-{dsn[-6:].lower()}.local 을 열고 관리자 비번과 함께 넣어요 · 나에게만 보임 · 표식 {tag}"),
-        "components": [], "allowed_mentions": NO_MENTIONS}}
+        return 200, {"type": R_UPDATE, "data": _webcode_card(
+            f" · {scope_ko}", "못 만듦", "금고에 코드를 보내지 못했어요. 잠시 후 다시 눌러 주세요.", color=0xED4245)}
+    until = int(issued_at) + safe_link.WEB_CODE_MINUTES * 60
+    threading.Thread(target=_watch_webcode_card, daemon=True,
+                     args=(app_id, token, tag, scope_ko, until, start_offset, issued_at)).start()
+    return 200, {"type": R_UPDATE, "data": _webcode_card(
+        f" · {scope_ko}", "나에게만 보임",
+        f"# `{code}`\n{safe_link.WEB_CODE_MINUTES}분 안에 한 번 · 같은 Wi-Fi 에서 smart-safe-{dsn[-6:].lower()}.local 을 열고 "
+        f"관리자 비번과 함께 넣어요\n-# <t:{until}:t> 까지 · 표식 {tag}", color=0x57F287)}
 
 
 class SafeRequestHandler(http.server.BaseHTTPRequestHandler):
