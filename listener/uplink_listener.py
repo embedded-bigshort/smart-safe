@@ -240,6 +240,8 @@ class DeviceState:
         self.last_seen = None         # 금고에서 마지막으로 실시간 신호를 받은 시각 (epoch — 카드 «N초 전 확인»)
         self.offline_epoch = None     # OFFLINE 을 받은 시각 (epoch — 카드 «연결 끊김 · N분 전»)
         self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
+        self.alarm_lock = False       # 경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 디스코드로 풀기 전까지 키패드·지문·웹 열기를 안 받음 (펌웨어 alarmLock)
+        self.alarm_lock_off_at = None  # 경보 잠금이 풀린 시각 (epoch) — 이어 오는 «잠김 · 디스코드 강제 잠금» 카드에 «경보 해제» 를 붙이려고
         self.last_fp = None           # 마지막 지문 일치 (지문 번호, 받은 시각 epoch) — 지문으로 연 사람 적기
         self.last_pin = None          # 마지막 비번 일치 (비번 칸, 받은 시각 epoch) — 비번으로 연 사람 적기 (0 = 로컬 관리자)
         self.last_temp = None         # 마지막 일회용 비밀번호 사용 (표식, 받은 시각 epoch) — 열림 카드에 발급한 사람 적기
@@ -604,6 +606,10 @@ def _control_args(d):
     if state == "FORCED_ENTRY_ALARM":
         return (STATE_TITLE[state],
                 f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
+    if state == "LOCKED" and d.alarm_lock:
+        # 경보 잠금 — 닫혀 잠겼지만 디스코드 «강제 잠금»(또는 원격 열기) 전까지 키패드·지문·웹으로 못 연다 (사용자 2026-12-01 «닫으면 소리만 멈춤»)
+        return ("🔒 경보 잠금",
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 닫힘 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
     return STATE_TITLE.get(state, "❔ 상태 모름"), _conn_line(d), False
 
 
@@ -789,7 +795,9 @@ def _panel_event(d, prev, state, detail):
     elif state == "CLOSING":
         PANEL.submit("닫는 중", PANEL.show_progress, "🚪 닫는 중", "잠시 후 잠김", dp.YELLOW)
     elif state == "LOCKED":
-        title = f"🔒 잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" else "")
+        just_off = d.alarm_lock_off_at is not None and now - d.alarm_lock_off_at < 15   # 방금 디스코드로 경보 잠금을 풂
+        title = f"🔒 잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" or just_off
+                                                              else " · 경보 잠금" if d.alarm_lock else "")
         action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
         opener = detail in ("CLOSED_CONFIRMED", "TIMEOUT_EXPIRED_AUTO_LOCK")   # 문 닫힘·자동 잠금 = 연 사람을 적는다
@@ -1336,6 +1344,19 @@ def on_event(broker, payload, raw, retained):
         if state in POWER_EVENTS:
             _on_power(d, device, state, detail, broker, retained, payload.get("ts"))
             return
+        if state == "ALARM_LOCK":
+            # 경보 잠금 켬·풂 — 펌웨어 alarmLockSet · detail «ON:<까닭>»(ILLEGAL_OPEN_ATTEMPT·RESTORED·SYNC 등) · «OFF:<까닭>»(REMOTE_…)
+            on = str(detail).startswith("ON")
+            was = d.alarm_lock
+            d.alarm_lock = on
+            if not on:
+                d.alarm_lock_off_at = time.time()
+            record("WARN" if on else "INFO", device, "경보 잠금 " + ("켬" if on else "풂"), event=state, detail=detail,
+                   broker=broker, retained=retained)
+            # 다시 켜진 금고·다시 켜진 리스너 — 잠김인 채로 경보 잠금을 알게 됐으면 조작 카드를 그 자리에서 고친다
+            if on and not was and d.state == "LOCKED" and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                PANEL.submit("경보 잠금 조작 카드", PANEL.refresh_control, *_control_args(d))
+            return
         if str(state).startswith("PIN_TEMP_"):
             _on_temp_pin(d, device, state, str(detail), broker, retained)
             return
@@ -1356,7 +1377,7 @@ def on_event(broker, payload, raw, retained):
                                  f" · {dp.ts_short(time.time())}", dp.GREEN, _control_args(d))
                 return
             record("WARN" if state in ("FP_LOCKOUT", "FP_SEALED") else "INFO", device, f"지문 이벤트 {state}",
-                   detail=detail, broker=broker, retained=retained)
+                   event=state, detail=detail, broker=broker, retained=retained)   # event — 서버가 웹 관리 코드 카드를 고칠 때 이 칸으로 찾는다
             if mine and state in ("FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED"):
                 PANEL.submit(f"지문 카드 {state}", _flow_fp_limit, state, str(detail), time.time(), _control_args(d))
                 return
@@ -1390,6 +1411,7 @@ def on_event(broker, payload, raw, retained):
                 _panel_event(d, prev, state, detail)
             return
         if state == "FORCED_ENTRY_ALARM":
+            d.alarm_lock = True   # 펌웨어도 경보와 함께 경보 잠금을 건다 (ALARM_LOCK ON 이 늦거나 빠져도 카드가 맞게)
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
             elif detail == "ALARM_NOT_CLOSED":

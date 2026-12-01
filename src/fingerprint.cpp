@@ -379,7 +379,7 @@ void fpPoll() {
         }
         return;
     }
-    if (fpEnrollStage != FP_ENROLL_IDLE || currentState != STATE_LOCKED) {   // 읽을 때가 아니면 터치 도중 상태도 비운다
+    if (fpEnrollStage != FP_ENROLL_IDLE || currentState != STATE_LOCKED || alarmLock) {   // 읽을 때가 아니면(경보 잠금 포함) 터치 도중 상태도 비운다
         fpTries = 0;
         fpSawNoMatch = false;
         fpSawSearchErr = false;

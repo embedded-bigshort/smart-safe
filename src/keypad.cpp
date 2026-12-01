@@ -863,6 +863,11 @@ static void keypadOnKey(char k) {
     }
 
     if (currentState != STATE_LOCKED) return;       // 잠김 상태에서만 비번을 받는다
+    if (alarmLock) {                                // 경보 잠금 — 비번·일회용 비밀번호 모두 안 받는다 (관리자 메뉴 * 길게는 받음 — 열지 않으니까)
+        lcdNote("UNLOCK: DISCORD", 2500);
+        if (k == '#') Serial.println("[키패드] 경보 잠금 중이라 비번을 받지 않았습니다 — 디스코드 «강제 잠금» 으로 먼저 풀어야 합니다");
+        return;
+    }
     if (!digit && k != '*' && k != '#') {
         Serial.printf("[키패드] '%c' 키 — 아직 기능 없음\n", k);
         return;
@@ -1133,6 +1138,10 @@ bool keypadLcdText(char* out, size_t len) {
             break;
     }
     if (currentState != STATE_LOCKED) return false;
+    if (alarmLock) {   // 경보 잠금 — 디스코드로만 풀린다
+        snprintf(out, len, "UNLOCK: DISCORD");
+        return true;
+    }
     if (keyLen > 0) {
         snprintf(out, len, "PIN:%.*s", keyLen, "********");
         return true;

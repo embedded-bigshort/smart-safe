@@ -875,12 +875,14 @@ void processIncomingCommand(const char* jsonStr) {
 
     if (strcmp(cmd, "UNLOCK") == 0) {
         if (currentState == STATE_LOCKED) {
+            alarmLockSet(false, "REMOTE_VERIFIED_UNLOCK");   // 디스코드로 연 것 — 경보 잠금을 푼다
             changeState(STATE_OPENING_WINDOW, "REMOTE_VERIFIED_UNLOCK");
             tempPullNow("디스코드 원격");   // ⚠ 임시 ③ — 뚜껑 스위치 없이 바로 솔레노이드 (TEMP_LOCK_NO_LID 일 때만)
         } else {
             Serial.println("[안내] 이미 열림 유예 또는 작업 진행 중 상태입니다.");
         }
     } else if (strcmp(cmd, "SEAL") == 0) {
+        alarmLockSet(false, "REMOTE_FORCE_SEAL");   // 디스코드 «강제 잠금» = 경보 해제 — 경보 잠금도 여기서 푼다
         changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");   // 통전 중이었으면 changeState 가 끈다
     } else if (strcmp(cmd, "STATUS") == 0) {
         // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
@@ -908,6 +910,7 @@ void processIncomingCommand(const char* jsonStr) {
         //   «받았다» 를 지금 상태 그대로 먼저 보낸다 — 서버는 이것으로 누른 사람에게 답하고, 리스너는 기록 카드 한 장을 올린다.
         if (TEMP_REMOTE_FORCE_PULL && !battOnline && (currentState == STATE_LOCKED || currentState == STATE_OPENING_WINDOW)) {
             publishEvent(stateCode(currentState), "REMOTE_FORCE_PULL");
+            alarmLockSet(false, "REMOTE_FORCE_PULL");   // 디스코드로 연 것 — 경보 잠금을 푼다
             Serial.printf("[명령 집행] ⚠ 임시 — 디스코드 강제 솔레노이드: 뚜껑 스위치 없이 %lu ms 켭니다\n", tSolMs);
             if (currentState == STATE_LOCKED) changeState(STATE_OPENING_WINDOW, "REMOTE_FORCE_PULL");
             lidClosedSince = 0;
@@ -975,6 +978,10 @@ int webCommand(uint8_t job) {
     }
     if (job == WEB_JOB_UNLOCK) {
         if (currentState != STATE_LOCKED) return WEB_REFUSED_STATE;
+        if (alarmLock) {
+            Serial.println("[웹] 경보 잠금 중이라 웹 «열기» 를 받지 않았습니다 — 디스코드 «강제 잠금» 으로 먼저 풀어야 합니다");
+            return WEB_REFUSED_ALARM;
+        }
         changeState(STATE_OPENING_WINDOW, "WEB_ADMIN_UNLOCK");
         tempPullNow("웹 관리 화면");   // ⚠ 임시 ③ — TEMP_LOCK_NO_LID 일 때만
         return WEB_DONE;
@@ -1139,6 +1146,13 @@ void setup() {
         Serial.println("[경보 유지] 재부팅 전 강제 개방 경보가 풀리지 않았습니다 — 경보 상태로 시작합니다");
         notifyState(STATE_FORCED_ENTRY);
         publishEvent(stateCode(STATE_FORCED_ENTRY), "ALARM_RESTORED_AFTER_REBOOT"); // 접속되면 보낸다
+    }
+    // [경보 잠금] 강제 개방 뒤 디스코드로 풀지 않았으면 이어 간다 (옛 판에서 경보만 걸린 채 올라온 금고도 경보 잠금으로 본다)
+    alarmLock = alarmStore.getBool("alock", false) || alarmStore.getBool("alarm", false);
+    if (alarmLock) {
+        alarmStore.putBool("alock", true);
+        Serial.println("[경보 잠금] 다시 켜기 전 경보 잠금이 풀리지 않았습니다 — 디스코드 «강제 잠금» 전까지 키패드·지문·웹 열기를 받지 않습니다");
+        publishEvent("ALARM_LOCK", "ON:RESTORED");   // 접속되면 보낸다
     }
 
     // [지문] 센서 확인 — 응답이 없어도 부팅은 그대로 가고 지문 기능만 꺼진다
@@ -1773,7 +1787,30 @@ const char* stateLabel(SafeState s) {
     }
 }
 
+// ---------- 경보 잠금 (include/fsm.h) ----------
+// 켜는 곳 = changeState(FORCED_ENTRY) · 끄는 곳 = 디스코드 명령 SEAL·UNLOCK·FORCE_PULL (processIncomingCommand) 뿐이다.
+//   웹 «강제 잠금» 은 끄지 않는다 — 사용자 말 «디코로만». 사건 ALARM_LOCK «ON:<까닭>» · «OFF:<까닭>» 은 리스너가 조작 카드에 쓴다.
+bool alarmLock = false;
+void alarmLockSet(bool on, const char* why) {
+    if (alarmLock == on) return;
+    alarmLock = on;
+    alarmStore.putBool("alock", on);
+    if (on) Serial.printf("[경보 잠금] 켬 (%s) — 디스코드에서 «강제 잠금» 이나 «원격 열기» 를 하기 전까지 키패드·지문·웹 열기를 받지 않습니다\n", why);
+    else Serial.printf("[경보 잠금] 풂 (%s) — 키패드·지문·웹 열기를 다시 받습니다\n", why);
+    char detail[40];
+    snprintf(detail, sizeof(detail), "%s:%s", on ? "ON" : "OFF", why);
+    publishEvent("ALARM_LOCK", detail);
+    lcdRefresh();
+}
+
 void changeState(SafeState newState, const char* reason) {
+    // 경보 잠금 안전망 — 입구(키패드·지문·웹)가 먼저 막지만, 어느 길로든 열림 대기로 가려 하면 여기서 한 번 더 막는다
+    //   (디스코드 명령은 alarmLockSet(false) 를 먼저 부르므로 여기 걸리지 않는다)
+    if (alarmLock && newState == STATE_OPENING_WINDOW) {
+        Serial.printf("[경보 잠금] 열림 대기로 가지 않았습니다 (이유 %s) — 디스코드 «강제 잠금» 으로 먼저 풀어야 합니다\n", reason);
+        lcdNote("UNLOCK: DISCORD", 3000);
+        return;
+    }
     // ⚠ 시험 — 배터리로 깨어 있는 동안은 열림 대기로 안 간다: 솔레노이드는 12V 줄에만 있어 움직이지 않는다 (TEMP_BATTERY_STAY_ONLINE)
     if (battOnline && newState == STATE_OPENING_WINDOW) {
         Serial.printf("[전원] ⚠ 시험 — 12V 가 없어 열지 않습니다 (이유 %s · 지금 %s · 솔레노이드는 12V 줄에만)\n", reason, stateCode(currentState));
@@ -1789,6 +1826,7 @@ void changeState(SafeState newState, const char* reason) {
     // 강제 개방 경보는 NVS 에 걸어 두고, 잠김으로 돌아가야 푼다 (재부팅으로 경보가 지워지지 않게)
     if (newState == STATE_FORCED_ENTRY) {
         alarmStore.putBool("alarm", true);
+        alarmLockSet(true, reason);   // 닫아서 경보(소리)가 풀려도 디스코드로 풀기 전까지 남는다
     } else if (newState == STATE_LOCKED && alarmStore.getBool("alarm", false)) {
         alarmStore.putBool("alarm", false);
         Serial.println("[경보 유지] 잠김으로 돌아가 강제 개방 경보를 풀었습니다");
@@ -2029,6 +2067,7 @@ void flushPendingAndSync() {
     }
     char buffer[256];
     buildEventJson(buffer, sizeof(buffer), stateCode(currentState), detail);
+    if (alarmLock) publishEvent("ALARM_LOCK", "ON:SYNC");   // 리스너가 다시 켜졌어도 조작 카드가 경보 잠금을 알게
     if (sendEventJson(buffer)) {
         Serial.printf("[MQTT] 재접속 상태 동기화 발행: %s\n", stateCode(currentState));
     }

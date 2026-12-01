@@ -44,5 +44,6 @@ bool webLinked();                        // 읽기만 — 디스코드에 연결
 enum WebJob : uint8_t { WEB_JOB_LOGIN = 1, WEB_JOB_UNLOCK, WEB_JOB_SEAL, WEB_JOB_REBOOT, WEB_JOB_LCD, WEB_JOB_SETUP_DONE, WEB_JOB_LINK_CODE,
                         WEB_JOB_TIMES };   // 열고 닫는 시간 저장 (web_admin.cpp 가 직접 처리 — include/timing.h)
 // webCommand 의 답
-enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1, WEB_BAD_VALUE = 2, WEB_FAILED = 3, WEB_UNCHANGED = 4 };
+enum WebCmdResult : int8_t { WEB_DONE = 0, WEB_REFUSED_STATE = 1, WEB_BAD_VALUE = 2, WEB_FAILED = 3, WEB_UNCHANGED = 4,
+                             WEB_REFUSED_ALARM = 5 };   // 5 = 경보 잠금 중 (include/fsm.h alarmLock)
 int webCommand(uint8_t job);             // main.cpp 가 정의 — 열기·잠그기·다시 켜기 판정은 상태 머신 쪽에 둔다

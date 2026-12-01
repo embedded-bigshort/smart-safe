@@ -355,6 +355,33 @@ def t10():
             ("잠김 카드", sum(m.PANEL.count("잠김") for m in nodes), 1)]
 
 
+def t11():
+    """경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 조작 카드는 «경보 잠금» · 디스코드 강제 잠금으로 풀림 · 다시 붙을 때 알려 주면 그 자리에서 고침 (2026-12-01)."""
+    bus, peer = world()
+    rp = bus.nodes["sspi"]
+    bus.safe_event("sspi", "ALARM_LOCK", "ON:ILLEGAL_OPEN_ATTEMPT")         # 펌웨어 alarmLockSet — 경보보다 먼저 온다
+    bus.safe_event("sspi", "FORCED_ENTRY_ALARM", "ILLEGAL_OPEN_ATTEMPT")
+    run(bus, 2)
+    bus.safe_event("sspi", "CLOSING", "SWITCH_PRESSED")
+    run(bus, 3)
+    bus.safe_event("sspi", "LOCKED", "CLOSED_CONFIRMED")                   # 닫혀 잠김 — 소리는 멈췄지만 경보 잠금은 남음
+    run(bus, 2)
+    d = rp._dev(DSN)
+    lock_title = rp._control_args(d)[0]
+    lock_red = rp._control_args(d)[2]
+    bus.safe_event("sspi", "ALARM_LOCK", "OFF:REMOTE_FORCE_SEAL")          # 디스코드 «강제 잠금»
+    bus.safe_event("sspi", "LOCKED", "REMOTE_FORCE_SEAL")
+    run(bus, 2)
+    after_title = rp._control_args(d)[0]
+    bus.safe_event("sspi", "ALARM_LOCK", "ON:SYNC")                        # (흉내) 잠김인 채로 다시 붙으며 경보 잠금을 알림
+    run(bus, 2)
+    nodes = bus.nodes.values()
+    return [("닫혀 잠긴 뒤 조작 카드 «경보 잠금»", int(lock_title == "🔒 경보 잠금" and lock_red), 1),
+            ("강제 잠금 뒤 조작 카드 «잠김»", int(after_title == "🔒 잠김"), 1),
+            ("잠김 카드 (닫힘 · 강제 잠금)", sum(m.PANEL.count("잠김") for m in nodes), 2),
+            ("다시 붙을 때 조작 카드 고침", sum(m.PANEL.count("경보 잠금 조작 카드") for m in nodes), 1)]
+
+
 def main():
     import io
     import contextlib
@@ -363,7 +390,8 @@ def main():
              ("5 클라우드 ↔ 라즈베리파이 연결만 끊김", t5), ("6 라즈베리파이만 죽고 금고는 클라우드로", t6),
              ("7 라즈베리파이 브로커만 죽음", t7), ("8 전원 끊김 알림 뒤 끊김", t8),
              ("9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK)", t9),
-             ("10 경보 중 닫기 실패 → 덜 닫힘 아니라 경보로 (ALARM_NOT_CLOSED)", t10)]
+             ("10 경보 중 닫기 실패 → 덜 닫힘 아니라 경보로 (ALARM_NOT_CLOSED)", t10),
+             ("11 경보 잠금 — 닫혀도 디스코드로 풀 때까지 (ALARM_LOCK)", t11)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()
