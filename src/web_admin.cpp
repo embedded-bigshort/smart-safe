@@ -36,7 +36,13 @@ extern char NET_HOST_NAME[24];           // 공유기 목록 이름 Smart-Safe-<
 extern char MDNS_NAME[24];               // 같은 망 주소 smart-safe-<소문자 6자리> → <이름>.local (main.cpp) — 예전 ss-esp32
 static char setupApSsid[33];             // 설정용 Wi-Fi 이름 = <공유기 목록 이름>-Setup (webSetupBegin 에서 만든다 — 예전 SSPI-SmartSafe-AP · 2026-12-01 사용자 «추천대로 해주고»)
 const unsigned long SESSION_IDLE_MS    = 10UL * 60UL * 1000UL;   // 10분 안 쓰면 끝 (공유기 관리 화면 흔한 값)
-const unsigned long SESSION_MAX_MS     = 30UL * 60UL * 1000UL;   // 써도 30분이면 끝 — 코드 한 장으로 여는 시간의 상한
+// 세션 상한 — 써도 이만큼이면 끝. 로그인 때는 «처음 값»(NVS webcfg/sessmin · 없으면 15분)으로 시작하고, 화면의 [연장]·시간 고르기로
+//   고른 상한을 그때부터 다시 센다 (사용자 2026-12-01 «둘 다» · «15~60분 까지 15분 단위로 넣고 기본값은 15분으로 해줘 기본값도 설정 할수 있게 해줘»).
+//   연장 횟수 제한은 두지 않는다 (ONS·DWP 디자인 시스템 권고 — 에이전트 판단). 10분 안 쓰면 끝나는 것은 그대로 — 화면이 2초마다 상태를 묻는 동안은 걸리지 않는다
+static const uint8_t SESSION_MINUTES_OK[] = {15, 30, 45, 60};
+static const uint8_t SESSION_DEF_MIN = 15;
+static uint8_t sessDefMin = SESSION_DEF_MIN;   // 처음 값 — webBegin 이 NVS 에서 읽는다
+static bool sessMinOk(unsigned long v) { for (uint8_t m : SESSION_MINUTES_OK) if (v == m) return true; return false; }
 const unsigned long HANDSHAKE_MS       = 60UL * 1000UL;          // 열쇠를 맞춘 뒤 확인값이 올 때까지 (비번 해시 계산 + 여유)
 const unsigned long LOGIN_GAP_MS       = 500;                    // 열쇠 맞추기 사이 최소 간격 (몰아치기로 통신 태스크를 붙잡지 못하게)
 const unsigned long LCD_CODE_MS        = 3UL * 60UL * 1000UL;    // 설정 모드 LCD 코드가 사는 시간
@@ -70,7 +76,7 @@ static unsigned long hsAt = 0, lastStartMs = 0, lastLcdMs = 0;
 static uint8_t hsPriv[32], hsPub[32], hsNonce[16];
 
 // 통신 태스크 — 세션 (한 번에 하나 — 새로 로그인하면 옛 세션은 끝난다). 열쇠는 RAM 에만
-static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned long last, start; uint8_t scope; bool lcd; char tag[9]; } sess;   // tag = 로그인한 코드의 표식 (누가 바꿨나 — 서버가 표식과 받은 사람을 이어 둔다)
+static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned long last, start, limit; uint8_t scope; bool lcd; char tag[9]; } sess;   // tag = 로그인한 코드의 표식 (누가 바꿨나 — 서버가 표식과 받은 사람을 이어 둔다)
 
 // 금고 태스크 — 지금 살아 있는 인증 코드 (디스코드 또는 LCD). 값은 찍지 않는다
 static struct { char code[7]; uint8_t scope; bool lcd; unsigned long setAt, life; uint8_t tries; char tag[9]; } wcode;
@@ -233,7 +239,7 @@ static bool sessionOk(const char* bodyForMac) {
     if (!sess.live) return false;
     unsigned long now = millis();
     if (now - sess.last > SESSION_IDLE_MS) { endSession("10분 안 씀"); return false; }
-    if (now - sess.start > SESSION_MAX_MS) { endSession("30분 다 됨"); return false; }
+    if (now - sess.start > sess.limit) { endSession("상한 시간 다 됨"); return false; }
     String sid = server.header("X-SS-Sid"), ctrS = server.header("X-SS-Ctr"), macS = server.header("X-SS-Mac");
     uint8_t mac[32], want[32];
     if (sid != sess.sid || ctrS.length() == 0 || ctrS.length() > 9 || !fromHex(macS, mac, 32)) return false;
@@ -417,6 +423,7 @@ static void handleLoginFinish() {
         memcpy(sess.key, done.key, 32);
         memset(done.key, 0, sizeof(done.key));
         sess.last = sess.start = millis();
+        sess.limit = (unsigned long)sessDefMin * 60000UL;
         sess.scope = done.scope;
         sess.lcd = done.lcd;
         strlcpy(sess.tag, done.tag, sizeof(sess.tag));
@@ -432,7 +439,7 @@ static void handleLoginFinish() {
         d["scope"] = scopeName(sess.scope);
         d["via"] = first ? "first" : sess.lcd ? "lcd" : "discord";
         d["idle"] = SESSION_IDLE_MS / 1000;
-        d["max"] = SESSION_MAX_MS / 1000;
+        d["max"] = sess.limit / 1000;
         d["conf"] = confHex;
         sendJson(200, d);
         return;
@@ -523,7 +530,10 @@ static void handleStatus() {
     d["fp"] = fpAvailable;
     d["up"] = millis() / 1000;
     d["scope"] = scopeName(sess.scope);
-    d["sessLeft"] = (SESSION_MAX_MS - (millis() - sess.start)) / 1000;
+    d["sessLeft"] = (sess.limit - (millis() - sess.start)) / 1000;
+    d["sessMin"] = sess.limit / 60000;
+    d["sessDef"] = sessDefMin;
+    d["alock"] = alarmLock;   // 경보 잠금 — 열기 단추를 막고 까닭을 보인다
     d["tWin"] = tWindowMs;   // 열고 닫는 시간 — 화면의 «남은 초» 고리·열기 확인 문구가 이 값을 쓴다
     d["tSol"] = tSolMs;
     sendJson(200, d);
@@ -535,6 +545,7 @@ static void replyCmd(int8_t code, const char* what) {
         d["ok"] = true;
         sendJson(200, d);
     } else {
+        if (code == WEB_REFUSED_ALARM) { sendErr(423, "alarm"); return; }   // 경보 잠금 — 까닭은 webCommand 가 찍었다
         Serial.printf("[웹] %s 를 받지 않았습니다 (지금 상태에서는 안 받음)\n", what);
         sendErr(409, "state");
     }
@@ -604,6 +615,50 @@ static void handleTimesSave() {
     d["same"] = done.code == WEB_UNCHANGED;
     d["win"] = tWindowMs;
     d["sol"] = tSolMs;
+    sendJson(200, d);
+}
+
+// 세션 연장 — 몸통 min=15|30|45|60 (없으면 지금 상한). 고른 상한을 지금부터 다시 센다. 처음 설정 세션도 된다 (Wi-Fi 고르다 끊기지 않게)
+static void handleSessionExtend() {
+    if (!guard(NEED_ANY)) return;
+    String m = bodyArg("min");
+    unsigned long want = sess.limit;
+    if (m.length()) {
+        unsigned long v = strtoul(m.c_str(), NULL, 10);
+        if (m.length() > 2 || !sessMinOk(v)) { sendErr(400, "min"); return; }
+        want = v * 60000UL;
+    }
+    unsigned long before = (sess.limit - (millis() - sess.start)) / 1000;
+    sess.start = millis();
+    sess.limit = want;
+    Serial.printf("[웹] 세션 연장 — 남은 %lu:%02lu → %lu분 (%s · %s · %s)\n", before / 60, before % 60, want / 60000,
+                  server.client().remoteIP().toString().c_str(), scopeKo(sess.scope), m.length() ? "시간 고름" : "연장");
+    JsonDocument d;
+    d["ok"] = true;
+    d["sessLeft"] = want / 1000;
+    d["sessMin"] = want / 60000;
+    sendJson(200, d);
+}
+
+// 세션 처음 값 바꾸기 — 몸통 min=15|30|45|60. 다음 로그인부터 쓴다 (지금 세션은 그대로 — 바로 늘리려면 [연장]). «설정만» 코드로도 된다
+static void handleSessionDefault() {
+    if (!guard(NEED_SET)) return;
+    String m = bodyArg("min");
+    unsigned long v = strtoul(m.c_str(), NULL, 10);
+    if (m.length() == 0 || m.length() > 2 || !sessMinOk(v)) { sendErr(400, "min"); return; }
+    uint8_t before = sessDefMin;
+    if (v != before) {
+        Preferences p;
+        bool ok = p.begin("webcfg", false) && p.putUChar("sessmin", (uint8_t)v) == 1;
+        p.end();
+        if (!ok) { Serial.println("[웹] ⚠ 웹 로그인 유지 시간 처음 값을 NVS 에 쓰지 못했습니다 — 그대로"); sendErr(500, "nvs"); return; }
+        sessDefMin = (uint8_t)v;
+        Serial.printf("[웹] 웹 로그인 유지 시간 처음 값 %u분 → %lu분 (%s · %s · 표식 %s) — 다음 로그인부터\n", before, v,
+                      server.client().remoteIP().toString().c_str(), scopeKo(sess.scope), sess.tag);
+    }
+    JsonDocument d;
+    d["ok"] = true;
+    d["sessDef"] = sessDefMin;
     sendJson(200, d);
 }
 
@@ -819,6 +874,14 @@ static void handleUploadChunk() {
 // ---------- 밖에서 부르는 것 ----------
 void webBegin() {
     if (serverStarted) return;
+    {   // 세션 처음 값 (기기 설정 «웹 로그인 유지 시간») — 없거나 정한 값이 아니면 15분
+        Preferences p;
+        if (p.begin("webcfg", true)) {
+            unsigned long v = p.getUChar("sessmin", SESSION_DEF_MIN);
+            p.end();
+            sessDefMin = sessMinOk(v) ? (uint8_t)v : SESSION_DEF_MIN;
+        }
+    }
     {   // 디스코드 연결 여부 — 미리 연결된 금고(config.h)거나 LINK_OK 를 받아 적어 둔 금고
         Preferences p;
         p.begin("weblink", false);
@@ -845,6 +908,8 @@ void webBegin() {
     server.on("/api/wifi/forget", HTTP_POST, handleWifiForget);
     server.on("/api/setup/finish", HTTP_POST, handleSetupFinish);
     server.on("/api/link/code", HTTP_POST, handleLinkCode);
+    server.on("/api/session/extend", HTTP_POST, handleSessionExtend);
+    server.on("/api/session/default", HTTP_POST, handleSessionDefault);
     server.on("/api/times", HTTP_GET, handleTimes);
     server.on("/api/times", HTTP_POST, handleTimesSave);
     server.on("/api/fw/check", HTTP_GET, handleFwCheck);

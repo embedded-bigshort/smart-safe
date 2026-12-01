@@ -46,6 +46,10 @@ button,input,select{font:inherit;color:inherit}
 .row:first-of-type{border-top:0}.row .k{flex:1}.row .v{font-weight:600;text-align:right}
 input[type=password],input[type=text],select{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--ln);background:var(--sf2);outline:none}
 input:focus{border-color:var(--ac)}
+.chip .lnk{background:none;border:0;padding:0 2px;font:inherit;font-weight:700;color:var(--ac);cursor:pointer}
+.sessw{position:relative;display:inline-flex}.menu{position:absolute;right:0;top:calc(100% + 6px);z-index:25;background:var(--sf);border:1px solid var(--ln);border-radius:12px;padding:8px;min-width:190px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.menu button{display:block;width:100%;text-align:left;background:none;border:0;padding:8px 10px;border-radius:8px;font:inherit;cursor:pointer}.menu button:hover,.menu button.on{background:var(--sf2)}
+.row select.num{width:96px;padding:8px 10px;border-radius:10px}
 .row input.num{width:84px;padding:8px 10px;border-radius:10px;border:1px solid var(--ln);background:var(--sf2);outline:none;text-align:right;font-weight:600}
 /* 비밀번호 칸의 눈 단추 — 누르면 적은 값을 보이고, 다시 누르면 가린다 */
 .pw{position:relative}.pw input{padding-right:48px}
@@ -143,7 +147,8 @@ body.hasdraft{padding-bottom:84px}
     <div class="sp"></div>
     <span class="chip" id="chWifi"><i class="dot"></i><span></span></span>
     <span class="chip" id="chSrv"><i class="dot"></i><span></span></span>
-    <span class="chip" id="chScope"><i class="dot"></i><span></span></span>
+    <span class="sessw"><span class="chip" id="chScope"><i class="dot"></i><span></span> · <button class="lnk" id="bSessT" aria-haspopup="true" aria-label="로그인 유지 시간 고르기">—</button><button class="lnk" id="bExtend">연장</button></span>
+      <div class="menu hide" id="sessMenu" role="menu"><div class="muted small" style="padding:2px 10px 6px">로그인 유지 시간 · 지금부터 다시 세요</div><button data-m="15" role="menuitem">15분</button><button data-m="30" role="menuitem">30분</button><button data-m="45" role="menuitem">45분</button><button data-m="60" role="menuitem">1시간</button></div></span>
     <button class="btn" id="bOut" style="padding:6px 12px">로그아웃</button>
   </header>
   <div class="wrap">
@@ -256,6 +261,7 @@ body.hasdraft{padding-bottom:84px}
         <div class="row"><span class="k">관리자 비밀번호</span><span class="v muted small">금고 키패드에서 바꿔요<br>(* 2초 → 관리자 메뉴)</span></div>
         <div class="row"><span class="k">틀린 횟수</span><span class="v" id="dvFails">—</span></div>
         <div class="row"><span class="k">제한</span><span class="v small">5·10·20·25번 5분 · 15번 30분 · 30번 봉인</span></div>
+        <div class="row"><span class="k">웹 로그인 유지 시간<br><span class="muted small">로그인할 때 처음 시간 · 지금 세션은 위쪽 시간을 눌러 바꿔요</span></span><span class="v"><select class="num" id="sessDef" aria-label="웹 로그인 유지 시간 처음 값"><option value="15">15분</option><option value="30">30분</option><option value="45">45분</option><option value="60">1시간</option></select></span></div>
         <h2 style="margin-top:18px">다시 켜기</h2>
         <p class="muted small" style="margin-top:0">잠김일 때만 받아요. 열린 채로 다시 켜면 뚜껑이 열린 채 «잠김» 으로 시작하기 때문이에요.</p>
         <button class="btn" id="bReboot">금고 다시 켜기</button>
@@ -286,6 +292,7 @@ body.hasdraft{padding-bottom:84px}
   </div>
 </section>
 
+<div id="tmo" class="modal hide" role="alertdialog" aria-labelledby="tmoT" aria-describedby="tmoB"><div class="card"><h2 id="tmoT">곧 로그아웃돼요</h2><p id="tmoB" class="muted"></p><div class="ctl"><button class="btn" id="tmoOut">로그아웃</button><button class="btn pri" id="tmoExt">연장</button></div></div></div>
 <div id="modal" class="modal hide"><div class="card"><h2 id="mdT"></h2><p id="mdB" class="muted"></p><div class="ctl"><button class="btn" id="mdNo">그만두기</button><button class="btn bad" id="mdYes">확인</button></div></div></div>
 
 <script type="image/svg+xml" id="icoSvg"><!--ICON_SVG--></script>
@@ -383,7 +390,7 @@ function login(pin,code){S.sess=null;saveSess();
       return j})})}
 
 /* ---------- 가짜 금고 (파일로 열거나 ?draft 일 때) — 금고와 같은 계산으로 확인한다 ---------- */
-var M={tWin:15000,tSol:4000,pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Date.now()-3*3600e3-12*60e3,mode:'normal',left:161,
+var M={tWin:15000,tSol:4000,sessDef:15,alock:false,pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Date.now()-3*3600e3-12*60e3,mode:'normal',left:161,
   salt:C.unhex('9c41e07b2d5f88a3610be4c7f2d9a015'),rounds:2000,pin:'2468',code:'135790',scope:'all',tries:0,hs:null,sess:null,dk:null,linked:true};
 function mock(p,b,h,txt,opt){
   var r=function(o){return new Promise(function(f){setTimeout(function(){f(o)},250)})};
@@ -397,10 +404,10 @@ function mock(p,b,h,txt,opt){
     var A=C.unhex(b.a),Z=C.x25519(hs.b,A);M.dk=M.dk||C.pbkdf2(C.utf8(first?'0000':M.pin),M.salt,M.rounds);
     var K=C.hmac(M.dk,C.cat(C.utf8('SSPI-WEB-v1'),Z,A,hs.B,hs.n,C.utf8(first?'':M.code)));
     if(first&&C.hex(C.hmac(K,C.utf8('login')))==b.p){M.sess={sid:C.hex(C.rnd(8)),k:K,ctr:0,scope:'init',start:Date.now()};
-      return r({_code:200,ok:true,sid:M.sess.sid,scope:'init',via:'first',idle:600,max:1800,conf:C.hex(C.hmac(K,C.utf8('device')))})}
+      return r({_code:200,ok:true,sid:M.sess.sid,scope:'init',via:'first',idle:600,max:M.sessDef*60,conf:C.hex(C.hmac(K,C.utf8('device')))})}
     if(first){M.pinFails++;var nf=[5,10,15,20,25,30].filter(function(x){return x>M.pinFails})[0];return r({_code:401,err:'wrong',fails:M.pinFails,next:nf-M.pinFails})}
     if(C.hex(C.hmac(K,C.utf8('login')))==b.p){var sc=(M.mode=='setup'||!M.linked)?'set':M.scope;M.code=null;if(M.factory)return r({_code:403,err:'factory'});
-      M.sess={sid:C.hex(C.rnd(8)),k:K,ctr:0,scope:sc,start:Date.now()};return r({_code:200,ok:true,sid:M.sess.sid,scope:sc,via:(M.mode=='setup'||!M.linked)?'lcd':'discord',idle:600,max:1800,conf:C.hex(C.hmac(K,C.utf8('device')))})}
+      M.sess={sid:C.hex(C.rnd(8)),k:K,ctr:0,scope:sc,start:Date.now(),limit:M.sessDef*60000};return r({_code:200,ok:true,sid:M.sess.sid,scope:sc,via:(M.mode=='setup'||!M.linked)?'lcd':'discord',idle:600,max:M.sessDef*60,conf:C.hex(C.hmac(K,C.utf8('device')))})}
     M.pinFails++;M.tries++;var left=Math.max(0,3-M.tries);if(!left)M.code=null;var nx=[5,10,15,20,25,30].filter(function(x){return x>M.pinFails})[0];
     return r({_code:401,err:'wrong',fails:M.pinFails,next:nx-M.pinFails,tries:left})}
   if(p=='/api/login/lcd'){if(M.mode!='setup'&&M.linked)return r({_code:409,err:'mode'});M.code='482913';M.tries=0;return r({_code:200,ok:true,life:180})}
@@ -409,12 +416,14 @@ function mock(p,b,h,txt,opt){
   if(!ss||h['X-SS-Sid']!=ss.sid||!(ctr>ss.ctr)||h['X-SS-Mac']!=C.hex(C.hmac(ss.k,C.utf8(ss.sid+'|'+h['X-SS-Ctr']+'|'+(Object.keys(b).length||opt.blob||p=='/api/logout'||p=='/api/reboot'||p=='/api/setup/finish'||p=='/api/link/code'?'POST':'GET')+'|'+p+'|'+(opt.file||txt)))))return r({_code:401,err:'login'});
   ss.ctr=ctr;
   var all=ss.scope=='all';
-  if(ss.scope=='init'&&!/^\/api\/(logout|status|wifi\/scan|wifi\/save|setup\/finish|link\/code)$/.test(p))return r({_code:403,err:'scope'});   // 금고의 문과 같은 선
+  if(ss.scope=='init'&&!/^\/api\/(logout|status|wifi\/scan|wifi\/save|setup\/finish|link\/code|session\/extend)$/.test(p))return r({_code:403,err:'scope'});   // 금고의 문과 같은 선
   if(p=='/api/logout'){M.sess=null;return r({_code:200,ok:true})}
   if(p=='/api/status')return r({_code:200,state:M.state,stateSec:sec,lid:/OPEN$|FORCED|AJAR/.test(M.state)?1:0,ot:0,sol:M.state=='SOLENOID_ACTIVE',v12:true,ssid:linked?'BigShort-Lab':'',rssi:linked?-52:0,ip:ipNow,ap:M.mode=='setup',apIp:M.mode=='setup'?'192.168.4.1':undefined,dsn:'SSPI-SAFE-E2DC70',link:M.linked?'done':'none',
-    try:M.try||'',trySsid:M.trySsid,tryWhy:M.try=='fail'?'pass':undefined,mqtt:M.mode!='setup'||(M.try=='ok'&&M.tryOk!='nosrv'&&Date.now()-M.tryAt>4500),kpFails:M.pinFails,kpLock:M.lockLeft,kpSealed:M.sealed,fp:true,up:sec+812,scope:ss.scope,sessLeft:Math.round(1800-(Date.now()-ss.start)/1000),tWin:M.tWin,tSol:M.tSol});
-  if(p=='/api/cmd'){if(b.c=='UNLOCK'){if(!all)return r({_code:403,err:'scope'});if(M.state!='LOCKED')return r({_code:409,err:'state'});M.state='OPENING_WINDOW';M.since=Date.now();return r({_code:200,ok:true})}
+    try:M.try||'',trySsid:M.trySsid,tryWhy:M.try=='fail'?'pass':undefined,mqtt:M.mode!='setup'||(M.try=='ok'&&M.tryOk!='nosrv'&&Date.now()-M.tryAt>4500),kpFails:M.pinFails,kpLock:M.lockLeft,kpSealed:M.sealed,fp:true,up:sec+812,scope:ss.scope,sessLeft:Math.round(((ss.limit||M.sessDef*60000)-(Date.now()-ss.start))/1000),sessMin:Math.round((ss.limit||M.sessDef*60000)/60000),sessDef:M.sessDef,alock:M.alock,tWin:M.tWin,tSol:M.tSol});
+  if(p=='/api/cmd'){if(b.c=='UNLOCK'){if(!all)return r({_code:403,err:'scope'});if(M.state!='LOCKED')return r({_code:409,err:'state'});if(M.alock)return r({_code:423,err:'alarm'});M.state='OPENING_WINDOW';M.since=Date.now();return r({_code:200,ok:true})}
     if(b.c=='SEAL'){M.state='LOCKED';M.since=Date.now();return r({_code:200,ok:true})}}
+  if(p=='/api/session/extend'){var em=+b.min;if([15,30,45,60].indexOf(em)<0)return r({_code:400,err:'min'});ss.start=Date.now();ss.limit=em*60000;return r({_code:200,ok:true,sessLeft:em*60,sessMin:em})}
+  if(p=='/api/session/default'){var dm=+b.min;if([15,30,45,60].indexOf(dm)<0)return r({_code:400,err:'min'});M.sessDef=dm;return r({_code:200,ok:true,sessDef:dm})}
   if(p=='/api/times'){if(!Object.keys(b).length)return r({_code:200,win:M.tWin,sol:M.tSol,winDef:15000,solDef:4000,winMin:5000,winMax:30000,solMin:2000,solMax:4500,step:500});
     if(M.state!='LOCKED')return r({_code:409,err:'state'});var tw=+b.win,ts=+b.sol;if(!(tw>=5000&&tw<=30000&&tw%500==0&&ts>=2000&&ts<=4500&&ts%500==0))return r({_code:400,err:'range'});
     var same=tw==M.tWin&&ts==M.tSol;M.tWin=tw;M.tSol=ts;return r({_code:200,ok:true,same:same,win:tw,sol:ts})}
@@ -509,9 +518,10 @@ function ckUi(s){var c=$('#ckCard'),t=s.try;if(!s.ap||!t)return;c.classList.remo
     :late?'집 인터넷이 되는지, 위 기기 번호가 서버에 등록돼 있는지 봐 주세요. 그래도 마칠 수는 있어요.':'서버에 붙는 데 10~20초쯤 걸려요.';
   $('#bFinish').disabled=t!='ok'}
 function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(function(s){
-  if(s._code==401){endSess('세션이 끝났어요 (10분 안 쓰거나 30분이 지나면 끝나요). 새 코드로 다시 로그인해 주세요.');return}
+  if(s._code==401){endSess('세션이 끝났어요 (10분 안 쓰거나 로그인 유지 시간이 지나면 끝나요). 새 코드로 다시 로그인해 주세요.');return}
   if(s._code!=200)return;
   S.st=s;var d=ST[s.state]||['—','in',''],box=$('#stBox').parentNode;
+  if(s.alock&&s.state=='LOCKED')d=['경보 잠금','ba','강제 개방 뒤 닫혔어요. 디스코드에서 «강제 잠금» 을 눌러 풀기 전에는 키패드·지문·웹으로 열 수 없어요.'];   // 경보 잠금
   box.className='card st-'+d[1];$('#stName').textContent=d[0];$('#stPill').textContent=s.state;$('#stDesc').textContent=d[2];
   var lim=s.state=='OPENING_WINDOW'&&s.tWin?s.tWin/1000:s.state=='SOLENOID_ACTIVE'&&s.tSol?s.tSol/1000:d[3];   // 열고 닫는 시간은 금고의 지금 값
   var arc=402;if(lim){var left=Math.max(0,lim-s.stateSec);arc=402*(1-left/lim);$('#stTime').textContent=Math.ceil(left)+'초 남음'}else $('#stTime').textContent='';
@@ -522,18 +532,19 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
   $('#sens').innerHTML=sen.map(function(x){return '<div class="sen"><div class="k">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>'}).join('');
   var w=$('#chWifi');w.querySelector('.dot').className='dot '+(s.ssid?'ok':'wa');w.querySelector('span').textContent=s.ssid?'Wi-Fi '+s.rssi+' dBm':'설정 모드';
   var v=$('#chSrv');v.querySelector('.dot').className='dot '+(s.mqtt?'ok':'bad');v.querySelector('span').textContent=s.mqtt?'서버 연결':'서버 끊김';
-  var all=s.scope=='all',c=$('#chScope');c.querySelector('.dot').className='dot '+(all?'wa':'ok');c.querySelector('span').textContent=(all?'열기 포함':s.scope=='init'?'처음 설정':'설정만')+' · '+Math.max(0,Math.ceil(s.sessLeft/60))+'분';
+  var all=s.scope=='all',c=$('#chScope');c.querySelector('.dot').className='dot '+(all?'wa':'ok');c.querySelector('span').textContent=all?'열기 포함':s.scope=='init'?'처음 설정':'설정만';
+  sessSet(s.sessLeft,s.sessMin);if(s.sessDef&&document.activeElement!=$('#sessDef'))$('#sessDef').value=s.sessDef;
   $('#wSsid').textContent=s.ssid||'(없음 — 설정 모드)';$('#wRssi').textContent=s.ssid?s.rssi+' dBm':'—';$('#wAddr').textContent=addr(s.ip);
   $('#hdSub').textContent=addr(s.ap?s.apIp:s.ip);if(s.dsn)$('#fDsn').textContent=s.dsn;S.link=s.link||S.link;ckUi(s);
   $('#dvLink').textContent=s.link=='done'?'연결됨'+(s.linkName?' · '+s.linkName:''):'아직 안 됨';$('#dvLinkNew').classList.toggle('hide',s.link=='done');
   $('#dvFails').textContent=s.kpFails+'번'+(s.kpSealed?' · 봉인':s.kpLock?' · '+mmss(s.kpLock)+' 막힘':'');
-  $('#bOpen').disabled=!all||s.state!='LOCKED';$('#bReboot').disabled=s.state!='LOCKED';$('#bTmSave').disabled=s.state!='LOCKED';
+  $('#bOpen').disabled=!all||s.state!='LOCKED'||!!s.alock;$('#bReboot').disabled=s.state!='LOCKED';$('#bTmSave').disabled=s.state!='LOCKED';
   if(s.tWin)$('#opWin').textContent=secTxt(s.tWin);
 })}
 setInterval(refresh,2000);
 
 function cmd(c,ok){api('/api/cmd',{c:c}).then(function(j){
-  if(j._code==200){msg('#ctlMsg','ok',ok);refresh()}else if(j.err=='state')msg('#ctlMsg','wa','지금 상태에서는 받지 않아요.');else if(j.err=='scope')msg('#ctlMsg','wa','«열기 포함» 코드로 로그인해야 열 수 있어요.');else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');else msg('#ctlMsg','in','금고가 답하지 않았어요.')})}
+  if(j._code==200){msg('#ctlMsg','ok',ok);refresh()}else if(j.err=='state')msg('#ctlMsg','wa','지금 상태에서는 받지 않아요.');else if(j.err=='scope')msg('#ctlMsg','wa','«열기 포함» 코드로 로그인해야 열 수 있어요.');else if(j.err=='alarm')msg('#ctlMsg','wa','경보 잠금 중이라 열 수 없어요. 디스코드에서 «강제 잠금» 을 눌러 먼저 풀어 주세요.');else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');else msg('#ctlMsg','in','금고가 답하지 않았어요.')})}
 $('#bOpen').onclick=function(){confirmBox('금고를 열까요?',secTxt(S.st&&S.st.tWin||15000)+' 동안 열 수 있는 시간이 시작돼요. 그 안에 아무도 당기지 않으면 다시 잠겨요. 디스코드에도 «웹에서 열림» 이 남아요.',function(){cmd('UNLOCK','열 수 있는 시간이 시작됐어요.')})};
 $('#bSeal').onclick=function(){confirmBox('강제로 잠글까요?','열려 있어도 상태를 «잠김» 으로 돌려요. 뚜껑이 열려 있으면 닫힌 것으로 보지 않으니 뚜껑부터 닫아 주세요.',function(){cmd('SEAL','잠갔어요.')})};
 /* 기기 설정 — 열고 닫는 시간 (금고가 잠김일 때만 저장 · 다음에 열 때부터 · 범위는 금고가 알려 준다) */
@@ -554,6 +565,25 @@ $('#bTmSave').onclick=function(){var t=S.tm;if(!t)return;
     else if(j.err=='scope')msg('#tmMsg','wa','처음 설정 중에는 바꿀 수 없어요.');
     else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');
     else msg('#tmMsg','in','금고가 답하지 않았어요.')})};
+/* 로그인 유지 시간 — 남은 시간 분:초 · [연장] · 시간을 누르면 15·30·45분·1시간 · 2분 남으면 경고 창 (금고가 상한을 센다 — 화면은 보이기만) */
+var SW={end:0,min:15,warned:false};
+function sessSet(left,min){if(left==null)return;SW.end=Date.now()+left*1000;if(min)SW.min=min;if(left>120)SW.warned=false;sessTick()}
+function sessTick(){if(S.view!='main'||!S.sess||!SW.end)return;var left=Math.max(0,Math.round((SW.end-Date.now())/1000));
+  $('#bSessT').textContent=mmss(left)+' ▾';
+  if(left<=0){$('#tmo').classList.add('hide');SW.end=0;endSess('로그인 유지 시간이 끝나 로그아웃됐어요. 새 코드로 다시 로그인해 주세요.');return}
+  if(left<=120){if(!SW.warned){SW.warned=true;$('#tmo').classList.remove('hide');$('#tmoExt').focus()}$('#tmoB').textContent=mmss(left)+' 뒤에 로그아웃돼요. 계속하려면 «연장» 을 눌러 주세요.'}}
+setInterval(sessTick,1000);
+function sessExtend(min){$('#sessMenu').classList.add('hide');return api('/api/session/extend',{min:min||SW.min}).then(function(j){
+  if(j._code==200){$('#tmo').classList.add('hide');SW.warned=false;sessSet(j.sessLeft,j.sessMin)}
+  else if(j._code==401){$('#tmo').classList.add('hide');endSess('세션이 이미 끝났어요. 새 코드로 다시 로그인해 주세요.')}})}
+$('#bExtend').onclick=function(){sessExtend()};
+$('#tmoExt').onclick=function(){sessExtend()};
+$('#tmoOut').onclick=function(){$('#tmo').classList.add('hide');$('#bOut').click()};
+$('#bSessT').onclick=function(e){e.stopPropagation();var m=$('#sessMenu');[].forEach.call(m.querySelectorAll('button'),function(b){b.classList.toggle('on',+b.dataset.m==SW.min)});m.classList.toggle('hide')};
+$('#sessMenu').onclick=function(e){var b=e.target.closest('button');if(b)sessExtend(+b.dataset.m)};
+document.addEventListener('click',function(e){if(!e.target.closest('.sessw'))$('#sessMenu').classList.add('hide')});
+$('#sessDef').onchange=function(){var v=+this.value;api('/api/session/default',{min:v}).then(function(j){
+  if(j._code==200)msg('#dvMsg','ok','다음 로그인부터 '+(v==60?'1시간':v+'분')+' 동안 유지돼요.');else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');else msg('#dvMsg','wa','바꾸지 못했어요.')})};
 $('#bReboot').onclick=function(){confirmBox('금고를 다시 켤까요?','10초쯤 화면이 끊겼다가 돌아와요. 다시 켜면 세션도 끝나서 새 코드로 로그인해야 해요.',function(){api('/api/reboot',{}).then(function(j){j._code==200?msg('#dvMsg','ok','다시 켜는 중이에요.'):msg('#dvMsg','wa','잠김일 때만 다시 켤 수 있어요.')})})};
 
 /* Wi-Fi */
@@ -627,6 +657,7 @@ if(MOCK){
     if(k=='view')draftView(v);
     draftSync()};
   if(Q.get('state')){M.state=Q.get('state');M.since=Date.now()-4000}
+  if(Q.has('alock'))M.alock=true;
   if(Q.has('clean'))bar.style.display='none',document.body.classList.remove('hasdraft');
   if(Q.has('fwcheck'))setTimeout(function(){$('#bCheck').click()},900);
   if(Q.has('linkcode'))setTimeout(function(){$('#bLinkCode').click()},1500);
