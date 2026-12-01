@@ -74,6 +74,7 @@ label{display:block;font-size:13px;color:var(--mu);margin:12px 0 6px}
 .sen{background:var(--sf2);border:1px solid var(--ln);border-radius:12px;padding:10px 12px}
 .sen .k{font-size:12px;color:var(--mu)}.sen .v{font-weight:700;margin-top:2px}
 .ctl{display:flex;gap:10px;flex-wrap:wrap}
+.seg{display:flex;gap:6px;margin:4px 0 10px}.seg .btn{flex:1;min-width:0;padding:10px 6px}.seg .btn.on{border-color:var(--ac);box-shadow:inset 0 0 0 1px var(--ac)}.seg .btn small{font-weight:400;color:var(--mu);margin-left:4px}
 .ctl .btn{flex:1;min-width:140px}
 .net{list-style:none;margin:0;padding:0}
 .net li{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:12px;cursor:pointer}
@@ -247,6 +248,11 @@ body.hasdraft{padding-bottom:84px}
         <p class="muted small">닫힘 확인과 덜 닫힘 알림은 아직 바꿀 수 없어요.</p>
         <div class="ctl"><button class="btn" id="bTmDef">기본값으로</button><button class="btn pri" id="bTmSave">저장</button></div>
         <div class="msg" id="tmMsg"></div>
+        <h2 style="margin-top:18px">지문 보안 강도 <small>잠김일 때 바꿀 수 있어요 · 바로 다음 터치부터</small></h2>
+        <p class="muted small" style="margin-top:0">높일수록 남의 손가락은 더 잘 막지만 내 손가락도 가끔 거부될 수 있어요. 처음 값은 «보통» 이에요.</p>
+        <div class="seg" id="fpSeg" role="radiogroup" aria-label="지문 보안 강도"><button class="btn" data-lv="2" role="radio">낮음</button><button class="btn" data-lv="3" role="radio">보통</button><button class="btn" data-lv="4" role="radio">높음</button></div>
+        <div class="ctl"><button class="btn pri" id="bFpSave">저장</button></div>
+        <div class="msg" id="fpMsg"></div>
       </div>
       <div class="card">
         <h2>디스코드 연결</h2>
@@ -390,7 +396,7 @@ function login(pin,code){S.sess=null;saveSess();
       return j})})}
 
 /* ---------- 가짜 금고 (파일로 열거나 ?draft 일 때) — 금고와 같은 계산으로 확인한다 ---------- */
-var M={tWin:15000,tSol:4000,sessDef:15,alock:false,pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Date.now()-3*3600e3-12*60e3,mode:'normal',left:161,
+var M={tWin:15000,tSol:4000,fpLv:3,fpAvail:true,sessDef:15,alock:false,pinFails:0,lockLeft:0,sealed:false,factory:false,state:'LOCKED',since:Date.now()-3*3600e3-12*60e3,mode:'normal',left:161,
   salt:C.unhex('9c41e07b2d5f88a3610be4c7f2d9a015'),rounds:2000,pin:'2468',code:'135790',scope:'all',tries:0,hs:null,sess:null,dk:null,linked:true};
 function mock(p,b,h,txt,opt){
   var r=function(o){return new Promise(function(f){setTimeout(function(){f(o)},250)})};
@@ -427,6 +433,9 @@ function mock(p,b,h,txt,opt){
   if(p=='/api/times'){if(!Object.keys(b).length)return r({_code:200,win:M.tWin,sol:M.tSol,winDef:15000,solDef:4000,winMin:5000,winMax:30000,solMin:2000,solMax:4500,step:500});
     if(M.state!='LOCKED')return r({_code:409,err:'state'});var tw=+b.win,ts=+b.sol;if(!(tw>=5000&&tw<=30000&&tw%500==0&&ts>=2000&&ts<=4500&&ts%500==0))return r({_code:400,err:'range'});
     var same=tw==M.tWin&&ts==M.tSol;M.tWin=tw;M.tSol=ts;return r({_code:200,ok:true,same:same,win:tw,sol:ts})}
+  if(p=='/api/fpsec'){if(!Object.keys(b).length)return r({_code:200,lv:M.fpLv,def:3,opts:[2,3,4],avail:M.fpAvail});
+    if(!/^[234]$/.test(b.lv||''))return r({_code:400,err:'range'});if(M.state!='LOCKED')return r({_code:409,err:'state'});if(!M.fpAvail)return r({_code:503,err:'sensor'});
+    var fsame=+b.lv==M.fpLv;M.fpLv=+b.lv;return r({_code:200,ok:true,same:fsame,lv:M.fpLv})}
   if(p=='/api/reboot')return r(M.state=='LOCKED'?{_code:200,ok:true}:{_code:409,err:'state'});
   if(p=='/api/wifi/scan')return r({_code:200,list:[{s:'BigShort-Lab',r:-52,l:1},{s:'SSPI-Hotspot',r:-61,l:1},{s:'iptime5G',r:-70,l:1},{s:'Guest',r:-83,l:0}]});
   if(p=='/api/wifi/save'){var pw=new TextDecoder().decode(C.seal(ss.k,ctr,C.unhex(b.pe)));
@@ -501,7 +510,7 @@ $('#bOut').onclick=function(){api('/api/logout',{}).then(function(){endSess('로
 
 $('#tabs').onclick=function(e){var t=e.target.dataset.t;if(t)tab(t)};
 function tab(t){[].forEach.call($('#tabs').children,function(b){b.classList.toggle('on',b.dataset.t==t)});
-  ['st','wf','dv','fw'].forEach(function(k){$('#t'+k[0].toUpperCase()+k[1]).classList.toggle('hide',k!=t)});if(t=='dv')tmLoad();draftSync()}
+  ['st','wf','dv','fw'].forEach(function(k){$('#t'+k[0].toUpperCase()+k[1]).classList.toggle('hide',k!=t)});if(t=='dv'){tmLoad();fpLoad()}draftSync()}
 
 /* 설정 모드 — 새 Wi-Fi 에 붙어 본 결과 (집 Wi-Fi · 금고 주소 · 서버) */
 function ckSet(id,k,t){var e=$(id);e.innerHTML='<i class="dot '+k+'"></i><span></span>';e.lastChild.textContent=t}
@@ -538,7 +547,7 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
   $('#hdSub').textContent=addr(s.ap?s.apIp:s.ip);if(s.dsn)$('#fDsn').textContent=s.dsn;S.link=s.link||S.link;ckUi(s);
   $('#dvLink').textContent=s.link=='done'?'연결됨'+(s.linkName?' · '+s.linkName:''):'아직 안 됨';$('#dvLinkNew').classList.toggle('hide',s.link=='done');
   $('#dvFails').textContent=s.kpFails+'번'+(s.kpSealed?' · 봉인':s.kpLock?' · '+mmss(s.kpLock)+' 막힘':'');
-  $('#bOpen').disabled=!all||s.state!='LOCKED'||!!s.alock;$('#bReboot').disabled=s.state!='LOCKED';$('#bTmSave').disabled=s.state!='LOCKED';
+  $('#bOpen').disabled=!all||s.state!='LOCKED'||!!s.alock;$('#bReboot').disabled=s.state!='LOCKED';$('#bTmSave').disabled=s.state!='LOCKED';$('#bFpSave').disabled=s.state!='LOCKED'||!(S.fp&&S.fp.avail);
   if(s.tWin)$('#opWin').textContent=secTxt(s.tWin);
 })}
 setInterval(refresh,2000);
@@ -565,6 +574,25 @@ $('#bTmSave').onclick=function(){var t=S.tm;if(!t)return;
     else if(j.err=='scope')msg('#tmMsg','wa','처음 설정 중에는 바꿀 수 없어요.');
     else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');
     else msg('#tmMsg','in','금고가 답하지 않았어요.')})};
+/* 기기 설정 — 지문 보안 강도 (센서 보안 단계 2·3·4 = 낮음·보통·높음 · 잠김일 때만 저장 · 바로 다음 터치부터) */
+var FPK={2:'낮음',3:'보통',4:'높음'};
+function fpDraw(){var f=S.fp;[].forEach.call($('#fpSeg').querySelectorAll('button'),function(b){var lv=+b.dataset.lv,on=f&&lv==f.pick;
+  b.classList.toggle('on',!!on);b.setAttribute('aria-checked',on?'true':'false');b.disabled=!f||!f.avail;
+  b.innerHTML=FPK[lv]+(f&&lv==f.lv?'<small>지금</small>':'')})}
+function fpLoad(){api('/api/fpsec').then(function(j){if(j._code!=200)return;S.fp={lv:j.lv,def:j.def,avail:j.avail,pick:j.lv};fpDraw();
+  $('#bFpSave').disabled=!j.avail||!S.st||S.st.state!='LOCKED';
+  if(!j.avail)msg('#fpMsg','wa','지문 센서가 답하지 않아 지금은 바꿀 수 없어요.')})}
+$('#fpSeg').onclick=function(e){var b=e.target.closest('button');if(!b||!S.fp||!S.fp.avail)return;S.fp.pick=+b.dataset.lv;fpDraw()};
+$('#bFpSave').onclick=function(){var f=S.fp;if(!f)return;if(f.pick==f.lv){msg('#fpMsg','in','바뀐 값이 없어요.');return}
+  api('/api/fpsec',{lv:f.pick}).then(function(j){
+    if(j._code==200){f.lv=j.lv;f.pick=j.lv;fpDraw();msg('#fpMsg','ok','«'+FPK[j.lv]+'» 으로 저장했어요. 다음에 손가락을 댈 때부터 이 강도로 봐요.')}
+    else if(j.err=='state')msg('#fpMsg','wa','잠김일 때만 바꿀 수 있어요. 지문을 등록하는 중에도 못 바꿔요.');
+    else if(j.err=='sensor')msg('#fpMsg','wa','지문 센서가 답하지 않아 바꾸지 못했어요.');
+    else if(j.err=='range')msg('#fpMsg','wa','낮음·보통·높음 중에서 골라 주세요.');
+    else if(j.err=='scope')msg('#fpMsg','wa','처음 설정 중에는 바꿀 수 없어요.');
+    else if(j.err=='fail')msg('#fpMsg','wa','센서가 값을 받지 않아 저장하지 못했어요. 지금 값 그대로예요.');
+    else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');
+    else msg('#fpMsg','in','금고가 답하지 않았어요.')})};
 /* 로그인 유지 시간 — 남은 시간 분:초 · [연장] · 시간을 누르면 15·30·45분·1시간 · 2분 남으면 경고 창 (금고가 상한을 센다 — 화면은 보이기만) */
 var SW={end:0,min:15,warned:false};
 function sessSet(left,min){if(left==null)return;SW.end=Date.now()+left*1000;if(min)SW.min=min;if(left>120)SW.warned=false;sessTick()}
@@ -658,6 +686,7 @@ if(MOCK){
     draftSync()};
   if(Q.get('state')){M.state=Q.get('state');M.since=Date.now()-4000}
   if(Q.has('alock'))M.alock=true;
+  if(Q.has('nofp'))M.fpAvail=false;
   if(Q.has('clean'))bar.style.display='none',document.body.classList.remove('hasdraft');
   if(Q.has('fwcheck'))setTimeout(function(){$('#bCheck').click()},900);
   if(Q.has('linkcode'))setTimeout(function(){$('#bLinkCode').click()},1500);

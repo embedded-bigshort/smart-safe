@@ -82,7 +82,7 @@ static struct { bool live; char sid[17]; uint8_t key[32]; uint32_t ctr; unsigned
 static struct { char code[7]; uint8_t scope; bool lcd; unsigned long setAt, life; uint8_t tries; char tag[9]; } wcode;
 
 // 통신 태스크 → 금고 태스크 일 · 답 (한 번에 하나 — 웹 서버가 요청을 하나씩 처리한다)
-struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; uint32_t tWin, tSol; uint8_t scope; char tag[9]; };   // tWin·tSol·scope·tag = 열고 닫는 시간 저장
+struct WebJobMsg { uint8_t kind; uint8_t msg[LOGIN_MSG_BASE]; uint8_t proof[32]; char ip[16]; uint32_t tWin, tSol; uint8_t fpLv; uint8_t scope; char tag[9]; };   // tWin·tSol·fpLv·scope·tag = 기기 설정 저장
 struct WebDoneMsg { int8_t code; uint8_t scope; bool lcd; uint8_t triesLeft; uint16_t fails; uint32_t wait; uint8_t key[32]; char link[7]; char tag[9]; };
 static QueueHandle_t jobQ = NULL, doneQ = NULL;
 static unsigned long safeRebootAt = 0;   // 금고 태스크 — 다시 켜기 답을 보낸 뒤 이때 다시 켠다
@@ -618,6 +618,51 @@ static void handleTimesSave() {
     sendJson(200, d);
 }
 
+// 지문 보안 강도 (기기 설정 탭) — 지금 값 · 처음 값 · 고를 수 있는 값 (include/fingerprint.h). 센서가 없으면 avail=false
+static void handleFpSec() {
+    if (!guard(NEED_SET)) return;
+    JsonDocument d;
+    d["lv"] = fpSecLevel;
+    d["def"] = FP_SEC_DEF;
+    JsonArray a = d["opts"].to<JsonArray>();
+    a.add(FP_SEC_LOW);
+    a.add(FP_SEC_MID);
+    a.add(FP_SEC_HIGH);
+    d["avail"] = fpAvailable;
+    sendJson(200, d);
+}
+
+// 저장 — 몸통 lv=2|3|4. 값은 여기서 한 번 보고, 잠김 확인·센서에 쓰기·NVS·기록·사건은 금고 태스크가 한다 (바로 다음 터치부터).
+//   «설정만» 코드로 연 세션도 된다 (열고 닫는 시간과 같은 까닭 — 금고를 열지 않는다). 처음 설정 세션은 안 된다
+static void handleFpSecSave() {
+    if (!guard(NEED_SET)) return;
+    String v = bodyArg("lv");
+    uint8_t lv = (v.length() == 1 && v[0] >= '0' && v[0] <= '9') ? (uint8_t)(v[0] - '0') : 0;
+    if (!fpSecValid(lv)) {
+        Serial.printf("[웹] 지문 보안 강도 — 2·3·4 밖의 값이라 받지 않았습니다 (lv=%.8s)\n", v.c_str());
+        sendErr(400, "range");
+        return;
+    }
+    WebJobMsg j;
+    memset(&j, 0, sizeof(j));
+    j.kind = WEB_JOB_FPSEC;
+    j.fpLv = lv;
+    j.scope = sess.scope;
+    strlcpy(j.tag, sess.tag, sizeof(j.tag));
+    strlcpy(j.ip, server.client().remoteIP().toString().c_str(), sizeof(j.ip));
+    WebDoneMsg done;
+    if (!askSafe(&j, &done)) { sendErr(503, "busy"); return; }
+    if (done.code == WEB_REFUSED_STATE) { sendErr(409, "state"); return; }
+    if (done.code == WEB_BAD_VALUE) { sendErr(400, "range"); return; }
+    if (done.code == WEB_NO_DEVICE) { sendErr(503, "sensor"); return; }
+    if (done.code == WEB_FAILED) { sendErr(500, "fail"); return; }
+    JsonDocument d;
+    d["ok"] = true;
+    d["same"] = done.code == WEB_UNCHANGED;
+    d["lv"] = fpSecLevel;
+    sendJson(200, d);
+}
+
 // 세션 연장 — 몸통 min=15|30|45|60 (없으면 지금 상한). 고른 상한을 지금부터 다시 센다. 처음 설정 세션도 된다 (Wi-Fi 고르다 끊기지 않게)
 static void handleSessionExtend() {
     if (!guard(NEED_ANY)) return;
@@ -912,6 +957,8 @@ void webBegin() {
     server.on("/api/session/default", HTTP_POST, handleSessionDefault);
     server.on("/api/times", HTTP_GET, handleTimes);
     server.on("/api/times", HTTP_POST, handleTimesSave);
+    server.on("/api/fpsec", HTTP_GET, handleFpSec);
+    server.on("/api/fpsec", HTTP_POST, handleFpSecSave);
     server.on("/api/fw/check", HTTP_GET, handleFwCheck);
     server.on("/api/fw/upload", HTTP_POST, handleUploadDone, handleUploadChunk);
     server.onNotFound(handleNotFound);
@@ -1231,6 +1278,40 @@ void webSafeStep() {
                 char detail[96];
                 snprintf(detail, sizeof(detail), "win=%lu>%lu,sol=%lu>%lu,tag=%s,scope=%s,ip=%s", ow, tWindowMs, os, tSolMs, j.tag, scopeName(j.scope), j.ip);
                 publishEvent("PIN_WEB_TIMES_SET", detail);
+            }
+        }
+    } else if (j.kind == WEB_JOB_FPSEC) {
+        // 지문 보안 강도 — 잠김이고 지문 등록 중이 아닐 때만 센서에 쓴다(바로 다음 터치부터). 누가 = 코드 표식 · IP (열고 닫는 시간과 같다).
+        //   사건 PIN_WEB_FPSEC_SET 은 리스너가 기록만 한다 (PIN_ 으로 시작하는 사건은 상태를 안 바꾸고 기록 — listener/uplink_listener.py)
+        const uint8_t before = fpSecLevel;
+        if (currentState != STATE_LOCKED || fpEnrollStage != FP_ENROLL_IDLE) {
+            d.code = WEB_REFUSED_STATE;
+            Serial.printf("[웹] 지문 보안 강도 바꾸기를 받지 않았습니다 — 잠김이고 지문 등록 중이 아닐 때만 바꿉니다 (지금 %s%s · 표식 %s · %s)\n",
+                          stateCode(currentState), fpEnrollStage != FP_ENROLL_IDLE ? " · 지문 등록 중" : "", j.tag, j.ip);
+        } else {
+            FpSecResult r = fpSecSet(j.fpLv);
+            if (r == FPSEC_BAD) {
+                d.code = WEB_BAD_VALUE;
+            } else if (r == FPSEC_NO_SENSOR) {
+                d.code = WEB_NO_DEVICE;
+                Serial.printf("[웹] 지문 보안 강도 — 지문 센서가 답하지 않아 바꾸지 않았습니다 (지금 %s · 표식 %s · %s)\n", fpSecKo(before), j.tag, j.ip);
+            } else if (r == FPSEC_SENSOR_FAIL) {
+                d.code = WEB_FAILED;
+                Serial.printf("[웹] ⚠ 지문 보안 강도 — 센서가 %s(단계 %u)를 받지 않아 저장하지 않았습니다 — 지금 값 %s 그대로 (표식 %s · %s)\n",
+                              fpSecKo(j.fpLv), j.fpLv, fpSecKo(before), j.tag, j.ip);
+            } else if (r == FPSEC_NVS_FAIL) {
+                d.code = WEB_FAILED;
+                Serial.printf("[웹] ⚠ 지문 보안 강도를 NVS 에 쓰지 못했습니다 — 센서도 %s(단계 %u)로 되돌렸습니다\n", fpSecKo(before), before);
+            } else if (r == FPSEC_SAME) {
+                d.code = WEB_UNCHANGED;
+                Serial.printf("[웹] 지문 보안 강도 — 지금 값(%s)과 같아 저장하지 않았습니다 (표식 %s · %s)\n", fpSecKo(before), j.tag, j.ip);
+            } else {
+                d.code = WEB_DONE;
+                Serial.printf("[웹] 지문 보안 강도를 바꿨습니다 — %s → %s (센서 보안 단계 %u → %u · 표식 %s · %s · %s) — 다음 터치부터 · 지문 통계를 지웠습니다\n",
+                              fpSecKo(before), fpSecKo(fpSecLevel), before, fpSecLevel, j.tag, j.ip, scopeKo(j.scope));
+                char detail[80];
+                snprintf(detail, sizeof(detail), "lv=%u>%u,tag=%s,scope=%s,ip=%s", before, fpSecLevel, j.tag, scopeName(j.scope), j.ip);
+                publishEvent("PIN_WEB_FPSEC_SET", detail);
             }
         }
     } else if (j.kind == WEB_JOB_SETUP_DONE) {

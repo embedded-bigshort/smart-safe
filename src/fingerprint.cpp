@@ -29,7 +29,8 @@ const uint8_t       FP_FAIL_STEP       = 5;      // 이만큼 틀릴 때마다 �
 const uint8_t       FP_SEAL_AT         = 15;     // 이 횟수에서 지문 봉인
 const unsigned long FP_STEP_TIMEOUT_MS = 15000;  // 등록 단계마다 기다리는 한도
 // 인식 마진 — «찍히는데 안 맞는» 일을 줄이는 손잡이 둘. 보드 앞에서 키로 바꿔 가며 재고 고른다
-const uint8_t       FP_SECURITY_LEVEL  = 3;          // 센서 보안 단계 1~5 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3)
+const uint8_t       FP_SECURITY_LEVEL  = FP_SEC_DEF; // 센서 보안 단계 1~5 의 처음 값 — 낮출수록 등록한 손가락이 안 맞는 일은 줄고 남이 맞는 일은 는다 (센서 기본 3).
+                                                     //   웹 «지문 보안 강도» 로 바꾼 값(NVS fp/seclv)이 있으면 부팅 때 그 값을 쓴다 — include/fingerprint.h
 const uint8_t       FP_RETRY_FRAMES    = 3;          // 한 번 대는 동안 사진을 다시 찍어 검색하는 최대 횟수 (1 = 다시 안 찍음 = 마진 없음). 불일치는 터치당 한 번만 센다
 // 짧은 터치 거르기 — 2026-11-29 밤 방 불을 켜고 끌 때 손가락 없이 불일치가 쌓였다(20:45·21:39·21:40 FP_NOMATCH fail=2~4 ·
 //   사용자 «밤에 방 불을 켜고 끄고 하면 또 지문인식이 먹던데»). 빛이 바뀌는 순간 센서가 특징까지 뽑히는 사진을 내는 것으로 본다.
@@ -82,6 +83,7 @@ const unsigned long FP_REPROBE_MS = 15000;    // 끊긴 뒤 다시 붙었는지 
 uint8_t fpNoReply = 0;                  // 창 안에서 답이 없던 횟수
 unsigned long fpMissFirstAt = 0;        // 창 안 첫 답 없음 시각
 bool fpLost = false;                    // 부팅 때는 있었는데 도중에 답이 끊겼다
+uint8_t fpSecLevel = FP_SECURITY_LEVEL;  // 지문 보안 강도 — 저장값(NVS fp/seclv · 없으면 처음 값). 설명은 include/fingerprint.h
 unsigned long fpLostCheckAt = 0;
 
 // 측정용 통계 — 보드 앞에서 «몇 번 대서 몇 번 맞았나» 를 바로 보려는 것 (시리얼 p 로 보고 P 로 지운다)
@@ -115,11 +117,41 @@ unsigned long fpLockoutFor(uint8_t fails) {
     }
 }
 
+bool fpSecValid(uint8_t lv) {
+    return lv == FP_SEC_LOW || lv == FP_SEC_MID || lv == FP_SEC_HIGH;
+}
+
+const char* fpSecKo(uint8_t lv) {
+    return lv == FP_SEC_LOW ? "낮음" : lv == FP_SEC_MID ? "보통" : lv == FP_SEC_HIGH ? "높음" : "?";
+}
+
+// 센서 보안 단계를 fpSecLevel 에 맞춘다 — 다르면 쓰고 다시 읽어, 센서가 받았는지 로그로 남긴다 (부팅·센서가 돌아왔을 때)
+static void fpApplySecLevel(const char* why) {
+    if (finger.getParameters() != FINGERPRINT_OK) {
+        Serial.printf("[FP] ⚠ 센서 설정을 읽지 못해 보안 단계를 맞추지 못했습니다 (%s)\n", why);
+        return;
+    }
+    if (finger.security_level == fpSecLevel) return;
+    uint16_t before = finger.security_level;
+    uint8_t sr = finger.setSecurityLevel(fpSecLevel);
+    finger.getParameters();
+    Serial.printf("[FP] 보안 단계 %u → %u 요청 (%s · 쓰기 응답 코드 %u, 센서가 답한 값 %u)\n",
+                  before, fpSecLevel, why, sr, finger.security_level);
+}
+
 void fpInit() {
     fpStore.begin("fp", false);
     fpNextId = fpStore.getUShort("next_id", 1);
     fpFailCount = fpStore.getUChar("fails", 0);
     fpSealed = fpStore.getBool("sealed", false);
+    if (fpStore.isKey("seclv")) {
+        uint8_t lv = fpStore.getUChar("seclv", FP_SECURITY_LEVEL);
+        if (fpSecValid(lv)) {
+            fpSecLevel = lv;
+        } else {   // 조용히 고치지 않는다 — 저장값은 그대로 두고 처음 값을 쓴다 (웹에서 다시 고르면 덮인다)
+            Serial.printf("[FP] ⚠ NVS fp/seclv 값 %u 가 2·3·4 밖이라 처음 값 %u(%s)를 씁니다\n", lv, FP_SECURITY_LEVEL, fpSecKo(FP_SECURITY_LEVEL));
+        }
+    }
     uint32_t lockMs = fpStore.getUInt("lockms", 0);
     if (lockMs > 0) {
         // 재부팅 전에 얼마나 남았는지 모른다 — 처음부터 다시 센다 (전원을 뽑아 제한을 줄이지 못하게)
@@ -138,16 +170,11 @@ void fpInit() {
         fpAvailable = true;
         Serial.printf("[FP] 센서 연결 확인 (용량 %u, 등록 %u개)\n", finger.capacity, finger.templateCount);
 
-        // 센서 보안 단계를 상수에 맞춘다 — 다르면 쓰고 다시 읽어, 센서가 받았는지 로그로 남긴다
-        if (gp == FINGERPRINT_OK && finger.security_level != FP_SECURITY_LEVEL) {
-            uint16_t before = finger.security_level;
-            uint8_t sr = finger.setSecurityLevel(FP_SECURITY_LEVEL);
-            finger.getParameters();
-            Serial.printf("[FP] 보안 단계 %u → %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u)\n",
-                          before, FP_SECURITY_LEVEL, sr, finger.security_level);
-        }
-        Serial.printf("[FP] 설정: 보안 단계 %u · 터치당 시도 %u회 · %u장 미만 터치의 불일치는 안 셈\n",
-                      finger.security_level, fpRetryFrames, fpMinFrames);
+        // 센서 보안 단계를 지문 보안 강도(저장값 · 없으면 처음 값)에 맞춘다
+        if (gp == FINGERPRINT_OK) fpApplySecLevel("부팅");
+        Serial.printf("[FP] 설정: 보안 단계 %u(%s · %s) · 터치당 시도 %u회 · %u장 미만 터치의 불일치는 안 셈\n",
+                      finger.security_level, fpSecKo(finger.security_level),
+                      fpSecLevel == FP_SECURITY_LEVEL ? "처음 값" : "웹에서 고른 값 — NVS fp/seclv", fpRetryFrames, fpMinFrames);
         fpSendSlots();   // 서버가 «주인 없는 지문» 을 알게 — 브로커에 붙기 전이면 보관했다가 보낸다
     } else {
         fpAvailable = false;
@@ -373,6 +400,7 @@ void fpPoll() {
                 fpLost = false;
                 fpNoReply = 0;
                 Serial.println("[FP] 센서 답이 돌아왔습니다 — 지문 읽기를 다시 켭니다");
+                fpApplySecLevel("센서 돌아옴");   // 센서 전원이 끊겼다 왔으면 단계가 처음 값으로 돌아가 있을 수 있다
                 publishEvent("FP_SENSOR_BACK", "reprobe=ok");
                 lcdNote("FP SENSOR OK");
             }
@@ -644,7 +672,8 @@ void fpPrintStats() {
     Serial.printf(" · 보안 단계 %u · 터치당 시도 %u회\n", finger.security_level, fpRetryFrames);
 }
 
-// 시리얼 '1'~'5' — 센서 보안 단계를 바꾼다. 쓴 뒤 다시 읽어 센서가 받았는지 보인다 (다음 부팅 때는 상수 FP_SECURITY_LEVEL 로 되돌린다)
+// 시리얼 '1'~'5' — 센서 보안 단계를 바꾼다. 쓴 뒤 다시 읽어 센서가 받았는지 보인다. 재 보는 용도라 저장하지 않는다
+//   (다음 부팅 때는 웹 «지문 보안 강도» 저장값 — 없으면 처음 값 FP_SECURITY_LEVEL — 으로 되돌린다)
 void fpSetSecurityLevelCommand(uint8_t level) {
     if (!fpAvailable) {
         Serial.println("[FP] 센서가 없어 실행하지 않음");
@@ -654,6 +683,36 @@ void fpSetSecurityLevelCommand(uint8_t level) {
     finger.getParameters();
     Serial.printf("[FP] 보안 단계 %u 요청 (쓰기 응답 코드 %u, 센서가 답한 값 %u) — 통계를 지웁니다\n", level, sr, finger.security_level);
     fpResetStats();
+}
+
+// 웹 «지문 보안 강도» 저장 — 금고 태스크에서만 부른다 (잠김·등록 중 아님 확인은 부르는 쪽 src/web_admin.cpp).
+//   센서에 쓰고 다시 읽어 받았는지 본 뒤에만 NVS 에 저장한다. 센서가 안 받았거나 저장에 실패하면 센서를 전 값으로 되돌린다.
+//   같은 값이어도 센서가 시리얼 '1'~'5' 로 다른 단계에 가 있으면 다시 쓴다
+FpSecResult fpSecSet(uint8_t lv) {
+    if (!fpSecValid(lv)) return FPSEC_BAD;
+    if (!fpAvailable) return FPSEC_NO_SENSOR;
+    if (finger.getParameters() != FINGERPRINT_OK) return FPSEC_SENSOR_FAIL;
+    const uint16_t sensorBefore = finger.security_level;
+    if (lv == fpSecLevel && sensorBefore == lv) return FPSEC_SAME;
+    uint8_t sr = finger.setSecurityLevel(lv);
+    uint8_t gr = finger.getParameters();
+    if (gr != FINGERPRINT_OK || finger.security_level != lv) {
+        Serial.printf("[FP] ⚠ 센서가 보안 단계 %u 를 받지 않았습니다 (쓰기 응답 코드 %u, 다시 읽기 %u, 센서가 답한 값 %u)\n",
+                      lv, sr, gr, finger.security_level);
+        if (sensorBefore >= 1 && sensorBefore <= 5) {
+            finger.setSecurityLevel((uint8_t)sensorBefore);
+            finger.getParameters();
+        }
+        return FPSEC_SENSOR_FAIL;
+    }
+    if (fpStore.putUChar("seclv", lv) != sizeof(uint8_t)) {
+        finger.setSecurityLevel(fpSecLevel);   // 저장 못 했으면 센서도 저장된 값으로 — 다시 켜도 같은 값이 되게
+        finger.getParameters();
+        return FPSEC_NVS_FAIL;
+    }
+    fpSecLevel = lv;
+    fpResetStats();   // 통계의 일치율·신뢰도는 단계마다 따로 봐야 한다 (시리얼 '1'~'5' 와 같다)
+    return FPSEC_SAVED;
 }
 
 // 시리얼 't' — 터치당 시도 횟수를 1 → 3 → 5 → 1 로 돌린다 (다음 부팅 때는 상수 FP_RETRY_FRAMES 로 되돌아간다)
