@@ -25,6 +25,7 @@
 #include "fingerprint.h"
 #include "notify.h"
 #include "solenoid.h"
+#include "door_sensor.h"
 #include "timing.h"       // 열고 닫는 시간 (웹에서 바꿈 — NVS times)
 #include "keypad.h"
 #include "web_admin.h"
@@ -255,7 +256,7 @@ SafeState currentState = STATE_LOCKED;
 unsigned long stateTimer = 0;
 // 열림 유예·통전 시간 = include/timing.h (tWindowMs · tSolMs — 웹에서 바꿈, 기본값은 config.h) · 닫힘 확인 = config.h CLOSE_HOLD_MS
 
-// ---------- 뚜껑 스위치 (IO34) — 코드는 아래 «5. 뚜껑 스위치» 바로 위 lidInit()·lidPoll() ----------
+// ---------- 뚜껑 스위치 (IO34) — 읽기는 src/door_sensor.cpp doorInit()·doorPoll() · 판정은 아래 «5. 뚜껑 스위치» 바로 위 lidOnEvent() ----------
 
 // 함수 선언
 void changeState(SafeState newState, const char* reason);
@@ -272,13 +273,10 @@ const char* stateCode(SafeState s);
 uint32_t battUsedS();     // 6-2 — 지금 배터리로 비상 모드에 있던 누적 초 (NVS)
 void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 
-// ▶ 이슈 #3 — 뚜껑 스위치 «읽기»(lidInit · lidPoll 의 읽기 · 흔들림 거르기 · 열림 대기 떨림 기록)를 include/door_sensor.h · src/door_sensor.cpp 로.
-//   lidPoll 안의 판정(열림 대기면 솔레노이드 · 잠김 중이면 강제 개방 · 경보·덜 닫힘에서 닫히면 닫는 중)은 main.cpp 에 남기고,
-//   모듈은 «눌림/풀림이 확정됐다» 는 사건만 돌려주게 나눈다 (예: int doorPoll() — 바뀌었으면 0·1, 아니면 -1).
-//   lidStable · lidClosedSince 를 쓰는 곳이 여럿이라 읽기 함수로 바꿀지 extern 으로 둘지 정해서 PR 에 적는다. 규칙 = docs/refactoring.md
+// 뚜껑 스위치 읽기 · 흔들림 거르기 · 열림 대기 떨림 기록 = src/door_sensor.cpp · include/door_sensor.h (2026-12-01 옮김 · 이슈 #3)
 // ---------- 뚜껑 스위치 (IO34) ----------
 // 실물 확인 (2026-11-28 조립 뒤) — 처음에는 스위치를 금고에 달기 전에 만든 코드였고, 조립한 실물로 여닫아 확인했다.
-//   열림 대기 «당김» 판정은 2026-11-29 에 0.03초로 바꿨다(LID_PULL_DEBOUNCE_MS — 아래 lidPoll 위 주석).
+//   열림 대기 «당김» 판정은 2026-11-29 에 0.03초로 바꿨다(LID_PULL_DEBOUNCE_MS — src/door_sensor.cpp 그 상수 위 주석).
 // 결선 COM·NO (실물 2026-11-28 — 사용자 «그냥 이대로 하는걸로 하자 반대로 하면 되니까»): COM → GND · NO → IO34 · IO34 ↔ 3.3V 10kΩ 풀업.
 //   닫힘(레버 눌림) = NO 붙음 → IO34 0 · 열림(뚜껑 들림) = 1 (시험 스케치에서 눌러 둔 동안 0 이 3~4초 이어짐). 입력 전용이라 안쪽 풀업이 없다 → INPUT.
 //   선이 빠지면 풀업 때문에 1 = «열림» 으로 읽혀 잠김 중이면 경보가 난다(조용히 «닫힘» 으로 보이지 않는다). 닫혀 있는 동안 풀업으로 약 0.33mA.
@@ -305,7 +303,7 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //   («걸쇠가 걸렸다» 를 OT 로 보는 것은 2026-11-28 넣었다 — loop STATE_OPEN. 조립 전엔 실물 확인 뒤로 미뤘고, 임시 ②⑤ 로만 쓰다가
 //    14:53 임시를 끌 때 정식 길로 옮기지 않아 빠져 있었다)
 // ⚠ 임시 — 뚜껑 스위치가 닫힌 뚜껑에 눌리지 않아 «달려 있지 않은 것» 으로 치는 동안 true (설명은 6-1 «임시 잠금» 절).
-//   여기서 정의하는 것은 뚜껑 처리(lidPoll)가 그 절보다 앞에 있어서다. 스위치를 제자리에 달면 false 로 바꾼다.
+//   여기서 정의하는 것은 뚜껑 처리(lidOnEvent)가 그 절보다 앞에 있어서다. 스위치를 제자리에 달면 false 로 바꾼다.
 //   → false (2026-11-28 14:53, 사용자 «높이문제가 있긴 한데 덛대면 되는거 확인 했으니까 스위치가 해제 되고 나서 금고가 열리는 방식으로
 //     해야 할것 같아 … 계획대로 구성 한거대로 되게 해줘»). 스위치를 덧대 닫힌 뚜껑에 눌리는 것을 확인했다(14:44~14:48 원본 값 lid 0).
 //     이제 인증 → 15초 열림 대기 → 뚜껑을 당겨 스위치가 풀리면 솔레노이드 → 열림 → 걸쇠 체결(혀 눌림 → 펴짐) → 스위치 3초 눌림이면 잠김,
@@ -315,13 +313,9 @@ void battReplaced();      // 6-2 — 관리자 메뉴 5 → # (새 배터리)
 //     인증해도 «당김» 이 안 잡혀 잠긴 금고를 못 열었다. 인증되면 곧바로 솔레노이드(tempPullNow) · 잠김 중 풀림을 경보로 안 봄.
 //     풀업을 고치고 IO34 가 풀림 = 1 로 읽히는 것을 확인하면 다시 false.
 //   → 다시 false (2026-11-29 00:5x, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자»): IO34 는 비상 잠 뒤에도 정상이었고(00:48~00:49 실측),
-//     못 잡은 까닭을 당길 때 문턱 떨림으로 보고 열림 대기 동안만 당김 판정을 LID_PULL_DEBOUNCE_MS 로 줄였다(lidPoll 위 주석).
+//     못 잡은 까닭을 당길 때 문턱 떨림으로 보고 열림 대기 동안만 당김 판정을 LID_PULL_DEBOUNCE_MS 로 줄였다(src/door_sensor.cpp LID_PULL_DEBOUNCE_MS 위 주석).
 // TEMP_LOCK_NO_LID 정의 = include/config.h (키패드 모듈도 쓴다 — 위 주석이 그 사유·경과)
 void tempPullNow(const char* via);            // 6-1 — 인증되면 곧바로 당긴 것으로 친다 (TEMP_LOCK_NO_LID 일 때만)
-// 흔들림 거르기 — 2026-11-28 30ms → 200ms (사용자 «지금 꽉닫혔고 지글링 떄문아님?» · «그렇게 하고 테스트 해볼꼐»).
-//   닫는 중 스위치가 한 번만 풀려도 3초를 다시 세는데, 잠금고리를 걸 때의 떨림이 30ms 로는 «풀림» 으로 잡혀 14:39·14:40 에
-//   «덜 닫힘» 이 났다(서버 기록 — 떨림 횟수는 못 셌다). 당김·강제 개방 감지가 0.2초 늦어지는 것은 쓰는 데 차이가 없다(에이전트 판단).
-const unsigned long LID_DEBOUNCE_MS = 200;
 // 덜 닫힘 마감 — 걸쇠가 체결된 때(CLOSING 에 들어선 때)부터 센다. 15초 → 5초 (2026-11-29, 사용자 «15초는 너무 긴것 같은데
 //   한 5초 뒤부터는 덜닫힘으로 판정해서 알림음이랑 lcd 문구가 떠야 할것 같은데?» · 기준 시점은 사용자가 고른 «걸쇠 체결부터»).
 //   닫힘 3초가 차야 잠기니 여유는 2초다. 11-29 10:49 뒤 닫는 10번은 모두 체결 1초 안에 눌려 3초에 잠겼다(서버 기록 실측).
@@ -340,52 +334,9 @@ const unsigned long LATCH_SETTLE_MS = 300;    // 열림이 된 뒤 걸쇠 신호
 const unsigned long LATCH_CUTOFF_GAP_MS = 10000;
 bool pullSeenOpen = false;   // 이번 통전이 켜진 뒤 스위치가 «풀림» 으로 읽힌 적이 있다 (loop STATE_SOLENOID_ACTIVE) — 있으면 갭 없이 예전 규칙
 const unsigned long LATCH_HELD_MS   = 2000;   // 혀가 눌린 채 이만큼 그대로이고 스위치도 눌려 있으면 체결로 본다 (잠금고리를 꽉 걸어 혀가 다시 눌린 채 머묾 — 13:33)
-int lidStable = -1, lidRaw = -1;              // IO34 확정값·날값 (0 = 닫힘 · 1 = 열림)
-unsigned long lidRawSince = 0;
-unsigned long lidClosedSince = 0;             // 날값이 흔들림 없이 눌려 온 시작 시각 (0 = 지금 눌려 있지 않음 — lidPoll 이 날값이 바뀔 때마다 맞춘다) — 시리얼 'c' 도 이 값을 쓴다
+unsigned long lidClosedSince = 0;             // 날값이 흔들림 없이 눌려 온 시작 시각 (0 = 지금 눌려 있지 않음 — lidOnEvent 가 날값이 바뀔 때마다 맞춘다) — 시리얼 'c' 도 이 값을 쓴다
 
-void lidInit() {
-    pinMode(PIN_LID, INPUT);
-    lidStable = lidRaw = digitalRead(PIN_LID);
-    unsigned long now = millis();
-    lidRawSince = now;
-    lidClosedSince = (lidStable == 0) ? (now ? now : 1) : 0;
-    Serial.printf("[뚜껑] 처음 IO34=%d (%s) \n", lidStable, lidStable == 0 ? "닫힘 · 레버 눌림" : "열림 · 레버 풀림 또는 스위치 없음");
-}
-
-// 열림 대기 동안의 «당김» 판정만 짧게 거른다 (2026-11-29, 사용자 «그렇게 하고 되돌려서 테스트 해보는걸로 하자» — 안은 에이전트).
-//   걸쇠가 걸린 채 당기면 뚜껑이 유격만큼만 들려, 그 자리가 스위치 문턱이면 접점이 빠르게 붙었다 떨어진다(사용자가 들은 «딸깍딸깍»).
-//   0.2초 «계속 풀림» 이 안 생겨 당김을 못 잡았다고 본다(11-29 00:24~00:31 — `[뚜껑]` 줄 0, 추정). 닫을 때·잠김 중 강제 개방은
-//   LID_DEBOUNCE_MS(0.2초) 그대로 — 그 값은 닫을 때 잠금고리 떨림 때문에 넣은 것이다(11-28 14:39 덜 닫힘).
-//   열림 대기가 끝나면 그 15초 동안 날값이 몇 번 바뀌었는지 · 풀림이 가장 길게 이어진 시간 · 풀림 누적을 한 줄, 바뀐 적이 있으면
-//   처음 바뀐 시각(최대 LID_WIN_FLIP_LOG 개)을 한 줄 더 남긴다(문턱 추정을 확인하려는 것).
-const unsigned long LID_PULL_DEBOUNCE_MS = 30;
-// 열림 대기 중 «흔들림» 도 당김으로 본다 (2026-11-30, 사용자 «그럼 잡음을 배제하고 열림을 판정 할수는 없는거야? 하드웨어는 멀티미터로 봤는데
-//   정상 작동해» → 메인 세션 안에 «그렇게 해» — 방식·값은 에이전트 판단).
-//   11-30 00:08~00:24 열림 대기 일곱 번 모두 당겨도 «날값 바뀜 638~863번 · 풀림 가장 길게 36~50 ms» 라 30 ms 판정까지 가는 연속 풀림이
-//   한 번도 안 생겨 솔레노이드가 안 켜졌다(서버 기록). 같은 때 잠김 중 당김은 0.2초 판정으로 깨끗이 «열림» 이었다. 원인은 확정 못 함 —
-//   레버가 걸쇠 유격 끝에서 문턱에 걸려 떠는 쪽을 의심한다. 그래서 열림 대기 동안만 날값 1(풀림)인 시간을 «이어진 것» 이 아니라
-//   «모두 더한 것» 으로도 본다: LID_PULL_SUM_MS 를 넘으면 당긴 것. 15초에 800번이면 풀림 구간이 평균 수십 ms 라 1초 안에 넘고,
-//   뚜껑을 안 건드린 대기는 바뀜 0번 · 누적 0 ms 다(00:07:29). 잠김 중 강제 개방·닫힘·덜 닫힘 판정은 그대로.
-const unsigned long LID_PULL_SUM_MS = 120;
-const uint8_t LID_WIN_FLIP_LOG = 24;  // 대기 끝에 적는 «처음 바뀐 시각» 개수 (시리얼 → 서버 기록 칸이 64줄이라 한 줄로)
-unsigned long lidWinAt = 0;           // 지켜보는 열림 대기의 시작 시각(stateTimer) — 0 = 지켜보는 중 아님
-uint16_t lidWinFlips = 0;             // 그동안 날값이 바뀐 횟수
-uint32_t lidFlipTotal = 0;            // 날값이 바뀐 횟수 (쌓이기만 — 디버그 모드가 구간마다 차를 본다)
-uint16_t lidSecFlips = 0;             // ⚠ 진단 — 상태와 상관없이 날값이 바뀐 횟수 (v12Poll 이 1초마다 찍고 지운다 · 2026-11-30 9V 에서 뚜껑을 못 잡은 까닭 재기)
-unsigned long lidWinMaxOpenMs = 0;    // 날값 1(풀림)이 가장 길게 이어진 시간
-unsigned long lidWinOpenSumMs = 0;    // 날값 1(풀림)인 시간을 모두 더한 것 (끝난 구간만 — 지금 이어지는 몫은 lidWinOpenNow 로)
-int lidWinStartRaw = -1;              // 대기 시작 때 날값 (처음 바뀐 시각 줄의 시작값)
-uint16_t lidWinFlipAt[LID_WIN_FLIP_LOG];   // 처음 바뀐 시각들 (대기 시작부터 ms — 값은 번갈아라 안 적는다)
-
-// 지금 이어지는 풀림 구간 중 이번 대기 안에 든 몫 — 대기 전부터 풀려 있었으면 대기 시작부터 센다
-static unsigned long lidWinOpenNow(unsigned long now) {
-    if (lidRaw != 1) return 0;
-    unsigned long from = ((long)(lidRawSince - lidWinAt) < 0) ? lidWinAt : lidRawSince;
-    return now - from;
-}
-
-// 잠김 중 뚜껑이 들림 (lidPoll · 시리얼 'o') — 언제든 강제 개방. 이슈 #3 으로 판정이 옮겨 가도 이 함수 하나를 부르면 된다.
+// 잠김 중 뚜껑이 들림 (lidOnEvent · 시리얼 'o') — 언제든 강제 개방. 이슈 #3 으로 판정이 옮겨 가도 이 함수 하나를 부르면 된다.
 //   잠근 직후라도 덜 닫힘으로 바꾸지 않는다 (2026-11-30, 사용자 «강제 개방일떄 덜닫혔다고 알리는 로직은 잘못되었다 그부분만 개선 하면 될듯?»).
 //   11-29 밤에 «사람이 닫아 잠근 지 15초 안 들림 = 덜 닫힘» 을 넣었는데(22:27 처럼 잠금고리 없이 손으로 눌러 잠근 뒤 손을 떼면 경보가 나서),
 //   센서로는 그 경우와 진짜 강제 개방을 가를 수 없어 경보 뒤 다시 닫아 잠근 직후 든 것까지 덜 닫힘이 됐다(11-30 01:06:16 · 01:07:09 실측).
@@ -397,74 +348,24 @@ void lidLiftedWhileLocked(unsigned long now) {
     changeState(STATE_FORCED_ENTRY, "ILLEGAL_OPEN_ATTEMPT");
 }
 
-// loop() 에서 부른다 — 확정값이 바뀔 때만 동작하고 기록한다
-void lidPoll() {
-    int v = digitalRead(PIN_LID);
-    unsigned long now = millis();
-    bool window = currentState == STATE_OPENING_WINDOW;
-    if (window && lidWinAt != stateTimer) {          // 새 열림 대기 — 떨림 세기를 처음부터
-        lidWinAt = stateTimer;
-        lidWinFlips = 0;
-        lidWinMaxOpenMs = 0;
-        lidWinOpenSumMs = 0;
-        lidWinStartRaw = lidRaw;
-    } else if (!window && lidWinAt != 0) {           // 열림 대기가 끝남 — 한 줄 (+ 바뀐 적이 있으면 처음 바뀐 시각 한 줄)
-        unsigned long openNow = lidWinOpenNow(now);
-        if (openNow > lidWinMaxOpenMs) lidWinMaxOpenMs = openNow;
-        Serial.printf("[뚜껑] 열림 대기 끝 (%s) — 접점 날값 바뀜 %u번 · 풀림이 가장 길게 이어진 시간 %lu ms · 풀림 누적 %lu ms (당김 판정 %lu ms 연속 또는 %lu ms 누적 · 다른 때 %lu ms)\n",
-                      stateCode(currentState), (unsigned)lidWinFlips, lidWinMaxOpenMs, lidWinOpenSumMs + openNow,
-                      LID_PULL_DEBOUNCE_MS, LID_PULL_SUM_MS, LID_DEBOUNCE_MS);
-        if (lidWinFlips > 0) {
-            char buf[24 * 6 + 1];
-            size_t n = 0;
-            uint8_t cnt = lidWinFlips < LID_WIN_FLIP_LOG ? (uint8_t)lidWinFlips : LID_WIN_FLIP_LOG;
-            buf[0] = 0;
-            for (uint8_t i = 0; i < cnt && n < sizeof buf; i++) n += snprintf(buf + n, sizeof buf - n, " %u", (unsigned)lidWinFlipAt[i]);
-            Serial.printf("[뚜껑] 열림 대기 처음 바뀐 시각 (대기 시작부터 ms · 시작값 %d · %u개):%s\n", lidWinStartRaw, (unsigned)cnt, buf);
-        }
-        lidWinAt = 0;
-    }
-    bool flipped = false;
-    if (v != lidRaw) {
-        if (lidSecFlips < 0xFFFF) lidSecFlips++;
-        lidFlipTotal++;
-        if (window) {
-            if (lidWinFlips < LID_WIN_FLIP_LOG) {
-                unsigned long at = now - lidWinAt;
-                lidWinFlipAt[lidWinFlips] = at > 0xFFFF ? 0xFFFF : (uint16_t)at;
-            }
-            if (lidWinFlips < 0xFFFF) lidWinFlips++;
-            unsigned long span = lidWinOpenNow(now);   // 1 → 0 이면 끝난 풀림 구간 (0 → 1 이면 0)
-            if (span > lidWinMaxOpenMs) lidWinMaxOpenMs = span;
-            lidWinOpenSumMs += span;
-        }
-        lidRaw = v;
-        lidRawSince = now;
-        flipped = true;
+// loop() 에서 doorPoll() 이 사건을 돌려주면 부른다 — 확정값이 바뀔 때만 동작한다 (읽기·흔들림 거르기·기록은 src/door_sensor.cpp doorPoll)
+void lidOnEvent(uint8_t ev) {
+    unsigned long now = doorPolledAt();   // doorPoll 이 읽은 시각 그대로
+    int v = lidRaw;                       // doorPoll 이 읽은 날값 — DOOR_EV_CHANGED 면 확정값(lidStable)과 같다
+    if (ev & DOOR_EV_FLIP) {
         // 닫힘 3초(닫는 중·덜 닫힘 → 잠김)는 «흔들림 없이» 눌린 시간으로 센다 — 날값이 풀림으로 바뀌면 곧바로 지우고, 눌림으로 바뀐 때부터 다시 센다.
         //   (2026-11-30 01:20, 사용자 «스위치가 안눌렸는데 지금 눌렸다는 판정을 지나서 강제열림 판정으로 들어가 버리는데 고쳐줘».
         //    뚜껑이 잠금고리 없이 뜬 높이가 스위치 문턱이라 날값이 흔들리면, 0.2초 거른 값(lidStable)은 0.2초 이어진 풀림이 안 생겨
         //    «눌림» 에 머문다 — 그 값으로 3초를 세 01:20:27 잠김 → 01:20:29 풀림 → 강제 개방이 됐다. 이제는 덜 닫힘으로 간다)
         lidClosedSince = (v == 0) ? (now ? now : 1) : 0;
     }
-    if (window) {
-        unsigned long openNow = lidWinOpenNow(now);
-        if (openNow > lidWinMaxOpenMs) lidWinMaxOpenMs = openNow;
-        // 흔들림 — 풀림을 모두 더해 LID_PULL_SUM_MS 를 넘으면 당긴 것 (연속 30 ms 판정보다 먼저 와도 같은 길)
-        if (lidWinOpenSumMs + openNow >= LID_PULL_SUM_MS) {
-            Serial.printf("[뚜껑] 열림 대기 중 흔들림 — 풀림 누적 %lu ms · 바뀜 %u번 → 당긴 것으로 보고 솔레노이드를 켭니다\n",
-                          lidWinOpenSumMs + openNow, (unsigned)lidWinFlips);
-            lidClosedSince = 0;
-            solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
-            changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
-            return;
-        }
+    if (ev & DOOR_EV_PULL) {
+        lidClosedSince = 0;
+        solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
+        changeState(STATE_SOLENOID_ACTIVE, "DOOR_PULLED");
+        return;
     }
-    if (flipped) return;
-    unsigned long need = (window && v == 1) ? LID_PULL_DEBOUNCE_MS : LID_DEBOUNCE_MS;
-    if (v == lidStable || now - lidRawSince < need) return;
-    lidStable = v;
-    Serial.printf("[뚜껑] %s (IO34=%d · 상태 %s)\n", v ? "열림" : "닫힘", v, stateCode(currentState));
+    if (!(ev & DOOR_EV_CHANGED)) return;
     if (v == 1) {   // 닫힘 → 열림
         lidClosedSince = 0;
         if (currentState == STATE_OPENING_WINDOW) {
@@ -1112,7 +1013,11 @@ void setup() {
     otRawSince = millis();
     Serial.printf("[OT] 처음 걸쇠 신호 IO35=%d (%s)\n", otStable, otStable ? "걸쇠 들어감" : "걸쇠 나옴 — 잠김 위치");
     timesLoad(); // 열고 닫는 시간 — NVS times (없으면 config.h 기본값)
-    lidInit();   // 뚜껑 스위치 IO34 (5 절 «뚜껑 스위치»)
+    doorInit();  // 뚜껑 스위치 IO34 읽기 시작 (src/door_sensor.cpp — 판정은 5 절 «뚜껑 스위치» lidOnEvent)
+    {   // 닫힌 채 켜졌으면 닫힘 시각을 처음 읽은 때로 — 예전 lidInit 의 줄 (lidClosedSince 는 판정이 쓰는 값이라 main 에 남김)
+        unsigned long now = doorPolledAt();
+        lidClosedSince = (lidStable == 0) ? (now ? now : 1) : 0;
+    }
 
     // [전원] 처음 12V — 부팅 때부터 없으면 비상 모드는 12V 가 한 번 들어온 뒤에만 (USB 개발 중 잠들지 않게)
     v12Present = bootMv >= V12_PRESENT_MV;
@@ -1232,7 +1137,7 @@ void loop() {
 
     // 3-1. 걸쇠 신호(OT) · 뚜껑 스위치(IO34) 읽기 · 솔레노이드 안전 상한
     otPoll();
-    lidPoll();
+    uint8_t lidEv = doorPoll(); if (lidEv) lidOnEvent(lidEv);
     solenoidGuard();
     dbgSeg(7);
 
@@ -1254,7 +1159,7 @@ void loop() {
     switch (currentState) {
         case STATE_OPENING_WINDOW:
             // 열림 대기 중 뚜껑 스위치가 «풀려 있기만 하면» 당긴 것으로 본다 (2026-11-28 — 사용자 «스위치가 풀렸는데 그래도 그 4초의
-            //   구간으로 넘어가지 못했다는거지 문구 구분 이 문제가 아니라는거야»). lidPoll 은 «눌림 → 풀림» 으로 바뀌는 순간만 보므로,
+            //   구간으로 넘어가지 못했다는거지 문구 구분 이 문제가 아니라는거야»). lidOnEvent 는 «눌림 → 풀림» 으로 바뀌는 순간만 보므로,
             //   인증 전에 이미 풀려 있으면(잠금고리를 풀자 패킹이 뚜껑을 띄움 · 뚜껑이 뜬 채 재부팅) 아무리 당겨도 넘어가지 않았다
             //   (17:02~17:04 네 번 — 서버 기록). «잠금고리만 풀어도 스위치가 풀리는 경우» 와 같은 처리: 곧바로 솔레노이드.
             if (lidStable == 1) {
@@ -1403,7 +1308,7 @@ void loop() {
             break;
 
         case STATE_AJAR_WARNING:
-            // 덜 닫힘에서 스위치가 흔들림 없이 0.2초 넘게 눌리면 닫는 중 → 3초면 잠김 (lidPoll 위 «동작» 주석)
+            // 덜 닫힘에서 스위치가 흔들림 없이 0.2초 넘게 눌리면 닫는 중 → 3초면 잠김 (lidOnEvent 위 «동작» 주석)
             if (lidClosedSince != 0 && now - lidClosedSince >= LID_DEBOUNCE_MS) {
                 Serial.printf("[뚜껑] 덜 닫힘 %lu초 만에 스위치가 눌림 → 닫는 중 (흔들림 없이 %lu초 이어서 눌려 있으면 잠김)\n",
                               (now - stateTimer) / 1000, CLOSE_HOLD_MS / 1000);
@@ -1854,7 +1759,7 @@ void handleSerialMockInput() {
                 }
                 break;
 
-            case 'o': // Open (뚜껑 당김 흉내) — lidPoll() 이 실제 들림을 볼 때와 같다 (5 절 «뚜껑 스위치»)
+            case 'o': // Open (뚜껑 당김 흉내) — lidOnEvent() 가 실제 들림을 볼 때와 같다 (5 절 «뚜껑 스위치»)
                 lidClosedSince = 0;
                 if (currentState == STATE_OPENING_WINDOW) {
                     solenoidOn();   // 솔레노이드 통전 tSolMs (끄는 것은 loop() 의 상태 머신 · 안전 상한)
@@ -1864,7 +1769,7 @@ void handleSerialMockInput() {
                 }
                 break;
 
-            case 'c': // Close (뚜껑 닫음 흉내) — 눌린 것으로 친다(3초 뒤 잠김). lidPoll() 이 실제 닫힘(레버 눌림 = 0)을 볼 때와 같다
+            case 'c': // Close (뚜껑 닫음 흉내) — 눌린 것으로 친다(3초 뒤 잠김). lidOnEvent() 가 실제 닫힘(레버 눌림 = 0)을 볼 때와 같다
                 lidClosedSince = millis() ? millis() : 1;
                 // 덜 닫힘은 loop STATE_AJAR_WARNING 이 0.2초 뒤 닫는 중으로 넘긴다. 열림은 걸쇠 체결 대신 흉내로 넘긴다
                 if (currentState == STATE_OPEN || currentState == STATE_FORCED_ENTRY) {
