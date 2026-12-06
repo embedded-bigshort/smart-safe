@@ -40,6 +40,8 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
 - 금고 사건마다 채널 카드를 고친다 — 맨 아래 조작 카드 하나, 누른 카드는 기록으로 굳고, 열려 있는 동안은
   진행 중 카드, 잠기면 다시 조작 카드. 경보·경고·끊김도 이 채널 카드로 낸다(웹훅은 쓰지 않는다).
 - 쓰는 쪽은 위 경보와 같은 규칙으로 한 노드뿐이다.
+- 다시 붙을 때 밀려 온 사건(queued)은 카드를 따로 내지 않고 RECONNECT_SYNC 때 기록 카드 한 장으로 묶는다(2026-12-06 —
+  «📡 다시 연결됨»·«🔌 전원 돌아옴» 머리 + 열림·잠김·경보·덜 닫힘·전원 끊김만 일어난 시각 순 · _bundle_flush).
 - 누가 눌렀는지·사람별 알림 설정은 서버가 백엔드 전용 토픽(safe/01/panel/…)으로 두 브로커에 같이 싣는다.
 - 채널 설정이 없으면 예전처럼 웹훅(DISCORD_WEBHOOK_URL)으로 경보만 보낸다.
 
@@ -173,6 +175,8 @@ BATT_RESERVE_H = float(os.environ.get("BATT_RESERVE_H", "").strip() or "24")   #
 #   남은 양으로 이만큼 못 버티면 «바꿔 주세요» — 사용자 기준 «하루이상만 가면 되잖아»(2026-11-11)
 V12_DIVIDER = (10.0 + 2.2) / 2.2   # 10k/2.2k 분압 — 펌웨어 V12_DIVIDER 와 같은 식 (입력 전압 = IO36 mV × 이 값)
 POWER_BACK_WAIT_SEC = 30           # 에이전트 판단 (임시값) — 전원 끊김 뒤 다시 붙고 이만큼 POWER_RESTORED 가 없으면 끊김 묶기를 푼다
+BUNDLE_WAIT_SEC = 2                # 에이전트 판단 — 다시 붙은 뒤 RECONNECT_SYNC 가 안 오면 이만큼 뒤 묶음 카드를 낸다
+#   (실측 12-06 13:21:58·13:22:48 — ONLINE·밀린 사건·RECONNECT_SYNC 가 같은 초에 옴. 이 값은 RECONNECT_SYNC 를 놓쳤을 때만 쓴다)
 # 지문 번호 → 이름 (선택, «1=화섭,2=민수») — 사용자 원장에 없는 번호에만 쓴다. 없으면 «주인 없는 지문 1번»
 FINGER_NAMES = dict(x.split("=", 1) for x in os.environ.get("DISCORD_FINGER_NAMES", "").split(",") if "=" in x)
 # 사용자 원장 (서버가 쓰는 backend 전용 retained — 서버↔금고 지문 메시지의 서버 쪽)
@@ -259,6 +263,7 @@ class DeviceState:
         self.last_witness_at = None    # 상대 노드 증인을 마지막으로 본 시각 (monotonic)
         self.last_witness_ok = None    # 그 결과 (바뀔 때만 기록)
         self.recovered_at = None       # 이 노드가 «다시 연결됨» 을 알린 시각 (epoch) — 늦게 온 메모로 두 번 알리지 않게
+        self.bundle = None             # 다시 붙을 때 밀려 온 사건 묶음 (_bundle_open) — RECONNECT_SYNC 또는 BUNDLE_WAIT_SEC 뒤 카드 한 장
 
 
 _lock = threading.Lock()
@@ -289,7 +294,7 @@ def _kst_hms(ts):
 
 
 def _dur_ko(sec):
-    """192 → «3분 12초» · 3720 → «1시간 2분»."""
+    """192 → «3분 12초» · 3720 → «1시간 2분» · 425310 → «4일 22시간»."""
     sec = int(sec)
     if sec < 60:
         return f"{sec}초"
@@ -297,6 +302,9 @@ def _dur_ko(sec):
     if m < 60:
         return f"{m}분 {s}초" if s else f"{m}분"
     h, m = divmod(m, 60)
+    if h >= 24:   # 12-06 실물 — 425310초 끊김이 «118시간 8분» 으로 읽히지 않게
+        dd, h = divmod(h, 24)
+        return f"{dd}일 {h}시간" if h else f"{dd}일"
     return f"{h}시간 {m}분" if m else f"{h}시간"
 
 
@@ -489,7 +497,12 @@ def _mark_live(d, device, broker):
     if switched_from and PANEL is not None and broker == LOCAL_BROKER_NAME:
         # 시연용 — 금고가 다른 브로커로 옮겨 붙었다 (새 브로커 쪽 노드 리스너가 카드를 낸다)
         PANEL.submit("브로커 전환", _flow_failover, "브로커", switched_from, broker, _control_args(d))
-    if announce:
+    if announce and PANEL is not None:
+        # 채널 카드는 바로 내지 않는다 — 곧 밀려 올 사건(queued)과 함께 RECONNECT_SYNC 때 한 장으로 (_bundle_flush)
+        b = _bundle_open(device, d, broker, "다시 연결됨")
+        b["recovered"], b["gap"] = True, recovered_gap
+        d.recovered_at = time.time()    # 늦게 온 상대 메모로 한 번 더 알리지 않게 (_on_offline_note)
+    elif announce:
         _announce_recovered(device, d, broker, recovered_gap)
 
 
@@ -690,12 +703,25 @@ def _flow_failover(layer, src, dst, control):
 
 
 def _flow_recovered(gap, where, control):
-    PANEL.post_record("📡 다시 연결됨", f"{gap}초 만에 · {where}" if gap is not None else where, dp.GREEN)
+    PANEL.post_record("📡 다시 연결됨", f"{_dur_ko(gap)} 끊김 · {where}" if gap is not None else where, dp.GREEN)
     PANEL.show_control(*control)
 
 
 def _flow_record(title, detail, color, control):
     PANEL.post_record(title, detail, color)
+    PANEL.show_control(*control)
+
+
+def _flow_bundle(title, detail, last_open, locked, control):
+    """다시 붙을 때 밀려 온 사건 묶음 — 기록 카드 한 장 (_bundle_flush 가 넣는다).
+    끊기기 전에 띄운 «⏳ 열림» 진행 카드가 남아 있는데 끊긴 동안 잠겼으면, 그 카드를 멈춘 것으로 굳힌다(잠김은 묶음 카드에 있다)."""
+    if locked and PANEL.find(dp.CARD_PROGRESS):
+        PANEL.freeze_progress("⏹ 진행 중단", "연결 끊김 · 이후 아래 기록", dp.GRAY)
+    if last_open is not None:                  # 끊긴 동안 열리고 아직 안 잠김 — 뒤이은 잠김 카드에 연 사람을 적게
+        _last_open.update(who=last_open[0], at=last_open[1])
+    elif locked:
+        _last_open.update(who=None, at=0.0)
+    PANEL.post_record(title, detail, dp.GREEN)
     PANEL.show_control(*control)
 
 
@@ -769,25 +795,7 @@ def _panel_event(d, prev, state, detail):
         PANEL.submit("열림", _flow_force_open, f"🔓 열림 · {OPEN_METHOD[detail]}", now, _ping("activity"))
         return
     if state == "OPENING_WINDOW":
-        method = OPEN_METHOD.get(detail, "확인 안 된 방법")
-        action = fixed = None
-        if detail == "REMOTE_VERIFIED_UNLOCK":
-            action = "UNLOCK"
-        elif method == "지문인식":
-            # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다
-            fp = d.last_fp
-            fixed = _slot_who(int(fp[0])) if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름"
-        elif method == "비밀번호":
-            # «비밀번호 · @이름» — 금고는 칸 번호(PIN_MATCH)만 알린다, 이름은 원장 pw 에서 붙인다
-            pin = d.last_pin
-            fixed = _pin_who(int(pin[0])) if pin and now - pin[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
-        elif method == TEMP_PIN_NAME:
-            # «@발급한 사람의 10분 번호 (오후 6:29 발급)» — 누가 쳤는지는 금고가 모른다. 누가·언제 받은 번호인지는 서버가 알린다
-            #   (사용자 2026-11-29 «몇분으로 발급했는지 인덱스나 구분자 같은게 있어야 하지 않을라나?» — 발급 카드와 맞춰 보게)
-            t = d.last_temp
-            fixed = _temp_ref(t[0]) if t and now - t[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
-        else:
-            fixed = "금고 앞"      # 시리얼은 누가 쳤는지 금고가 모른다
+        method, action, fixed = _open_who(d, detail, now)
         PANEL.submit("열림", _flow_open, f"🔓 열림 · {method}", now, _ping("activity"), action, fixed)
     elif state in ("SOLENOID_ACTIVE", "OPEN"):
         if prev not in ("SOLENOID_ACTIVE", "OPEN"):
@@ -795,13 +803,156 @@ def _panel_event(d, prev, state, detail):
     elif state == "CLOSING":
         PANEL.submit("닫는 중", PANEL.show_progress, "🚪 닫는 중", "잠시 후 잠김", dp.YELLOW)
     elif state == "LOCKED":
-        just_off = d.alarm_lock_off_at is not None and now - d.alarm_lock_off_at < 15   # 방금 디스코드로 경보 잠금을 풂
-        title = f"🔒 잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" or just_off
-                                                              else " · 경보 잠금" if d.alarm_lock else "")
+        title = "🔒 " + _lock_text(d, prev, detail, now)
         action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
         opener = detail in ("CLOSED_CONFIRMED", "TIMEOUT_EXPIRED_AUTO_LOCK")   # 문 닫힘·자동 잠금 = 연 사람을 적는다
         PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed, opener)
+
+
+def _open_who(d, detail, now):
+    """열림 사건의 (방법, 디스코드 명령, «누가») — 디스코드로 연 것은 명령 이름만(누른 사람은 패널 워커가 찾는다). _lock 안에서 부른다."""
+    method = OPEN_METHOD.get(detail, "확인 안 된 방법")
+    action = fixed = None
+    if detail == "REMOTE_VERIFIED_UNLOCK":
+        action = "UNLOCK"
+    elif method == "지문인식":
+        # «지문 · @이름» — 금고는 슬롯 번호만 알린다, 이름은 사용자 원장에서 붙인다
+        fp = d.last_fp
+        fixed = _slot_who(int(fp[0])) if fp and now - fp[1] <= FP_MATCH_KEEP_SEC else "지문 번호 모름"
+    elif method == "비밀번호":
+        # «비밀번호 · @이름» — 금고는 칸 번호(PIN_MATCH)만 알린다, 이름은 원장 pw 에서 붙인다
+        pin = d.last_pin
+        fixed = _pin_who(int(pin[0])) if pin and now - pin[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
+    elif method == TEMP_PIN_NAME:
+        # «@발급한 사람의 10분 번호 (오후 6:29 발급)» — 누가 쳤는지는 금고가 모른다. 누가·언제 받은 번호인지는 서버가 알린다
+        #   (사용자 2026-11-29 «몇분으로 발급했는지 인덱스나 구분자 같은게 있어야 하지 않을라나?» — 발급 카드와 맞춰 보게)
+        t = d.last_temp
+        fixed = _temp_ref(t[0]) if t and now - t[1] <= FP_MATCH_KEEP_SEC else "금고 앞"
+    elif detail != "REMOTE_FORCE_PULL":
+        fixed = "금고 앞"      # 시리얼은 누가 쳤는지 금고가 모른다
+    return method, action, fixed
+
+
+def _lock_text(d, prev, detail, now):
+    """«잠김 · 문 닫힘» (+ «· 경보 해제»·«· 경보 잠금») — 잠김 카드 제목과 묶음 카드 줄이 같이 쓴다. _lock 안에서 부른다."""
+    just_off = d.alarm_lock_off_at is not None and now - d.alarm_lock_off_at < 15   # 방금 디스코드로 경보 잠금을 풂
+    return f"잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" or just_off
+                                                       else " · 경보 잠금" if d.alarm_lock else "")
+
+
+# ---------------------------------------------------------------------------
+# 다시 붙을 때 밀려 온 사건 묶기 (사용자 2026-12-06 «이거 묶어서 네트워크 혹은 전원 연결 로 해서 핵심만 시간순서로 간추려서
+#   나오게 개선하는게 좋을듯?» · «그냥 간결하게 로그 처럼 으로 하자»)
+# 금고는 브로커에 안 붙은 동안 사건을 칸 8개에 모았다가, 다시 붙으면 «queued: true» 를 붙여 차례로 보내고 끝에 RECONNECT_SYNC 를
+#   보낸다(펌웨어 flushPendingAndSync). 예전에는 받은 차례대로 카드를 따로 냈고 시각도 «받은 시각» 이었다 — 12-06 13:18 에 지문으로
+#   열고 13:19 에 잠긴 것이 13:21:59~13:22:11 에 카드 일곱 장(다시 연결됨·열림·⏳ 열림·문 열림·닫는 중·잠김·전원 돌아옴)으로 나왔다.
+# 이제 이 노드가 알릴 몫이면 기록 카드 한 장: 머리 = 📡 다시 연결됨(얼마나 끊겼나 · 어디) 또는 🔌 전원 돌아옴(비상 배터리),
+#   아래 = 열림·잠김·강제 개방·덜 닫힘·전원 끊김만 «일어난 시각» 차례로. 문 열림·닫는 중 같은 중간 단계는 뺀다.
+#   일어난 시각 = 사건에 금고 시각(ts)이 있으면 그것, 없으면 RECONNECT_SYNC 의 시각에서 uptime 차이만큼 거슬러 간 시각, 둘 다 없으면 받은 시각.
+#   경보·덜 닫힘·배터리 교체 카드는 지금처럼 따로 바로 낸다(부르기가 걸린 알림이라 묶어서 늦추지 않는다). 웹훅 길은 그대로다.
+BUNDLE_STATES = {"OPENING_WINDOW", "SOLENOID_ACTIVE", "OPEN", "CLOSING", "LOCKED"}
+BUNDLE_PASS = {"REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED", "REMOTE_FORCE_PULL_REFUSED", "STATUS_QUERY"}   # 묶지 않고 지금 길로
+
+
+def _bundle_open(device, d, broker, why):
+    """묶음을 연다(이미 열려 있으면 그것). _lock 안에서 부른다."""
+    if d.bundle is None:
+        d.bundle = {"opened": time.monotonic(), "broker": broker, "recovered": False, "gap": None, "power": None,
+                    "items": [], "skipped": 0, "last_open": None, "locked": False}
+        record("INFO", device, "다시 붙음 — 밀려 오는 사건을 카드 한 장으로 묶기 시작", why=why, broker=broker,
+               wait=f"RECONNECT_SYNC 또는 {BUNDLE_WAIT_SEC}초")
+    return d.bundle
+
+
+def _bundle_add(device, d, broker, payload, text):
+    """묶음에 한 줄 (시각은 낼 때 정한다). _lock 안에서 부른다."""
+    b = _bundle_open(device, d, broker, f"밀린 사건 {payload.get('state')}")
+    b["items"].append({"text": text, "ts": payload.get("ts"), "uptime": payload.get("uptime"), "arrived": time.time()})
+    return b
+
+
+def _bundle_take(device, d, prev, state, detail, broker, payload):
+    """밀려 온 상태 사건을 묶음으로 받으면 True (그러면 카드를 따로 내지 않는다). _lock 안에서 부른다."""
+    if state not in BUNDLE_STATES or detail in BUNDLE_PASS or (detail == "REMOTE_FORCE_PULL" and state == "LOCKED"):
+        return False
+    now = time.time()
+    if state == prev and state != "LOCKED":
+        _bundle_open(device, d, broker, f"밀린 사건 {state}")["skipped"] += 1
+        return True
+    if state == "OPENING_WINDOW":
+        method, action, fixed = _open_who(d, detail, now)
+        who = fixed if action is None else _actor_take(action)
+        b = _bundle_add(device, d, broker, payload, f"열림 · {method}" + (f" · {who}" if who else ""))
+        b["last_open"] = (who, len(b["items"]) - 1)
+    elif state == "LOCKED":
+        b = _bundle_add(device, d, broker, payload, _lock_text(d, prev, detail, now))
+        b["last_open"], b["locked"] = None, True
+    else:
+        _bundle_open(device, d, broker, f"밀린 사건 {state}")["skipped"] += 1   # 문 열림·닫는 중 — 줄 없이 넘긴다
+    return True
+
+
+def _actor_take(action):
+    """디스코드로 누른 사람(기다리지 않음 — 밀린 사건은 이미 늦었다). 없으면 None. _lock 안에서 부른다."""
+    a = _actors.pop(action, None)
+    if a and time.time() - a[2] <= ACTOR_KEEP_SEC:
+        return f"<@{a[1]}>" if str(a[1]).isdigit() else a[0]
+    return None
+
+
+def _power_back_text(held, batt, volt):
+    """«비상 배터리 27초 버팀 · 약 99% 남음 · 12V 입력 약 11.0V» — 전원 돌아옴 카드와 묶음 머리가 같이 쓴다."""
+    parts = (f"비상 배터리 {_dur_ko(held)} 버팀" if held else None,
+             f"약 {batt['left_pct']}% 남음" if batt else None,
+             f"12V 입력 약 {volt:.1f}V" if volt is not None else None)
+    return " · ".join(x for x in parts if x)
+
+
+def _bundle_flush(device, d, why, sync=None):
+    """묶음을 카드 한 장으로 낸다 (_lock 안에서 부른다). sync = RECONNECT_SYNC payload (없으면 시간 초과)."""
+    b, d.bundle = d.bundle, None
+    sync = sync or {}
+    m = re.search(r"dropped=(\d+)", str(sync.get("detail", "")))
+    dropped = int(m.group(1)) if m else 0
+    if b is None:
+        b = {"broker": d.active_broker, "recovered": False, "gap": None, "power": None, "items": [], "skipped": 0,
+             "last_open": None, "locked": False}
+    now = time.time()
+    s_ts, s_up = sync.get("ts"), sync.get("uptime")
+    ref = s_ts if isinstance(s_ts, (int, float)) and abs(now - s_ts) <= 30 else (now if sync else None)
+    times, basis = [], []
+    for it in b["items"]:
+        if isinstance(it["ts"], (int, float)) and it["ts"] > 1700000000:
+            times.append(it["ts"]); basis.append("금고 시각")
+        elif ref is not None and isinstance(it["uptime"], (int, float)) and isinstance(s_up, (int, float)) \
+                and 0 <= s_up - it["uptime"] <= 86400:
+            times.append(ref - (s_up - it["uptime"])); basis.append("uptime 역산")
+        else:
+            times.append(it["arrived"]); basis.append("받은 시각")
+    where = dp.BROKER_KO.get(b["broker"], b["broker"])
+    net = " · ".join(x for x in (f"{_dur_ko(b['gap'])} 끊김" if b["recovered"] and b["gap"] is not None else None, where) if x)
+    if b["power"]:   # 머리 = 전원 줄, 끊김을 알렸던 것이면 그 해소를 둘째 줄에 (12-06 실물 — 끊김 알림 뒤 전원까지 돌아옴)
+        p = b["power"]
+        title, label = "🔌 전원 돌아옴", "전원 돌아옴"
+        head = [x for x in (_power_back_text(p["held"], p["batt"], p["volt"]), net if b["recovered"] else None) if x] or [net]
+    else:
+        title, label = "📡 다시 연결됨", "연결 회복"
+        head = [net]
+    lines = head + ([f"앞선 기록 {dropped}건 유실 · 보관 칸 넘침"] if dropped else []) \
+        + [f"{dp.ts_short(t)}  {it['text']}" for t, it in zip(times, b["items"])]
+    if not (b["recovered"] or b["power"] or b["items"] or dropped):
+        record("INFO", device, "밀린 사건 묶음 — 보일 줄 없음, 카드 없이 조작 카드만", why=why, skipped=b["skipped"])
+        if d.state not in PROGRESS_STATES:
+            PANEL.submit("상태 확인 → 조작 카드 고침", PANEL.refresh_control, *_control_args(d))
+        return
+    lo = b["last_open"]
+    last_open = (lo[0], times[lo[1]]) if lo else None
+    PANEL.submit(label, _flow_bundle, title, "\n".join(lines), last_open, b["locked"], _control_args(d))
+    record("INFO", device, f"밀린 사건 묶음 → 기록 카드 한 장 «{title}»", why=why, broker=b["broker"],
+           lines=len(b["items"]), skipped=b["skipped"], dropped=dropped, gap_sec=b["gap"],
+           power=str(bool(b["power"])), time_basis=",".join(sorted(set(basis))) or None,
+           sync_ts=s_ts, sync_uptime=s_up)
 
 
 # ---------------------------------------------------------------------------
@@ -1215,7 +1366,7 @@ def _volt(mv):
     return round(mv * V12_DIVIDER / 1000.0, 1) if isinstance(mv, int) else None
 
 
-def _on_power(d, device, state, detail, broker, retained, ts):
+def _on_power(d, device, state, detail, broker, retained, ts, payload=None):
     """12V 전원 이벤트 — 금고 상태(d.state)는 그대로 두고, 끊김 묶기를 걸거나 풀고, 카드를 낸다 (_lock 안에서 부른다)."""
     mv, slept, batt_s = _power_kv(detail)
     batt = _batt(batt_s)
@@ -1231,7 +1382,7 @@ def _on_power(d, device, state, detail, broker, retained, ts):
         d.power_lost_at, d.power_lost_mv, d.power_back_mono = at, mv, None
         record("WARN", device, "전원 끊김: POWER_LOST — 금고가 비상 배터리로 잠듦 · 이어지는 연결 끊김은 예상된 끊김으로 묶음",
                detail=detail, mv=mv, volt=vlog, broker=broker, state_kept=d.state, **_batt_log(batt))
-        _power_notice(d, device, state, broker, volt, at, batt=batt)
+        _power_notice(d, device, state, broker, volt, at, batt=batt, payload=payload)
         return
     lost_at = d.power_lost_at
     if slept:
@@ -1246,7 +1397,7 @@ def _on_power(d, device, state, detail, broker, retained, ts):
            + (f" · 배터리 교체 요청(남은 {batt['left_h']:.1f}시간 < 기준 {BATT_RESERVE_H:g}시간)" if batt and batt["replace"] else ""),
            detail=detail, mv=mv, volt=vlog, slept_s=slept, held_sec=held, held_from=held_from,
            lost_seen=str(bool(lost_at)), broker=broker, state_kept=d.state, **_batt_log(batt))
-    _power_notice(d, device, state, broker, volt, at, held, batt=batt)
+    _power_notice(d, device, state, broker, volt, at, held, batt=batt, payload=payload)
 
 
 def _batt_log(batt):
@@ -1258,7 +1409,7 @@ def _batt_log(batt):
             "batt_model": f"{BATT_MAH:g}mAh×{BATT_USABLE:g}@{BATT_AVG_MA:g}mA·기준{BATT_RESERVE_H:g}h"}
 
 
-def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None):
+def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None, payload=None):
     """전원 카드 — 이벤트가 온 브로커가 이 노드 것일 때만 (경보와 같은 규칙). 경보 쿨다운(alert_at)은 보지도 고치지도
     않는다 — 강제 개방 직후의 단전이 묻히지 않고, 전원 카드 때문에 뒤이은 경보가 묻히지도 않게. _lock 안에서 부른다."""
     if broker != LOCAL_BROKER_NAME:
@@ -1266,6 +1417,15 @@ def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None):
                broker=broker, local=LOCAL_BROKER_NAME)
         return
     vtxt = f"12V 입력 약 {volt:.1f}V" if volt is not None else None
+    if PANEL is not None and (payload or {}).get("queued") and not (kind == "POWER_RESTORED" and batt and batt["replace"]):
+        # 끊긴 동안 일어나 밀려 온 전원 사건 — 따로 카드를 내지 않고 다시 붙을 때의 묶음 카드에 (_bundle_flush).
+        #   끊김은 이미 지난 일이라 부르지 않고 한 줄로, 돌아옴은 묶음 카드의 머리로. 배터리 교체 요청만 지금처럼 따로 바로 낸다
+        if kind == "POWER_LOST":
+            _bundle_add(device, d, broker, payload, "전원 끊김")
+        else:
+            _bundle_open(device, d, broker, "밀린 사건 POWER_RESTORED")["power"] = {"held": held, "batt": batt, "volt": volt}
+        record("INFO", device, f"전원 카드({kind}) — 밀려 온 사건이라 묶음 카드에 넣음", broker=broker, held_sec=held)
+        return
     if PANEL is not None:
         if kind == "POWER_LOST":
             # 부르는 사람 = «금고 사용자» 역할 전체 (사용자 2026-11-28 «끊김은 전체 사용자로 해야 의도에 맞는듯?»)
@@ -1282,9 +1442,8 @@ def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None):
                          " · ".join(x for x in parts if x), dp.YELLOW, _ping("warn"), _control_args(d),
                          stop_why="배터리 교체 요청")
         else:
-            parts = (f"비상 배터리로 {_dur_ko(held)} 버텼어요" if held else None,
-                     f"배터리 약 {batt['left_pct']}% 남음(알카라인 추정)" if batt else None, vtxt, dp.ts_short(at))
-            PANEL.submit("전원 돌아옴", _flow_record, "🔌 전원 돌아옴", " · ".join(x for x in parts if x), dp.GREEN,
+            PANEL.submit("전원 돌아옴", _flow_record, "🔌 전원 돌아옴",
+                         " · ".join(x for x in (_power_back_text(held, batt, volt), dp.ts_short(at)) if x), dp.GREEN,
                          _control_args(d))
         record("WARN" if kind == "POWER_LOST" or (batt and batt["replace"]) else "INFO", device,
                f"전원 카드({kind}) — 디스코드 채널 카드로 보냄", broker=broker, silent=DISCORD_SILENT, held_sec=held,
@@ -1342,7 +1501,7 @@ def on_event(broker, payload, raw, retained):
         if not retained:
             _mark_live(d, device, broker)
         if state in POWER_EVENTS:
-            _on_power(d, device, state, detail, broker, retained, payload.get("ts"))
+            _on_power(d, device, state, detail, broker, retained, payload.get("ts"), payload)
             return
         if state == "ALARM_LOCK":
             # 경보 잠금 켬·풂 — 펌웨어 alarmLockSet · detail «ON:<까닭>»(ILLEGAL_OPEN_ATTEMPT·RESTORED·SYNC 등) · «OFF:<까닭>»(REMOTE_…)
@@ -1430,16 +1589,23 @@ def on_event(broker, payload, raw, retained):
                 trigger_emergency_alert(device, state, detail, broker=broker, retained=retained, panel_kind="FORCED",
                                         card=build_card("FORCED", device, broker, detail, payload.get("ts"),
                                                         common.get("late_sec"), payload.get("queued", False)))
+                if payload.get("queued") and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                    _bundle_add(device, d, broker, payload, "강제 개방 경보")   # 경보 카드는 위에서 바로 — 묶음엔 시각 순 한 줄
         elif state == "AJAR_WARNING":
             record("WARN", device, "덜 닫힘 경고: AJAR_WARNING", state=state, **common)
             trigger_emergency_alert(device, state, detail, level="WARN", broker=broker, retained=retained,
                                     panel_kind="AJAR",
                                     card=build_card("AJAR", device, broker, detail, payload.get("ts")))
+            if payload.get("queued") and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+                _bundle_add(device, d, broker, payload, "덜 닫힘 경고")
         else:
             record("INFO", device, f"상태 {state}", state=state, prev=prev, **common)
             # 경보·경고 말고 나머지 사건(열림·문 열림·잠김·상태 확인)은 채널 카드 흐름으로
             if not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
-                _panel_event(d, prev, state, detail)
+                if str(detail).startswith("RECONNECT_SYNC") and (d.bundle is not None or "dropped=" in str(detail)):
+                    _bundle_flush(device, d, "RECONNECT_SYNC", payload)   # 밀린 사건 다 받음 — 묶음 카드 한 장(조작 카드도 같이)
+                elif not (payload.get("queued") and _bundle_take(device, d, prev, state, detail, broker, payload)):
+                    _panel_event(d, prev, state, detail)
 
 
 def _publish_offline_note(device, d):
@@ -1584,6 +1750,8 @@ def offline_tick():
     witness_due = []
     with _lock:
         for device, d in _devices.items():
+            if d.bundle is not None and now - d.bundle["opened"] >= BUNDLE_WAIT_SEC:
+                _bundle_flush(device, d, f"RECONNECT_SYNC 가 {BUNDLE_WAIT_SEC}초 안에 안 옴")
             if d.online is True and d.power_back_mono and now - d.power_back_mono >= POWER_BACK_WAIT_SEC:
                 _power_back_timeout(device, d)
             if d.online is False and d.offline_since and not d.offline_warned \

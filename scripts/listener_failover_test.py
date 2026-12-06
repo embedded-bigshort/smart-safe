@@ -3,7 +3,7 @@
 가짜 브로커·가짜 디스코드·가짜 시계로 장애 여덟 가지를 돌려 «누가 몇 번 알렸는지» 를 센다.
 
 쓰는 법 (paho-mqtt 가 있는 파이썬으로):  python3 scripts/listener_failover_test.py
-마지막 줄이 «통과: 8개 중 8개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
+마지막 줄이 «통과: 13개 중 13개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
 
 장애 표 (2026-11-28):
   1 금고만 끊김 → 라즈베리파이로 돌아옴         : sspi 가 끊김 1 · 복구 1, sscloud 0
@@ -15,6 +15,8 @@
   7 라즈베리파이의 브로커만 죽음 (금고 못 붙음)  : sspi 가 스스로 끊김 1
   8 전원 끊김(POWER_LOST) 알림 뒤 끊김           : 끊김 0
   9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK): 끊김 0, «받음» 사건으로는 카드 0, sspi 전환 카드 1, 패널 = 라즈베리파이
+ 12 다시 붙을 때 밀려 온 사건 (12-06 13:21:58 실물): 열림·잠김 카드 0, «🔌 전원 돌아옴» 한 장에 일어난 시각 순 두 줄
+ 13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침  : 2초 뒤 «📡 다시 연결됨» 한 장, 덜 닫힘 경보는 따로 바로
 """
 import importlib.util
 import json
@@ -51,10 +53,15 @@ class Clock:
 class FakePanel:
     """디스코드 대신 — 카드 요청을 이름표로 센다 (실제 그리기 함수는 부르지 않는다)."""
     def __init__(self, who):
-        self.who, self.calls = who, []
+        self.who, self.calls, self.args = who, [], []
 
     def submit(self, label, fn, *args, **kwargs):
         self.calls.append(label)
+        self.args.append((label, args))
+
+    def last(self, label):
+        """그 이름표로 마지막에 넘긴 인자 (없으면 None)."""
+        return next((a for lb, a in reversed(self.args) if lb == label), None)
 
     def count(self, label):
         return sum(1 for c in self.calls if c == label)
@@ -135,6 +142,11 @@ class Bus:
 
     def safe_event(self, broker, state, detail):
         self._fanout(broker, "safe/01/event", json.dumps({"device": DSN, "state": state, "detail": detail, "uptime": 5}))
+        self.pump()
+
+    def raw_event(self, broker, payload):
+        """금고가 보낸 그대로의 사건 한 건 — queued·ts·uptime 을 직접 줄 때."""
+        self._fanout(broker, "safe/01/event", json.dumps(dict({"device": DSN}, **payload)))
         self.pump()
 
 
@@ -382,6 +394,64 @@ def t11():
             ("다시 붙을 때 조작 카드 고침", sum(m.PANEL.count("경보 잠금 조작 카드") for m in nodes), 1)]
 
 
+def t12():
+    """다시 붙을 때 밀려 온 사건 → 카드 한 장 (12-06 13:21:58 sscloud 기록 그대로 — 사용자 «핵심만 시간순서로» · «로그 처럼»)."""
+    bus, peer = world()
+    bus.safe("sspi", "OFFLINE")                        # 금고 끊김 → sspi 가 끊김 카드
+    run(bus, 70)
+    bus.safe("sscloud", "ONLINE")                      # 클라우드로 다시 붙음
+    for state, detail, up in (("PIN_SLOTS", "n=1,ids=1", 2), ("FP_MATCH", "id=1,conf=135", 13),
+                              ("OPENING_WINDOW", "FINGERPRINT_VERIFIED", 13), ("SOLENOID_ACTIVE", "DOOR_PULLED", 16),
+                              ("OPEN", "SOLENOID_CUTOFF", 20), ("CLOSING", "LATCH_ENGAGED", 57),
+                              ("LOCKED", "CLOSED_CONFIRMED", 61),
+                              ("POWER_RESTORED", "12V_BACK mv=1984 slept_s=27 batt_s=834 online=1", 150)):
+        bus.raw_event("sscloud", {"state": state, "detail": detail, "uptime": up, "queued": True})   # 금고 시각 없음
+    sync = int(CLOCK.time())
+    bus.raw_event("sscloud", {"state": "LOCKED", "detail": "RECONNECT_SYNC (dropped=1)", "uptime": 202, "ts": sync})
+    run(bus, 5)
+    cl = bus.nodes["sscloud"].PANEL
+    card = cl.last("전원 돌아옴")
+    lines = card[1].split("\n") if card else []        # 인자 = (제목, 본문, 연 사람, 잠겼나, 조작 카드)
+    print("묶음 카드:", card[0] if card else None, lines)
+    want = [f"<t:{sync - 189}:t>  열림 · 지문인식 · 주인 없는 지문 1번", f"<t:{sync - 141}:t>  잠김 · 문 닫힘"]
+    nodes = bus.nodes.values()
+    return [("묶음 카드 (전원 돌아옴)", cl.count("전원 돌아옴"), 1),
+            ("따로 낸 카드 (열림·문 열림·닫는 중·잠김·연결 회복)",
+             sum(m.PANEL.count(x) for m in nodes for x in ("열림", "문 열림", "닫는 중", "잠김", "연결 회복")), 0),
+            ("머리 = 비상 배터리 줄", int(bool(lines) and lines[0].startswith("비상 배터리 27초 버팀 · 약 ")
+                                       and lines[0].endswith(" 남음 · 12V 입력 약 11.0V")), 1),
+            ("둘째 줄 = 끊김 해소", int(len(lines) > 1 and lines[1].endswith("끊김 · 클라우드")), 1),
+            ("유실 줄", int("앞선 기록 1건 유실 · 보관 칸 넘침" in lines), 1),
+            ("시간 줄 = 일어난 시각 순 두 줄", int(lines[-2:] == want), 1),
+            ("문 열림·닫는 중 줄", sum(1 for x in lines if "문 열림" in x or "닫는 중" in x), 0)]
+
+
+def t13():
+    """짧게 끊긴 동안(유언 전) 비밀번호로 열었다가 덜 닫힘 → 닫혀 잠김, RECONNECT_SYNC 를 놓침 → 2초 뒤 «📡 다시 연결됨» 한 장.
+    덜 닫힘 경보는 지금처럼 따로 바로. 그 뒤 실시간 열림은 예전 길(열림 카드)."""
+    bus, peer = world()
+    for state, detail, up in (("PIN_MATCH", "id=0", 500), ("OPENING_WINDOW", "KEYPAD_VERIFIED", 500),
+                              ("SOLENOID_ACTIVE", "DOOR_PULLED", 503), ("OPEN", "SOLENOID_CUTOFF", 506),
+                              ("AJAR_WARNING", "DOOR_LEFT_OPEN", 566), ("CLOSING", "LATCH_ENGAGED", 580),
+                              ("LOCKED", "CLOSED_CONFIRMED", 584)):
+        bus.raw_event("sspi", {"state": state, "detail": detail, "uptime": up, "queued": True})
+    rp = bus.nodes["sspi"].PANEL
+    run(bus, 1)
+    waiting = rp.count("연결 회복")
+    run(bus, 2)
+    card = rp.last("연결 회복")
+    lines = card[1].split("\n") if card else []        # 인자 = (제목, 본문, 연 사람, 잠겼나, 조작 카드)
+    print("묶음 카드:", card[0] if card else None, lines)
+    texts = [x.split("  ", 1)[1] for x in lines[1:] if "  " in x]
+    bus.safe_event("sspi", "OPENING_WINDOW", "KEYPAD_VERIFIED")   # 다시 붙은 뒤 실시간 열림
+    run(bus, 1)
+    return [("1초째 (아직 기다림)", waiting, 0), ("묶음 카드 (연결 회복)", rp.count("연결 회복"), 1),
+            ("머리 = 어디", int(lines[:1] == ["라즈베리파이"]), 1),
+            ("줄 = 열림·덜 닫힘·잠김", int(texts == ["열림 · 비밀번호 · 로컬 관리자", "덜 닫힘 경고", "잠김 · 문 닫힘"]), 1),
+            ("덜 닫힘 경보 (따로 바로)", rp.count("경보 AJAR"), 1),
+            ("실시간 열림 카드", rp.count("열림"), 1)]
+
+
 def main():
     import io
     import contextlib
@@ -391,7 +461,9 @@ def main():
              ("7 라즈베리파이 브로커만 죽음", t7), ("8 전원 끊김 알림 뒤 끊김", t8),
              ("9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK)", t9),
              ("10 경보 중 닫기 실패 → 덜 닫힘 아니라 경보로 (ALARM_NOT_CLOSED)", t10),
-             ("11 경보 잠금 — 닫혀도 디스코드로 풀 때까지 (ALARM_LOCK)", t11)]
+             ("11 경보 잠금 — 닫혀도 디스코드로 풀 때까지 (ALARM_LOCK)", t11),
+             ("12 다시 붙을 때 밀려 온 사건 → 카드 한 장 (12-06 실물)", t12),
+             ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()
