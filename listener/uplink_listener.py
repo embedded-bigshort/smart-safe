@@ -663,7 +663,10 @@ def _flow_open(title, now, ping, action=None, fixed=None):
     who = _who(action, fixed)
     _last_open.update(who=who, at=now)
     PANEL.freeze_control(title, f"{who} · {dp.ts_short(now)}" if who else dp.ts_short(now), dp.GREEN)
-    PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, _resolve_ping(ping))
+    # 폰 알림 줄 = «🔓 금고 열림 — 지문인식 · @화섭» (봇 계정이라 첫 줄이 «제목 — 부제», 알림은 앞 25자쯤만 보인다)
+    how = title.split(" · ", 1)[1] if " · " in title else ""
+    push = "🔓 금고 열림" + (f" — {how}" if how else "") + (f" · {who}" if who else "")
+    PANEL.show_progress("⏳ 열림", f"{dp.ts_rel(now + WINDOW_SEC)} 자동 잠금", dp.YELLOW, _resolve_ping(ping), push)
 
 
 def _flow_locked(title, now, control, action=None, fixed=None, opener=False):

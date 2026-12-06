@@ -15,6 +15,11 @@
 모든 메시지는 디스코드 새 레이아웃(Components V2, 플래그 1<<15)이다. 이 플래그는 한 번 붙이면 뗄 수 없어서
 «누른 카드가 기록으로 굳는» 흐름을 위해 기록·경보까지 같은 레이아웃으로 만든다.
 
+폰 알림 본문(2026-12-06): 새 레이아웃 메시지는 평문 본문(content)을 못 가져서, 폰 알림에 «Smart Safe» 이름만 뜨고
+본문이 빈다(실측 — 갤럭시 폰·워치 캡처). 그래서 사람을 부르는 카드만 «평문 한 줄로 먼저 보내고 곧바로 카드로 고친다».
+폰 알림은 보낼 때의 평문 줄을 보여 주고, 채널에는 카드 한 장만 남는다. 평문 → 새 레이아웃 고치기는 된다
+(플래그는 «붙이기만» 되고 떼기가 안 된다 — 디스코드 메시지 문서 «Edit Message»).
+
 무음 시험(DISCORD_SILENT=1 — 기본값은 0 = 알림 켬, 2026-11-28 부터): 모든 메시지에 «무음»(1<<12)을 붙이고 아무도 부르지 않는다
 — 실채널 시험 때 누구에게도 알림이 가지 않게(AGENTS §0-1 «디스코드 시험 알림»).
 """
@@ -124,6 +129,13 @@ def mentions(ids):
     return " ".join(f"<@&{i[1:]}>" if str(i).startswith("&") else f"<@{i}>" for i in ids)
 
 
+def push_text(push_line, ids):
+    """폰 알림에 뜰 평문 한 줄 — 무슨 일이 먼저(알림은 앞 25자쯤만 보인다), 부르는 사람은 뒤에.
+    줄에 이미 이름표가 있는 사람(연 사람 = 부를 사람)은 한 번만 적는다."""
+    rest = [i for i in ids if mentions([i]) not in push_line]
+    return f"{push_line} {mentions(rest)}" if rest else push_line
+
+
 # ---------------------------------------------------------------------------
 # 채널에 쓰는 쪽
 # ---------------------------------------------------------------------------
@@ -202,9 +214,34 @@ class Panel:
         return {"parse": [], "users": [i for i in ids if not str(i).startswith("&")],
                 "roles": [str(i)[1:] for i in ids if str(i).startswith("&")]}
 
-    def post(self, components, ping_ids=()):
+    def post(self, components, ping_ids=(), push_line=""):
+        """카드를 붙이고 메시지 ID 를 돌려준다. 부를 사람과 푸시 줄이 있으면 평문 → 카드 두 단계로 보낸다."""
+        if ping_ids and push_line and not self.silent:
+            return self._post_pushed(components, ping_ids, push_line)
         st, msg = self._req("POST", f"/channels/{self.channel}/messages", {
             "flags": self._flags(bool(ping_ids)), "components": components, "allowed_mentions": self._allowed(ping_ids)})
+        return (msg or {}).get("id")
+
+    def _post_pushed(self, components, ping_ids, push_line):
+        """평문 한 줄로 먼저 보내(폰 알림 본문이 이 줄) 곧바로 같은 메시지를 카드로 고친다."""
+        path = f"/channels/{self.channel}/messages"
+        st, msg = self._req("POST", path, {"content": push_text(push_line, ping_ids),
+                                           "allowed_mentions": self._allowed(ping_ids)})
+        mid = (msg or {}).get("id")
+        if not mid:   # 평문이 안 나갔다 → 예전처럼 카드로 바로 (알림 본문은 비지만 부르기는 된다)
+            self.log("WARN", "디스코드 알림 줄 못 보냄 — 카드로 바로 보냄", http=st, push=push_line)
+            st, msg = self._req("POST", path, {"flags": self._flags(True), "components": components,
+                                               "allowed_mentions": self._allowed(ping_ids)})
+            return (msg or {}).get("id")
+        st, _ = self._req("PATCH", f"{path}/{mid}", {"flags": V2, "content": None, "embeds": [],
+                                                    "components": components, "allowed_mentions": self._allowed(ping_ids)})
+        if st == 200:
+            self.log("INFO", "디스코드 알림 줄 → 카드로 고침", message_id=mid, push=push_line)
+            return mid
+        # 카드로 못 고쳤다 → 평문 줄은 그대로 두고(이미 부른 기록) 카드는 무음으로 따로 붙인다
+        self.log("WARN", "디스코드 알림 줄을 카드로 못 고침 — 카드는 무음으로 따로 붙임", message_id=mid, http=st)
+        st, msg = self._req("POST", path, {"flags": V2 | SILENT, "components": components,
+                                           "allowed_mentions": {"parse": []}})
         return (msg or {}).get("id")
 
     def edit(self, msg_id, components):
@@ -266,14 +303,14 @@ class Panel:
         self.post(record_card(title, detail, color))
         self.log("INFO", "디스코드 기록 카드 붙임 (조작 카드 없음)", title=title)
 
-    def show_progress(self, title, detail, color, ping_ids=()):
+    def show_progress(self, title, detail, color, ping_ids=(), push_line=""):
         """진행 중 카드 — 있으면 그 자리에서 고치고, 없으면 새로 붙인다(부를 사람이 있으면 새 카드로)."""
         cur = self.find(CARD_PROGRESS)
         line = mentions(ping_ids) if (ping_ids and not self.silent) else ""
         if cur and not ping_ids and self.edit(cur, progress_card(title, detail, color)):
             self.log("INFO", "디스코드 진행 중 카드 고침", title=title, message_id=cur)
             return
-        self.cache[CARD_PROGRESS] = self.post(progress_card(title, detail, color, line), ping_ids)
+        self.cache[CARD_PROGRESS] = self.post(progress_card(title, detail, color, line), ping_ids, push_line)
         self.log("INFO", "디스코드 진행 중 카드 붙임", title=title, message_id=self.cache[CARD_PROGRESS],
                  pinged=len(ping_ids) if not self.silent else 0)
 
@@ -293,12 +330,12 @@ class Panel:
 
     def post_alert(self, first_line, title, detail, color, ping_ids=()):
         line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
-        mid = self.post(alert_card(line, title, detail, color), ping_ids)
+        mid = self.post(alert_card(line, title, detail, color), ping_ids, first_line)
         self.log("INFO", "디스코드 경보 카드 붙임", title=title, message_id=mid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)
 
     def post_gone(self, first_line, title, detail, uid, ping_ids=()):
         line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
-        mid = self.post(gone_card(line, title, detail, uid), ping_ids)
+        mid = self.post(gone_card(line, title, detail, uid), ping_ids, first_line)
         self.log("INFO", "디스코드 열쇠 꺼짐 카드 붙임", title=title, message_id=mid, user_id=uid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)

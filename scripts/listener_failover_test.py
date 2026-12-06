@@ -3,7 +3,7 @@
 가짜 브로커·가짜 디스코드·가짜 시계로 장애 여덟 가지를 돌려 «누가 몇 번 알렸는지» 를 센다.
 
 쓰는 법 (paho-mqtt 가 있는 파이썬으로):  python3 scripts/listener_failover_test.py
-마지막 줄이 «통과: 13개 중 13개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
+마지막 줄이 «통과: 14개 중 14개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
 
 장애 표 (2026-11-28):
   1 금고만 끊김 → 라즈베리파이로 돌아옴         : sspi 가 끊김 1 · 복구 1, sscloud 0
@@ -17,6 +17,7 @@
   9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK): 끊김 0, «받음» 사건으로는 카드 0, sspi 전환 카드 1, 패널 = 라즈베리파이
  12 다시 붙을 때 밀려 온 사건 (12-06 13:21:58 실물): 열림·잠김 카드 0, «🔌 전원 돌아옴» 한 장에 일어난 시각 순 두 줄
  13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침  : 2초 뒤 «📡 다시 연결됨» 한 장, 덜 닫힘 경보는 따로 바로
+ 14 사람을 부르는 카드 (12-06 폰·워치 캡처)       : 평문 한 줄 POST → 같은 메시지 카드로 PATCH, 실패하면 카드 무음으로 따로
 """
 import importlib.util
 import json
@@ -452,6 +453,68 @@ def t13():
             ("실시간 열림 카드", rp.count("열림"), 1)]
 
 
+def t14():
+    """사람을 부르는 카드 = 평문 한 줄로 먼저 보내고(폰 알림 본문) 곧바로 같은 메시지를 카드로 고친다 (12-06 폰·워치 캡처:
+    새 레이아웃 카드는 본문이 없어 알림에 «Smart Safe» 만 떴다). 진짜 Panel 에 가짜 REST 를 끼워 호출 순서를 센다."""
+    import discord_panel as dp
+    bus, peer = world()
+    mod = bus.nodes["sspi"]
+
+    class Rec:   # _flow_open 이 부르는 두 함수만
+        def __init__(self):
+            self.push = None
+
+        def freeze_control(self, *a):
+            pass
+
+        def show_progress(self, title, detail, color, ping_ids=(), push_line=""):
+            self.push = push_line
+    rec = Rec()
+    mod.PANEL, mod._resolve_ping = rec, (lambda kind: ["111"])
+    mod._flow_open("🔓 열림 · 지문인식", 1000.0, "activity", None, "<@111>")
+    flow_push = rec.push
+
+    def panel(silent=False, patch_ok=True, plain_ok=True):
+        calls = []
+        p = dp.Panel("x", "C", lambda *a, **k: None, silent=silent)
+
+        def req(method, path, body=None):
+            calls.append((method, body))
+            if method == "PATCH":
+                return (200, {"id": "M1"}) if patch_ok else (400, None)
+            if "content" in body and not plain_ok:
+                return 500, None
+            return 200, {"id": f"M{len(calls)}"}
+        p._req = req
+        return p, calls
+    card = dp.progress_card("⏳ 열림", "곧 잠김", dp.YELLOW)
+    ok_p, ok_c = panel()
+    mid = ok_p.post(card, ["111", "222"], flow_push)
+    print("성공:", mid, ok_c)
+    fail_p, fail_c = panel(patch_ok=False)
+    fail_mid = fail_p.post(card, ["111"], flow_push)
+    lost_p, lost_c = panel(plain_ok=False)
+    lost_p.post(card, ["111"], flow_push)
+    quiet_p, quiet_c = panel(silent=True)
+    quiet_p.post(card, ["111"], flow_push)
+    nob_p, nob_c = panel()
+    nob_p.post(card, [], "")
+    first = ok_c[0][1] if ok_c else {}
+    patch = ok_c[1][1] if len(ok_c) > 1 else {}
+    return [("열림 알림 줄", int(flow_push == "🔓 금고 열림 — 지문인식 · <@111>"), 1),
+            ("성공 = 평문 → 카드 고침 (호출 2번)", len(ok_c), 2),
+            ("평문 줄 = 무슨 일 먼저 · 연 사람 한 번 · 다른 사람 뒤", int(first.get("content") == "🔓 금고 열림 — 지문인식 · <@111> <@222>"
+                                                         and "flags" not in first and "components" not in first), 1),
+            ("고침 = 새 레이아웃·본문 비움·카드", int(ok_c[1][0] == "PATCH" and patch.get("flags") == dp.V2
+                                              and patch.get("content") is None and patch.get("components") == card), 1),
+            ("돌려준 ID = 그 메시지", int(mid == "M1"), 1),
+            ("고치기 실패 → 카드 무음으로 따로", int([m for m, _ in fail_c] == ["POST", "PATCH", "POST"]
+                                             and fail_c[2][1]["flags"] == dp.V2 | dp.SILENT and fail_mid == "M3"), 1),
+            ("평문 실패 → 카드로 바로 부름", int(len(lost_c) == 2 and lost_c[1][1]["flags"] == dp.V2), 1),
+            ("무음 시험 = 카드 한 번 무음", int(len(quiet_c) == 1 and quiet_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1),
+            ("부를 사람 없음 = 카드 한 번 무음", int(len(nob_c) == 1 and nob_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1)]
+
+
 def main():
     import io
     import contextlib
@@ -463,7 +526,8 @@ def main():
              ("10 경보 중 닫기 실패 → 덜 닫힘 아니라 경보로 (ALARM_NOT_CLOSED)", t10),
              ("11 경보 잠금 — 닫혀도 디스코드로 풀 때까지 (ALARM_LOCK)", t11),
              ("12 다시 붙을 때 밀려 온 사건 → 카드 한 장 (12-06 실물)", t12),
-             ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13)]
+             ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13),
+             ("14 부르는 카드 = 평문 한 줄 → 카드 (폰 알림 본문)", t14)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()
