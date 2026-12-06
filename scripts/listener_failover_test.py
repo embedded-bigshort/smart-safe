@@ -3,7 +3,7 @@
 가짜 브로커·가짜 디스코드·가짜 시계로 장애 여덟 가지를 돌려 «누가 몇 번 알렸는지» 를 센다.
 
 쓰는 법 (paho-mqtt 가 있는 파이썬으로):  python3 scripts/listener_failover_test.py
-마지막 줄이 «통과: 14개 중 14개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
+마지막 줄이 «통과: 15개 중 15개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
 
 장애 표 (2026-11-28):
   1 금고만 끊김 → 라즈베리파이로 돌아옴         : sspi 가 끊김 1 · 복구 1, sscloud 0
@@ -19,6 +19,8 @@
  13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침  : 2초 뒤 «📡 다시 연결됨» 한 장, 덜 닫힘 경보는 따로 바로
  14 사람을 부르는 카드 (12-06 폰·워치 캡처)       : 평문 한 줄 POST → 같은 메시지 카드로 PATCH, 실패하면 카드 무음으로 따로 ·
                                                  경보 카드 첫 칸은 부르는 줄 다음 줄에 문장
+ 15 보관 칸 넘침으로 열림 대기를 잃음 (12-06 16:14 실물): 뒤따른 뚜껑 당김으로 «열림 · 방법 유실» 줄 한 개,
+                                                 접속 중에 이미 열림을 받았으면 안 채움
 """
 import importlib.util
 import json
@@ -522,6 +524,46 @@ def t14():
                                                            and al_c[0][1].get("content") == "⚠️ 금고 문이 덜 닫혔어요. <@111> <@222>"), 1)]
 
 
+def t15():
+    """밀린 사건 맨 앞(열림 대기)이 보관 칸 넘침으로 버려짐 → 뒤따른 뚜껑 당김으로 «열림 · 방법 유실» 줄을 채운다
+    (12-06 16:14 실물 — 열고 잠그고 강제 개방까지 10건, dropped=2 로 카드에 열림 줄이 없었다). 접속 중에 이미 열림을 받았으면 안 채운다."""
+    bus, peer = world()
+    bus.safe("sspi", "OFFLINE")
+    run(bus, 70)
+    bus.safe("sscloud", "ONLINE")
+    for state, detail, up in (("SOLENOID_ACTIVE", "DOOR_PULLED", 10529), ("OPEN", "SOLENOID_CUTOFF", 10533),
+                              ("CLOSING", "LATCH_ENGAGED", 10537), ("LOCKED", "CLOSED_CONFIRMED", 10541),
+                              ("FORCED_ENTRY_ALARM", "ILLEGAL_OPEN_ATTEMPT", 10553), ("CLOSING", "SWITCH_PRESSED", 10555),
+                              ("LOCKED", "CLOSED_CONFIRMED", 10558)):
+        bus.raw_event("sscloud", {"state": state, "detail": detail, "uptime": up, "queued": True})
+    sync = int(CLOCK.time())
+    bus.raw_event("sscloud", {"state": "LOCKED", "detail": "RECONNECT_SYNC (dropped=2)", "uptime": 10582, "ts": sync})
+    run(bus, 5)
+    cl = bus.nodes["sscloud"].PANEL
+    card = cl.last("연결 회복")
+    lines = card[1].split("\n") if card else []      # 인자 = (제목, 본문, 연 사람, 잠겼나, 조작 카드)
+    print("묶음 카드:", card[0] if card else None, lines)
+    texts = [x.split("  ", 1)[1] for x in lines if "  " in x]
+    bus2, _ = world()                                  # 접속 중에 열림을 받은 뒤 끊겨 뚜껑 당김부터 밀려 옴
+    bus2.safe_event("sspi", "OPENING_WINDOW", "KEYPAD_VERIFIED")
+    run(bus2, 1)
+    for state, detail, up in (("SOLENOID_ACTIVE", "DOOR_PULLED", 8), ("OPEN", "SOLENOID_CUTOFF", 12),
+                              ("CLOSING", "LATCH_ENGAGED", 40), ("LOCKED", "CLOSED_CONFIRMED", 44)):
+        bus2.raw_event("sspi", {"state": state, "detail": detail, "uptime": up, "queued": True})
+    run(bus2, 3)
+    rp = bus2.nodes["sspi"].PANEL
+    card2 = rp.last("연결 회복")
+    lines2 = card2[1].split("\n") if card2 else []
+    print("둘째 묶음 카드:", lines2)
+    return [("묶음 카드 (연결 회복)", cl.count("연결 회복"), 1),
+            ("유실 줄", int("앞선 기록 2건 유실 · 보관 칸 넘침" in lines), 1),
+            ("첫 시간 줄 = 열림 · 방법 유실", int(texts[:1] == ["열림 · 방법 유실"]), 1),
+            ("시각 = 뚜껑 당긴 때", int(f"<t:{sync - 53}:t>  열림 · 방법 유실" in lines), 1),
+            ("열림 줄 수", sum(1 for x in texts if x.startswith("열림")), 1),
+            ("이미 받은 열림 — 둘째 묶음 카드", rp.count("연결 회복"), 1),
+            ("이미 받은 열림 — 채운 줄", sum(1 for x in lines2 if "방법 유실" in x), 0)]
+
+
 def main():
     import io
     import contextlib
@@ -534,7 +576,8 @@ def main():
              ("11 경보 잠금 — 닫혀도 디스코드로 풀 때까지 (ALARM_LOCK)", t11),
              ("12 다시 붙을 때 밀려 온 사건 → 카드 한 장 (12-06 실물)", t12),
              ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13),
-             ("14 부르는 카드 = 평문 한 줄 → 카드 (폰 알림 본문)", t14)]
+             ("14 부르는 카드 = 평문 한 줄 → 카드 (폰 알림 본문)", t14),
+             ("15 보관 칸 넘침으로 열림 대기 잃음 → «열림 · 방법 유실» (12-06 실물)", t15)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()

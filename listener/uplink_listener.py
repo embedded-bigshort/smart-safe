@@ -474,7 +474,7 @@ def _mark_live(d, device, broker):
         # (2026-11-28 까지는 «끊김을 보낸 노드가 해소도» 였다 — 상대가 대신 알린 뒤 금고가 이쪽으로 돌아오면 아무도 안 알리거나
         #  둘 다 알리게 된다. 해소를 안 알리면 닫힌 것을 모른다)
         announce = (d.offline_alert_sent or d.peer_alert_since is not None) and broker == LOCAL_BROKER_NAME
-        record("INFO", device, f"연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=recovered_gap,
+        record("INFO", device, "연결 끊김 해소 — 다시 연결됨", broker=broker, gap_sec=recovered_gap,
                expected="전원 끊김으로 잠들었던 끊김" if d.power_lost_at else None,
                announce=("이 노드가 알림" if announce else "알리지 않음 — " + (
                    "금고가 상대 브로커에 붙음, 그쪽이 알림" if broker != LOCAL_BROKER_NAME else "아무도 끊김을 알리지 않았음")),
@@ -852,6 +852,7 @@ def _lock_text(d, prev, detail, now):
 #   열고 13:19 에 잠긴 것이 13:21:59~13:22:11 에 카드 일곱 장(다시 연결됨·열림·⏳ 열림·문 열림·닫는 중·잠김·전원 돌아옴)으로 나왔다.
 # 이제 이 노드가 알릴 몫이면 기록 카드 한 장: 머리 = 📡 다시 연결됨(얼마나 끊겼나 · 어디) 또는 🔌 전원 돌아옴(비상 배터리),
 #   아래 = 열림·잠김·강제 개방·덜 닫힘·전원 끊김만 «일어난 시각» 차례로. 문 열림·닫는 중 같은 중간 단계는 뺀다.
+#   보관 칸이 넘쳐 열림 대기를 잃었으면 뒤따라 온 뚜껑 당김(DOOR_PULLED)으로 «열림 · 방법 유실» 줄을 채운다.
 #   일어난 시각 = 사건에 금고 시각(ts)이 있으면 그것, 없으면 RECONNECT_SYNC 의 시각에서 uptime 차이만큼 거슬러 간 시각, 둘 다 없으면 받은 시각.
 #   경보·덜 닫힘·배터리 교체 카드는 지금처럼 따로 바로 낸다(부르기가 걸린 알림이라 묶어서 늦추지 않는다). 웹훅 길은 그대로다.
 BUNDLE_STATES = {"OPENING_WINDOW", "SOLENOID_ACTIVE", "OPEN", "CLOSING", "LOCKED"}
@@ -891,6 +892,15 @@ def _bundle_take(device, d, prev, state, detail, broker, payload):
     elif state == "LOCKED":
         b = _bundle_add(device, d, broker, payload, _lock_text(d, prev, detail, now))
         b["last_open"], b["locked"] = None, True
+    elif state == "SOLENOID_ACTIVE" and detail == "DOOR_PULLED" and prev != "OPENING_WINDOW" \
+            and _bundle_open(device, d, broker, f"밀린 사건 {state}")["last_open"] is None:
+        # 뚜껑 당김(DOOR_PULLED)은 열림 대기 중에만 난다 — 그런데 열림 대기를 못 받았다(금고 보관 칸이 넘쳐 맨 앞이 버려짐).
+        #   12-06 16:14 실물: 열고 잠그고 강제 개방까지 10건 → dropped=2 로 열림 대기가 빠져 카드에 «열림» 줄이 없었다.
+        #   어떻게 열었는지는 모르지만 열린 것은 맞으니 줄을 채운다. 시각 = 뚜껑을 당긴 때(열림 대기 몇 초 뒤).
+        b = _bundle_add(device, d, broker, payload, "열림 · 방법 유실")
+        b["last_open"] = (None, len(b["items"]) - 1)
+        record("INFO", device, "밀린 사건 — 열림 대기를 못 받아 뚜껑 당김으로 «열림» 줄 채움", prev=prev,
+               uptime=payload.get("uptime"), ts=payload.get("ts"))
     else:
         _bundle_open(device, d, broker, f"밀린 사건 {state}")["skipped"] += 1   # 문 열림·닫는 중 — 줄 없이 넘긴다
     return True
