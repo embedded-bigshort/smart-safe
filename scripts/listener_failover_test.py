@@ -17,7 +17,8 @@
   9 1순위로 되돌리기 (2순위에 있다가 MQTT_FAILBACK): 끊김 0, «받음» 사건으로는 카드 0, sspi 전환 카드 1, 패널 = 라즈베리파이
  12 다시 붙을 때 밀려 온 사건 (12-06 13:21:58 실물): 열림·잠김 카드 0, «🔌 전원 돌아옴» 한 장에 일어난 시각 순 두 줄
  13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침  : 2초 뒤 «📡 다시 연결됨» 한 장, 덜 닫힘 경보는 따로 바로
- 14 사람을 부르는 카드 (12-06 폰·워치 캡처)       : 평문 한 줄 POST → 같은 메시지 카드로 PATCH, 실패하면 카드 무음으로 따로
+ 14 사람을 부르는 카드 (12-06 폰·워치 캡처)       : 평문 한 줄 POST → 같은 메시지 카드로 PATCH, 실패하면 카드 무음으로 따로 ·
+                                                 경보 카드 첫 칸은 부르는 줄 다음 줄에 문장
 """
 import importlib.util
 import json
@@ -499,6 +500,10 @@ def t14():
     quiet_p.post(card, ["111"], flow_push)
     nob_p, nob_c = panel()
     nob_p.post(card, [], "")
+    al_p, al_c = panel()
+    al_p.post_alert("⚠️ 금고 문이 덜 닫혔어요.", "⚠️ 덜 닫힘", "곧", dp.YELLOW, ["111", "222"])
+    al_card = (al_c[1][1].get("components") or [{}])[0].get("components", [{}])[0].get("content") if len(al_c) > 1 else None
+    print("경보 카드 첫 칸:", repr(al_card), "· 알림 줄:", repr(al_c[0][1].get("content") if al_c else None))
     first = ok_c[0][1] if ok_c else {}
     patch = ok_c[1][1] if len(ok_c) > 1 else {}
     return [("열림 알림 줄", int(flow_push == "🔓 금고 열림 — 지문인식 · <@111>"), 1),
@@ -512,7 +517,9 @@ def t14():
                                              and fail_c[2][1]["flags"] == dp.V2 | dp.SILENT and fail_mid == "M3"), 1),
             ("평문 실패 → 카드로 바로 부름", int(len(lost_c) == 2 and lost_c[1][1]["flags"] == dp.V2), 1),
             ("무음 시험 = 카드 한 번 무음", int(len(quiet_c) == 1 and quiet_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1),
-            ("부를 사람 없음 = 카드 한 번 무음", int(len(nob_c) == 1 and nob_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1)]
+            ("부를 사람 없음 = 카드 한 번 무음", int(len(nob_c) == 1 and nob_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1),
+            ("경보 카드 = 부르는 줄 ↵ 문장 · 알림 줄 = 문장 먼저", int(al_card == "<@111> <@222>\n⚠️ 금고 문이 덜 닫혔어요."
+                                                           and al_c[0][1].get("content") == "⚠️ 금고 문이 덜 닫혔어요. <@111> <@222>"), 1)]
 
 
 def main():

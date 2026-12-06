@@ -111,6 +111,8 @@ def progress_card(title, detail, color, mention_line=""):
     return [container(CARD_PROGRESS, color, [text(body)])]
 
 
+# 경보·경고 카드 첫 칸 = «부르는 사람 줄» 다음 줄에 문장 (사용자 2026-12-06 «줄바꿈을 넣어서 따로따로 적히게» — 한 줄에 붙이면
+#   여러 명을 부를 때 문장이 밀려 보였다). 폰 알림 줄은 반대로 문장이 먼저다(push_text — 알림은 앞 25자쯤만 보인다).
 def alert_card(first_line, title, detail, color):
     return [container(CARD_ALERT, color, [text(first_line), sep(),
                                           text(f"{HEAD}\n**{title}**\n{detail}")])]
@@ -329,13 +331,13 @@ class Panel:
         self.log("INFO", "디스코드 기록 카드 붙임", title=title)
 
     def post_alert(self, first_line, title, detail, color, ping_ids=()):
-        line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
+        line = f"{mentions(ping_ids)}\n{first_line}" if (ping_ids and not self.silent) else first_line
         mid = self.post(alert_card(line, title, detail, color), ping_ids, first_line)
         self.log("INFO", "디스코드 경보 카드 붙임", title=title, message_id=mid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)
 
     def post_gone(self, first_line, title, detail, uid, ping_ids=()):
-        line = f"{mentions(ping_ids)} {first_line}" if (ping_ids and not self.silent) else first_line
+        line = f"{mentions(ping_ids)}\n{first_line}" if (ping_ids and not self.silent) else first_line
         mid = self.post(gone_card(line, title, detail, uid), ping_ids, first_line)
         self.log("INFO", "디스코드 열쇠 꺼짐 카드 붙임", title=title, message_id=mid, user_id=uid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)
