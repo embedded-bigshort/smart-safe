@@ -349,7 +349,7 @@ def _settings_message(prefs, ephemeral=True, admin=False):
             {"type": 14, "divider": True, "spacing": 1},
             row("🚨 경보", "강제 개방 · 항상 받음", True, "safe:pref:alarm", locked=True),
             row("⚠️ 경고", "덜 닫힘·연결 끊김·지문 제한", prefs["warn"], "safe:pref:warn"),
-            row("🔓 열림", "원격·키패드로 열 때 나를 부름", prefs["activity"], "safe:pref:activity")]
+            row("🔓 열림", "열릴 때마다 나를 부름", prefs["activity"], "safe:pref:activity")]
             + ([{"type": 14, "divider": True, "spacing": 1},
                 {"type": 9, "components": [{"type": 10, "content": "**👥 사용자 관리**\n-# 관리자만 · 역할·지문 등록"}],
                  "accessory": {"type": 2, "style": 1, "label": "관리", "custom_id": "safe:users"}},
