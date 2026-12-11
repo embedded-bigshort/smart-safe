@@ -37,6 +37,7 @@ button,input,select{font:inherit;color:inherit}
 .card h2{font-size:15px;margin:0 0 12px;font-weight:700}
 .card h2 small{color:var(--mu);font-weight:400;margin-left:6px}
 .muted{color:var(--mu)}.small{font-size:13px}
+#lgUrl{color:var(--ac);font-weight:600;text-decoration:underline;text-underline-offset:2px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:12px;padding:11px 18px;border:1px solid var(--ln);background:var(--sf2);cursor:pointer;font-weight:600}
 .btn.pri{background:var(--ac);color:var(--act);border-color:transparent}
 .btn.bad{background:var(--bab);color:var(--baf);border-color:transparent}
@@ -119,7 +120,8 @@ body.hasdraft{padding-bottom:84px}
     <div class="hd">
       <img class="ico" width="56" height="56" alt="">
       <div style="font-size:20px;font-weight:700">스마트 금고</div>
-      <div class="muted small" id="lgSub">smart-safe-e2dc70.local</div>
+      <div class="small"><a id="lgUrl" href="http://smart-safe-e2dc70.local/">http://smart-safe-e2dc70.local</a></div>
+      <div class="muted small" id="lgSub"></div>
     </div>
     <div class="banner hide" id="lgSetup"><span id="lgSetupT"></span> <b id="lgLeft"></b></div>
     <form class="card" id="fLogin" autocomplete="off">
@@ -471,7 +473,11 @@ function scopeUi(){var sc=S.sess&&S.sess.scope,all=sc=='all',init=sc=='init';
 
 function hello(){return api('/api/hello',null,{open:true}).then(function(h){
   S.mode=h.mode;S.via=h.via||'discord';S.first=!!h.first;S.link=h.link||'done';S.name=h.name||'smart-safe-e2dc70';S.ip=h.ip||'';codeUi();
-  $('#lgSub').textContent=(S.first?'처음 설정 · ':'')+addr(S.ip)+' · 펌웨어 '+(h.build||'');
+  /* 주소는 윗줄 링크, IP·펌웨어는 아랫줄 (사용자 2026-12-12 «두줄로 나누고 윗줄에 http://smart-safe-e2dc70.local 이렇게 하이퍼링크로») —
+     설정 모드에선 이름(.local)이 안 열려 LCD 와 같은 설정용 Wi-Fi 주소를 건다 */
+  var setupNow=h.mode=='setup',url='http://'+(setupNow?(S.ip||'192.168.4.1'):S.name+'.local');
+  $('#lgUrl').textContent=url;$('#lgUrl').href=url+'/';
+  $('#lgSub').textContent=(S.first?'처음 설정 · ':'')+(!setupNow&&S.ip?S.ip+' · ':'')+'펌웨어 '+(h.build||'—');
   $('#hdSub').textContent=addr(S.ip);if(h.dsn)$('#fDsn').textContent=h.dsn;
   $('#lgSetupT').textContent=S.first?'처음 설정이에요. 비밀번호만으로 들어와 금고를 집 Wi-Fi 에 붙이는 것만 할 수 있어요.':'설정 모드예요. 금고가 저장된 Wi-Fi 에 붙지 못해 직접 Wi-Fi 를 열었어요. 여기서는 Wi-Fi 설정만 할 수 있어요.';
   $('#fwCur').textContent=h.build||'—';

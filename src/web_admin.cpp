@@ -998,6 +998,7 @@ void webSetupStop() {
 }
 
 bool webSetupActive() { return setupActive; }
+bool webSetupTryBusy() { return setupActive && (wifiApplyPending || tryState == TRY_RUN); }
 bool webLinked() { return linkOn; }
 
 // 금고 태스크 — 서버가 «/연결» 코드를 확인했다 (서명 검증은 main.cpp 가 이미 했다)

@@ -12,9 +12,12 @@
 #include "keypad.h"
 #include "security.h"     // 일회용 비밀번호 암호문 풀기 (tempPinDecrypt)
 #include "solenoid.h"     // solenoidOn — tempPullNow 가 통전
+#include <WiFi.h>         // 관리자 메뉴 6 — 지금 IP
+#include "web_admin.h"    // webSetupActive — 설정 모드가 이미 열렸나
 #include "log_serial.h"   // ⚠ 라이브러리 include 뒤
 
 // main.cpp 에 있는 것
+extern volatile bool wifiSetupRequest; // 관리자 메뉴 6 → # — 통신 태스크가 설정 모드를 연다 (Wi-Fi 는 통신 태스크만 만진다 — docs/tasks.md 규칙 5)
 extern unsigned long lidClosedSince;   // 뚜껑 스위치 닫힘이 시작된 시각 (tempPullNow 가 지운다)
 uint32_t battUsedS();                  // 6-2 — 지금 배터리로 비상 모드에 있던 누적 초
 void battReplaced();                   // 6-2 — 관리자 메뉴 5 → # (새 배터리)
@@ -91,7 +94,8 @@ enum KeyMode {
     KM_FP_DEL,        // 지울 지문 번호
     KM_PIN_DEL,       // 지울 사용자 비번 번호
     KM_FP_ENROLL,     // 지문 등록 중 (6 의 fpEnrollStep 이 진행 — 끝나면 메뉴로)
-    KM_BATT           // 새 배터리로 바꿨나 확인 (# = 예 · * = 돌아가기)
+    KM_BATT,          // 새 배터리로 바꿨나 확인 (# = 예 · * = 돌아가기)
+    KM_WIFI           // 6 — 지금 IP 보기 · # = 설정용 Wi-Fi 열기 · * = 돌아가기
 };
 KeyMode keyMode = KM_NORMAL;
 unsigned long keyModeAt = 0;          // 이 단계에서 마지막으로 키를 누른 시각 (PIN_SETUP_STEP_MS 동안 안 누르면 닫는다)
@@ -350,7 +354,7 @@ static void keypadModeClose(const char* why, const char* note) {
 
 static void adminMenuShow() {
     keypadModeSet(KM_MENU);
-    Serial.println("[관리자] 관리자 메뉴 — 1 지문 등록 · 2 지문 지우기 · 3 사용자 비번 추가 · 4 사용자 비번 지우기 · 0 관리자 비번 바꾸기 · * 나가기");
+    Serial.println("[관리자] 관리자 메뉴 — 1 지문 등록 · 2 지문 지우기 · 3 사용자 비번 추가 · 4 사용자 비번 지우기 · 5 새 배터리 · 6 Wi-Fi(IP 보기·설정용 Wi-Fi 열기) · 0 관리자 비번 바꾸기 · * 나가기");
 }
 
 // 새 비번 두 번 치기를 시작한다 — slot 0 = 관리자 비번 바꾸기 · 1~ = 사용자 비번. fromMenu = 끝나면 관리자 메뉴로 돌아간다
@@ -753,6 +757,17 @@ static void adminMenuKey(char k) {
     } else if (k == '0') {
         Serial.printf("[관리자] 관리자 비번 바꾸기 — 새 비번(%u~%u자리)을 두 번 치세요, 끝은 #\n", PIN_MIN_LEN, PIN_MAX_LEN);
         pinSetupBegin(0, true);
+    } else if (k == '6') {
+        // 지금 IP 를 보고, 필요하면 # 로 그 자리에서 설정용 Wi-Fi 를 연다 (사용자 2026-12-12 «그렇게 넣어줘»)
+        //   계기: 9V 배터리가 있으면 12V 를 뺐다 꽂아도 다시 켜지지 않아 설정 모드(부팅 때만 열림)로 못 넘어가고,
+        //   폰 핫스팟에 붙이면 그 폰에선 smart-safe-….local 이 안 열려 IP 를 알 길이 없었다
+        keypadModeSet(KM_WIFI);
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.printf("[관리자] Wi-Fi — '%s' 에 붙어 있음 · IP %s · # = 설정용 Wi-Fi 열기 · * = 돌아가기\n",
+                          WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+        } else {
+            Serial.printf("[관리자] Wi-Fi — 안 붙어 있음%s · # = 설정용 Wi-Fi 열기 · * = 돌아가기\n", webSetupActive() ? " (설정 모드 열림)" : "");
+        }
     } else if (k == '5') {
         keypadModeSet(KM_BATT);
         Serial.printf("[관리자] 새 9V 배터리로 바꿨으면 # (누적 비상 시간 %lu초를 0 으로) · * = 돌아가기\n", (unsigned long)battUsedS());
@@ -841,6 +856,20 @@ static void adminOnKey(char k, bool digit) {
                 keypadModeSet(KM_MENU);
                 lcdNote("BATTERY RESET");
                 notifyOk();
+            } else if (k == '*') {
+                keypadModeSet(KM_MENU);
+            }
+            break;
+        case KM_WIFI:
+            if (k == '#') {
+                if (webSetupActive()) {
+                    Serial.println("[관리자] 설정용 Wi-Fi 는 이미 열려 있습니다");
+                    lcdNote("AP ALREADY ON");
+                } else {
+                    wifiSetupRequest = true;   // 통신 태스크(netStep)가 다음 차례에 연다
+                    keypadModeClose("관리자 메뉴 6 — 설정용 Wi-Fi 를 엽니다 (메뉴를 닫음)", "WIFI SETUP AP");
+                    notifyOk();
+                }
             } else if (k == '*') {
                 keypadModeSet(KM_MENU);
             }
@@ -1085,6 +1114,11 @@ bool keypadLcdTitle(char* out, size_t len) {
         case KM_BATT:
             snprintf(out, len, "NEW 9V BATTERY?");
             return true;
+        case KM_WIFI:   // 윗줄 = 지금 이 금고에 닿는 주소 (폰 핫스팟이면 그 폰에서 http://<이 IP>)
+            if (WiFi.status() == WL_CONNECTED) snprintf(out, len, "%s", WiFi.localIP().toString().c_str());
+            else if (webSetupActive()) snprintf(out, len, "AP %s", WiFi.softAPIP().toString().c_str());
+            else snprintf(out, len, "NO WIFI");
+            return true;
         case KM_PIN_FIRST:
         case KM_PIN_SECOND:
             if (pinTarget != 0) snprintf(out, len, "NEW USER PIN #%u", (unsigned)pinTarget);
@@ -1116,7 +1150,7 @@ bool keypadLcdText(char* out, size_t len) {
             snprintf(out, len, "PIN:%.*s", keyLen, "********");
             return true;
         case KM_MENU:
-            snprintf(out, len, "3PIN+ 4PIN- 0ADM");
+            snprintf(out, len, "3P+ 4P- 0ADM 6IP");   // 16자 — 6 을 넣으며 PIN 을 P 로 줄임 (2026-12-12)
             return true;
         case KM_PIN_FIRST:
             snprintf(out, len, "NEW PIN:%.*s", keyLen, "********");
@@ -1133,6 +1167,9 @@ bool keypadLcdText(char* out, size_t len) {
             return true;
         case KM_BATT:
             snprintf(out, len, "#=YES  *=BACK");
+            return true;
+        case KM_WIFI:
+            snprintf(out, len, "#=SETUP  *=BACK");
             return true;
         default:
             break;

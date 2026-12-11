@@ -29,6 +29,7 @@ void webStep();                          // netStep 에서 매번 — 요청 처
 void webSetupBegin(unsigned long sec);   // 설정 모드를 연다 (저장된 Wi-Fi 에 못 붙었을 때) — 마지막 손길 뒤 sec 초까지
 void webSetupStop();                     // 설정 모드를 닫는다 (Wi-Fi 를 다시 찾았을 때 · 시간 한도)
 bool webSetupActive();                   // 설정 모드가 열려 있나 (LCD «WIFI SETUP AP» 도 이걸 본다)
+bool webSetupTryBusy();                  // 설정 화면에서 새 Wi-Fi 를 붙여 보는 중인가 (그동안 통신 태스크는 저장된 Wi-Fi 에 붙어 보지 않는다)
 
 // 금고 태스크에서
 void webSafeStep();                      // loop() 에서 매번 — 웹이 넘긴 일 하나를 처리한다

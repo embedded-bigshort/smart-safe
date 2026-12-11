@@ -230,13 +230,21 @@ Preferences alarmStore;
 bool networkStarted = false;              // OTA·NTP·MQTT 를 시작했는지 (Wi-Fi 가 처음 붙을 때 한 번)
 unsigned long lastWifiRetryMs = 0;
 const unsigned long WIFI_RETRY_MS = 15000; // Wi-Fi 가 끊겨 있을 때 저장된 네트워크 재시도 간격 (2026-11-28 30초 → 15초 — 핫스팟을 켜고 붙기까지 기다리는 시간을 줄이려고, 에이전트 판단)
-const unsigned long WIFI_PORTAL_SCAN_MS = 15000; // 설정 포털이 열린 동안 저장된 Wi-Fi 가 보이는지 훑는 간격 (wifiPortalScanStep)
+const unsigned long WIFI_PORTAL_TRY_MS = 10000;     // 설정 모드가 열린 동안 저장된 Wi-Fi 에 붙어 보는 간격 — 시작에서 다음 시작까지 (wifiPortalTryStep)
+const unsigned long WIFI_PORTAL_TRY_WAIT_MS = 8000; // 한 번 붙어 볼 때 기다리는 상한 (이름이 안 보이면 그보다 일찍 멈춘다)
 const unsigned long WIFI_PORTAL_SEC = 180;       // 설정 모드를 열어 두는 시간 (폰이 붙어 있으면 그동안은 닫지 않는다)
-String wifiSavedSsid;                     // 부팅 때 읽어 둔 저장된 Wi-Fi 이름 (없으면 포털 중 훑기를 안 한다)
-unsigned long lastWifiScanMs = 0;
-bool wifiScanRunning = false;
+bool wifiPortalTrying = false;            // 설정 모드 중 지금 저장된 Wi-Fi 에 붙어 보는 중인가
+unsigned long wifiPortalTryAt = 0;        // 이번에 붙어 보기 시작한 시각
+unsigned long wifiPortalLastTryMs = 0;    // 마지막으로 붙어 보기를 시작한 시각 (간격 재기)
+uint16_t wifiPortalTries = 0;             // 이번 설정 모드에서 붙어 본 횟수 (닫힐 때 로그에 남긴다)
+bool wifiPortalPhoneWait = false;         // 폰이 설정용 Wi-Fi 에 붙어 있어 쉬는 중 (바뀔 때만 로그)
+int8_t wifiPortalLastFail = -1;           // 마지막으로 적은 실패 까닭 (같은 까닭은 다시 적지 않는다)
 bool wifiPortalWas = false;               // 지난 loop 에 포털이 열려 있었나 (닫힌 순간 한 번 로그를 남기려고)
-void wifiPortalScanStep();
+volatile bool wifiSetupRequest = false;  // 키패드 관리자 메뉴 6 → # — 다음 netStep 에서 설정 모드를 연다 (keypad.cpp)
+const unsigned long WIFI_PORTAL_KEYPAD_HOLD_MS = 60000; // 키패드로 열었을 때 저장된 Wi-Fi 에 붙어 보기를 미루는 시간 — 폰이 붙기 전에 다시 붙어 닫혀 버리지 않게
+unsigned long wifiPortalHoldUntil = 0;   // 이 시각까지는 붙어 보지 않는다 (키패드로 열었을 때만 쓴다)
+void wifiPortalTryStep();
+String readSavedSsid();
 
 struct MqttCommandMsg {
     char payload[512];
@@ -1006,7 +1014,7 @@ void setup() {
     Serial.println(" 'p': 지문 통계 보기 · 'P': 통계 지우기 (대문자)");
     Serial.println(" 'k': 사용자 비밀번호 추가 (잠김 상태에서만 — 숫자는 키패드로 두 번 · 개발용)");
     Serial.println(" 'K': 비밀번호 출고 상태로 (대문자 — 사용자 비번 전부 지움 · 관리자 0000 · 개발용)");
-    Serial.println(" (키패드) '*' 2초 → 관리자 비번 # → 1 지문 등록 · 2 지문 지우기 · 3 비번 추가 · 4 비번 지우기 · 5 새 배터리 · 0 관리자 비번 · * 나가기");
+    Serial.println(" (키패드) '*' 2초 → 관리자 비번 # → 1 지문 등록 · 2 지문 지우기 · 3 비번 추가 · 4 비번 지우기 · 5 새 배터리 · 6 Wi-Fi(IP·설정용 Wi-Fi 열기) · 0 관리자 비번 · * 나가기");
     Serial.println("==================================================\n");
 
     otStable = otRaw = digitalRead(PIN_OT);
@@ -1348,13 +1356,35 @@ static void netStep() {
     logPump();   // 담아 둔 시리얼 줄을 서버로 (밀린 사건을 먼저 보낸 뒤)
     dbgPump();   // 디버그 모드 묶음을 서버로 (꺼져 있으면 칸이 비어 있다)
 
-    // Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 가 보이는지 훑기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
+    // Wi-Fi: 설정 포털 처리, 포털이 열린 동안에도 저장된 Wi-Fi 에 붙어 보기, 끊겨 있으면 15초마다 저장된 Wi-Fi 재시도,
     //        처음 붙는 순간 네트워크 기능 시작
+    if (wifiSetupRequest) {              // 키패드 관리자 메뉴 6 → # — 배터리가 있어 다시 켜지 않아도, 폰 핫스팟이라 이름이 안 열려도 설정할 수 있게
+        wifiSetupRequest = false;
+        if (!webSetupActive()) {
+            Serial.printf("[WiFi] 키패드 관리자 메뉴로 설정 모드를 엽니다 (%s · %lu초 · 저장된 Wi-Fi 에 붙어 보기는 %lu초 뒤부터, 폰이 붙어 있으면 쉼)\n",
+                          WiFi.status() == WL_CONNECTED ? "붙어 있던 Wi-Fi 를 끊음" : "Wi-Fi 안 붙어 있음",
+                          WIFI_PORTAL_SEC, WIFI_PORTAL_KEYPAD_HOLD_MS / 1000);
+            webSetupBegin(WIFI_PORTAL_SEC);
+            wifiPortalHoldUntil = millis() + WIFI_PORTAL_KEYPAD_HOLD_MS;
+        }
+    }
     webStep();   // 웹 관리 화면 요청 · 설정 모드 시간 한도 (src/web_admin.cpp)
     bool portalNow = webSetupActive();
-    if (wifiPortalWas && !portalNow && WiFi.status() != WL_CONNECTED) {
-        Serial.printf("[WiFi] 설정 모드가 %lu초 한도로 닫혔습니다 — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
-                      WIFI_PORTAL_SEC, WIFI_RETRY_MS / 1000);
+    if (portalNow) {
+        wifiPortalTryStep();             // 붙으면 여기서 설정 모드를 닫는다 (폰이 붙어 있으면 열어 둔다)
+        portalNow = webSetupActive();
+    }
+    if (wifiPortalWas && !portalNow) {
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.printf("[WiFi] 설정 모드가 %lu초 한도로 닫혔습니다 (그동안 저장된 Wi-Fi 에 %u번 붙어 봄) — 이제 %lu초마다 저장된 Wi-Fi 를 다시 시도합니다\n",
+                          WIFI_PORTAL_SEC, (unsigned)wifiPortalTries, WIFI_RETRY_MS / 1000);
+            lastWifiRetryMs = millis();  // 닫힐 때 붙어 보던 것이 있으면 그대로 두고 다음 재시도는 15초 뒤
+        }
+        wifiPortalTrying = false;        // 설정 모드가 닫히면 접속 기능은 webSetupStop 이 켜 둔다 — 붙어 보던 것은 평소 재시도가 잇는다
+        wifiPortalTries = 0;
+        wifiPortalPhoneWait = false;
+        wifiPortalLastFail = -1;
+        wifiPortalHoldUntil = 0;
     }
     wifiPortalWas = portalNow;
     if (WiFi.status() == WL_CONNECTED) {
@@ -1363,7 +1393,7 @@ static void netStep() {
             startNetworkServices(false);
         }
     } else if (portalNow) {
-        wifiPortalScanStep();
+        // 설정 모드 중에는 위 wifiPortalTryStep 이 붙어 본다
     } else if (millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
         lastWifiRetryMs = millis();
         Serial.println("[WiFi] 연결 안 됨 — 저장된 Wi-Fi 로 다시 시도합니다 (금고 로컬 동작은 계속)");
@@ -1393,22 +1423,16 @@ void setupWiFi() {
     // Wi-Fi 가 없으면 금고가 아무 동작도 못 하고 재부팅만 되풀이했다 (통신이 없어도 금고는 동작해야 한다)
     // 2026-11-29 초안: WiFiManager 기본 포털(비밀번호 없는 Wi-Fi · 인증 없는 /update)을 빼고 웹 관리 화면의 설정 모드로 바꿨다 (보드 시험 전).
 
-    // 저장된 Wi-Fi 이름을 먼저 읽어 둔다 — 포털이 열린 동안 그 이름이 보이는지 훑는 데 쓴다 (wifiPortalScanStep).
     // Wi-Fi 를 켜야 저장값을 읽을 수 있다. autoConnect 도 STA 로 켜고 시작하므로 동작은 같다.
     // 호스트 이름은 WiFi.mode 보다 먼저 정해야 DHCP 에 실린다 (뒤에 부르면 안 먹는다 — arduino-esp32 #4074)
     bool hostOk = WiFi.setHostname(NET_HOST_NAME);
     Serial.printf("[WiFi] 호스트 이름 '%s' (공유기·핫스팟 «연결된 기기» 에 뜨는 이름) — %s\n", NET_HOST_NAME, hostOk ? "정함" : "못 정함");
     WiFi.mode(WIFI_STA);
-    wifi_config_t saved = {};
-    if (esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK) {
-        char ssid[33] = {0};
-        memcpy(ssid, saved.sta.ssid, 32);
-        wifiSavedSsid = ssid;
-    }
+    String savedSsid = readSavedSsid();
 
     webBegin();   // 웹 관리 화면 — 설정 모드·평소 화면이 같은 서버를 쓴다 (WiFi.mode 를 정한 뒤에 연다)
-    Serial.printf("[WiFi] 저장된 네트워크 '%s' 에 연결 시도 중...\n", wifiSavedSsid.length() ? wifiSavedSsid.c_str() : "(없음)");
-    if (wifiSavedSsid.length()) {
+    Serial.printf("[WiFi] 저장된 네트워크 '%s' 에 연결 시도 중...\n", savedSsid.length() ? savedSsid.c_str() : "(없음)");
+    if (savedSsid.length()) {
         WiFi.begin();
         unsigned long t0 = millis();
         while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(100);   // 10초까지만 (옛 setConnectTimeout(10) 과 같음) — 통신 태스크만 기다린다
@@ -1418,63 +1442,92 @@ void setupWiFi() {
         Serial.printf("[WiFi] 할당된 IP: %s\n", WiFi.localIP().toString().c_str());
     } else {
         Serial.printf("\n[WiFi] 연결 안 됨 — 금고는 로컬로 계속 동작합니다 (설정 모드 %lu초 열림 · 그동안 %lu초마다 "
-                      "저장된 Wi-Fi 가 보이는지 훑어 보이면 바로 붙음 · 설정 모드가 닫힌 뒤엔 %lu초마다 재시도)\n",
-                      WIFI_PORTAL_SEC, WIFI_PORTAL_SCAN_MS / 1000, WIFI_RETRY_MS / 1000);
+                      "저장된 Wi-Fi 에 붙어 봄, 폰이 설정용 Wi-Fi 에 붙어 있으면 쉼 · 설정 모드가 닫힌 뒤엔 %lu초마다 재시도)\n",
+                      WIFI_PORTAL_SEC, WIFI_PORTAL_TRY_MS / 1000, WIFI_RETRY_MS / 1000);
         webSetupBegin(WIFI_PORTAL_SEC);
+        wifiPortalLastTryMs = millis();   // 방금 10초 붙어 봤으니 첫 차례는 한 간격 뒤
     }
     wifiPortalWas = webSetupActive();
 }
 
-// 포털이 열린 동안에도 저장된 Wi-Fi 가 다시 보이는지 훑는다
+// 저장된 Wi-Fi 이름 (없으면 빈 문자열) — 접속 기능(STA)이 켜져 있어야 읽힌다
+String readSavedSsid() {
+    wifi_config_t saved = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &saved) != ESP_OK) return String();
+    char ssid[33] = {0};
+    memcpy(ssid, saved.sta.ssid, 32);
+    return String(ssid);
+}
+
+// 설정 모드가 열린 동안에도 저장된 Wi-Fi 에 직접 붙어 본다
 //   (사용자 2026-11-28 «와이파이연결 -> AP 모드 전환 유지 가 아니라 적절히 와이파이가 잡히는지 확인 하는로직은 들어가야 할 것 같은데?»)
-//   WiFiManager 2.0.17 은 Wi-Fi 에 안 붙은 채 포털을 열면 접속 기능(STA)을 끄고(_disableSTAConn 기본값), 포털이 열린 동안엔 다시 붙어 보지 않는다.
-//   그래서 핫스팟을 늦게 켜면 포털 180초에 재시도 간격까지 기다렸다 (2026-11-28 13:09 — 켜진 지 269초 만에 서버에 붙음).
-//   WIFI_PORTAL_SCAN_MS 마다 저장된 이름만 골라 비동기로 훑고(loop 를 막지 않는다), 보이면 포털을 닫고 붙는다.
-//   폰이 포털에 붙어 설정하는 중이면 훑지 않는다 — 훑는 동안 채널이 바뀌어 폰이 끊긴다.
-//   로그는 «보였다» 와 «훑기 실패» 만 남긴다 (안 보인 차례는 적지 않는다).
-void wifiPortalScanStep() {
-    if (wifiSavedSsid.length() == 0) return;   // 저장된 Wi-Fi 가 없으면 포털로 새로 넣는 수밖에 없다
+//   (사용자 2026-12-12 «ap 설정중에 끊기지만 않는다면 그게 맞는 것 같아 그렇게 해줘» — 훑기 대신 붙어 보기)
+//   11-28 판은 15초마다 저장된 이름이 보이는지 훑어 보이면 붙었다. 12-12 00:15 재부팅 때 그 훑기가 핫스팟을 못 찾아
+//   설정 모드 180초를 다 채우고서야 붙었다 — 닫힌 뒤의 평소 재시도(WiFi.begin)는 바로 붙었다 (켜진 지 약 200초).
+//   그래서 훑지 않고 평소 재시도와 같은 길(WiFi.begin)로 WIFI_PORTAL_TRY_MS 마다 붙어 본다. 붙으면 설정 모드를 닫는다.
+//   폰이 설정용 Wi-Fi 에 붙어 있으면 붙어 보지 않고, 붙어 보는 중에 폰이 붙으면 바로 멈춘다 — 붙어 보는 동안
+//   무선이 채널을 옮겨 다녀 폰이 끊긴다. 웹 화면에서 새 Wi-Fi 를 붙여 보는 중이면 그쪽에 맡긴다.
+//   로그는 처음 시작·붙음·폰 때문에 쉼/다시·실패 까닭이 바뀔 때만 남긴다 (같은 실패를 차례마다 적지 않는다).
+void wifiPortalTryStep() {
     unsigned long now = millis();
-    if (!wifiScanRunning) {
-        if (now - lastWifiScanMs < WIFI_PORTAL_SCAN_MS) return;
-        lastWifiScanMs = now;
-        if (WiFi.softAPgetStationNum() > 0) return;
+    if (!wifiPortalTrying) {
+        if (WiFi.status() == WL_CONNECTED || webSetupTryBusy()) return;   // 웹 화면 붙어 보기가 붙였거나 붙는 중
+        bool phone = WiFi.softAPgetStationNum() > 0;
+        if (phone != wifiPortalPhoneWait) {
+            wifiPortalPhoneWait = phone;
+            Serial.println(phone ? "[WiFi] 폰이 설정용 Wi-Fi 에 붙어 있어 저장된 Wi-Fi 에 붙어 보기를 쉽니다"
+                                 : "[WiFi] 설정용 Wi-Fi 에 붙은 폰이 없어 저장된 Wi-Fi 에 다시 붙어 봅니다");
+        }
+        if (phone || now - wifiPortalLastTryMs < WIFI_PORTAL_TRY_MS) return;
+        if (wifiPortalHoldUntil && (long)(now - wifiPortalHoldUntil) < 0) return;   // 키패드로 연 직후 — 폰이 붙을 틈을 준다 (0 = 안 미룸)
+        wifiPortalLastTryMs = now;
         WiFi.enableSTA(true);
-        if (WiFi.scanNetworks(true, false, false, 120, 0, wifiSavedSsid.c_str()) == WIFI_SCAN_FAILED) {
-            Serial.println("[WiFi] 포털 중 주변 훑기를 시작하지 못했습니다 — 다음 차례에 다시 합니다");
+        String ssid = readSavedSsid();
+        if (!ssid.length()) {            // 저장된 Wi-Fi 가 없으면 설정 화면으로 새로 넣는 수밖에 없다
             WiFi.enableSTA(false);
             return;
         }
-        wifiScanRunning = true;
-        return;
-    }
-    int16_t n = WiFi.scanComplete();
-    if (n == WIFI_SCAN_RUNNING) {
-        if (now - lastWifiScanMs < 10000) return;   // 10초가 넘도록 안 끝나면 이번 차례는 버린다
-        Serial.println("[WiFi] 포털 중 주변 훑기가 10초 안에 안 끝났습니다 — 버리고 다음 차례에 다시 합니다");
-        n = 0;
-    }
-    wifiScanRunning = false;
-    int32_t rssi = 0;
-    bool seen = false;
-    for (int16_t i = 0; i < n; i++) {
-        if (WiFi.SSID(i) == wifiSavedSsid) {
-            seen = true;
-            rssi = WiFi.RSSI(i);
-            break;
+        wifiPortalTrying = true;
+        wifiPortalTryAt = now;
+        wifiPortalTries++;
+        WiFi.begin();                    // 평소 재시도와 같다 — 저장된 이름·비밀번호로 붙는다
+        if (wifiPortalTries == 1) {
+            Serial.printf("[WiFi] 설정 모드 중 저장된 '%s' 에 %lu초마다 붙어 봅니다 (한 번에 %lu초까지 · 폰이 설정용 Wi-Fi 에 붙으면 쉼)\n",
+                          ssid.c_str(), WIFI_PORTAL_TRY_MS / 1000, WIFI_PORTAL_TRY_WAIT_MS / 1000);
         }
-    }
-    WiFi.scanDelete();
-    if (!seen) {
-        WiFi.enableSTA(false);   // 설정 모드를 열 때 둔 상태(AP 만)로 되돌린다
         return;
     }
-    Serial.printf("[WiFi] 포털이 열린 중에 저장된 '%s' 가 보입니다 (신호 %ld dBm · 켜진 지 %lu초) — 포털을 닫고 붙습니다\n",
-                  wifiSavedSsid.c_str(), (long)rssi, now / 1000);
-    webSetupStop();   // AP 를 끄고 STA 로 돌린다
-    wifiPortalWas = false;
-    WiFi.begin();
-    lastWifiRetryMs = millis();
+    wl_status_t w = WiFi.status();
+    if (w == WL_CONNECTED) {
+        wifiPortalTrying = false;
+        if (WiFi.softAPgetStationNum() > 0) {
+            Serial.printf("[WiFi] 설정 모드 중 '%s' 에 붙었습니다 (%u번째 · %lu초 걸림 · 켜진 지 %lu초) — 폰이 설정용 Wi-Fi 에 붙어 있어 설정 모드는 열어 둡니다\n",
+                          WiFi.SSID().c_str(), (unsigned)wifiPortalTries, (now - wifiPortalTryAt) / 1000, now / 1000);
+        } else {
+            Serial.printf("[WiFi] 설정 모드 중 '%s' 에 붙었습니다 (%u번째 · %lu초 걸림 · 켜진 지 %lu초) — 설정 모드를 닫습니다\n",
+                          WiFi.SSID().c_str(), (unsigned)wifiPortalTries, (now - wifiPortalTryAt) / 1000, now / 1000);
+            webSetupStop();              // AP 만 끄고 붙은 Wi-Fi 는 그대로 둔다
+        }
+        return;
+    }
+    bool phone = WiFi.softAPgetStationNum() > 0;
+    bool failed = (w == WL_NO_SSID_AVAIL || w == WL_CONNECT_FAILED) && now - wifiPortalTryAt >= 1500;   // 앞 차례의 결과가 남아 있을 틈을 넘긴 뒤에만
+    if (!phone && !failed && now - wifiPortalTryAt < WIFI_PORTAL_TRY_WAIT_MS) return;
+    WiFi.disconnect(false, false);       // 붙어 보기만 멈춘다 (저장값은 그대로)
+    WiFi.enableSTA(false);               // 설정 모드를 열 때 둔 상태(AP 만)로 되돌린다
+    wifiPortalTrying = false;
+    if (phone) {
+        wifiPortalPhoneWait = true;
+        Serial.println("[WiFi] 붙어 보는 중에 폰이 설정용 Wi-Fi 에 붙어 멈췄습니다 — 폰이 떠나면 다시 붙어 봅니다");
+        return;
+    }
+    int8_t why = w == WL_NO_SSID_AVAIL ? 1 : w == WL_CONNECT_FAILED ? 2 : 3;
+    if (why != wifiPortalLastFail) {
+        wifiPortalLastFail = why;
+        Serial.printf("[WiFi] 설정 모드 중 붙어 보기 실패 — %s (%u번째 · 같은 까닭은 다시 적지 않습니다)\n",
+                      why == 1 ? "이름이 안 보임" : why == 2 ? "비밀번호가 틀렸을 수 있음" : "답 없음",
+                      (unsigned)wifiPortalTries);
+    }
 }
 
 // Wi-Fi 가 처음 붙었을 때 한 번만: mDNS·OTA·NTP·MQTT 를 시작한다

@@ -121,6 +121,15 @@ const char* lcdLinkText() {
     return mqttConnected ? "ONLINE" : "WIFI OK NO SRV";
 }
 
+// 설정용 Wi-Fi 에 폰이 붙어 있으면 아랫줄에 그 안의 주소(192.168.4.1)를 띄운다 — 화면이 저절로 안 열리면 브라우저에 그대로 친다
+//   (사용자 2026-12-12 «그냥 이건 셋팅이니까 내부망 주소로하고» — 이름(.local)은 16자 두 줄에 깔끔히 안 들어가고 설정 모드에선 안 열린다)
+//   키패드 글자·로그인 코드(WEB CODE)가 먼저다. 통신 상태 글자(lcdLinkText)는 끊김 로그에도 쓰여 따로 둔다.
+static bool lcdSetupAddr(char* buf, size_t len) {
+    if (!webSetupActive() || WiFi.status() == WL_CONNECTED || WiFi.softAPgetStationNum() == 0) return false;
+    strlcpy(buf, WiFi.softAPIP().toString().c_str(), len);
+    return true;
+}
+
 // 상태가 바뀔 때(changeState)와 loop() 의 LCD_REFRESH_MS 마다 부른다
 void lcdRefresh() {
     if (!lcdOk) return;
@@ -132,7 +141,7 @@ void lcdRefresh() {
     } else {
         lcdNoteUntil = 0;
         char kp[17];
-        lcdLine(1, keypadLcdText(kp, sizeof(kp)) ? kp : lcdLinkText());
+        lcdLine(1, keypadLcdText(kp, sizeof(kp)) || lcdSetupAddr(kp, sizeof(kp)) ? kp : lcdLinkText());
     }
 }
 
