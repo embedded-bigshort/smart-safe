@@ -3,7 +3,7 @@
 가짜 브로커·가짜 디스코드·가짜 시계로 장애 여덟 가지를 돌려 «누가 몇 번 알렸는지» 를 센다.
 
 쓰는 법 (paho-mqtt 가 있는 파이썬으로):  python3 scripts/listener_failover_test.py
-마지막 줄이 «통과: 15개 중 15개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
+마지막 줄이 «통과: 16개 중 16개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
 
 장애 표 (2026-11-28):
   1 금고만 끊김 → 라즈베리파이로 돌아옴         : sspi 가 끊김 1 · 복구 1, sscloud 0
@@ -21,6 +21,8 @@
                                                  경보 카드 첫 칸은 부르는 줄 다음 줄에 문장
  15 보관 칸 넘침으로 열림 대기를 잃음 (12-06 16:14 실물): 뒤따른 뚜껑 당김으로 «열림 · 방법 유실» 줄 한 개,
                                                  접속 중에 이미 열림을 받았으면 안 채움
+ 16 해소도 폰으로 (2026-12-11)                    : 끊김·전원 끊김을 부르며 알렸으면 «다시 연결됨»·«전원 돌아옴» 도 같은 사람을
+                                                 부르고 알림 줄을 단다(평문 → 카드). 아무도 안 부른 짧은 끊김은 무음 그대로
 """
 import importlib.util
 import json
@@ -453,7 +455,64 @@ def t13():
             ("머리 = 어디", int(lines[:1] == ["라즈베리파이"]), 1),
             ("줄 = 열림·덜 닫힘·잠김", int(texts == ["열림 · 비밀번호 · 로컬 관리자", "덜 닫힘 경고", "잠김 · 문 닫힘"]), 1),
             ("덜 닫힘 경보 (따로 바로)", rp.count("경보 AJAR"), 1),
-            ("실시간 열림 카드", rp.count("열림"), 1)]
+            ("실시간 열림 카드", rp.count("열림"), 1),
+            ("끊김을 안 알렸으니 묶음 카드는 안 부름", int(card is not None and card[5] is None), 1)]
+
+
+def t16():
+    """해소도 폰으로 (2026-12-11 사용자 «네트워크가 끊긴건 오는데 복구는 메시지가 안 뜨던데 … 고쳐줘»).
+    끊김·전원 끊김을 사람을 불러 알렸으면 돌아온 카드도 같은 사람을 부르고 폰 알림 줄을 단다.
+    진짜 Panel 에 가짜 REST 를 끼워 부르는 기록 카드가 평문(폰 알림) → 카드로 가는지도 본다."""
+    import discord_panel as dp
+    bus, peer = world()                                # ① 연결 끊김 알림 → 다시 연결됨
+    bus.safe("sspi", "OFFLINE")
+    run(bus, 70)
+    bus.safe("sspi", "ONLINE")
+    run(bus, 5)
+    mod = bus.nodes["sspi"]
+    net = mod.PANEL.last("연결 회복")                  # (제목, 본문, 연 사람, 잠겼나, 조작 카드, 부를 종류, 알림 줄)
+    bus2, _ = world()                                  # ② 전원 끊김 알림(실시간) → 전원 돌아옴(실시간)
+    bus2.safe_event("sspi", "POWER_LOST", "12V_LOST mv=0")
+    bus2.safe_event("sspi", "POWER_RESTORED", "12V_BACK mv=1984 slept_s=27 batt_s=834 online=1")
+    run(bus2, 2)
+    pw = bus2.nodes["sspi"].PANEL.last("전원 돌아옴")  # (제목, 본문, 색, 조작 카드, 부를 종류, 알림 줄)
+    bus3, _ = world()                                  # ③ 전원 끊김 알림 → 잠들었다 밀려 온 돌아옴 (묶음 카드 머리)
+    bus3.safe_event("sspi", "POWER_LOST", "12V_LOST mv=0")
+    bus3.safe("sspi", "OFFLINE")
+    run(bus3, 70)
+    bus3.safe("sspi", "ONLINE")
+    bus3.raw_event("sspi", {"state": "POWER_RESTORED", "detail": "12V_BACK mv=1984 slept_s=27 batt_s=834 online=1",
+                            "uptime": 150, "queued": True})
+    run(bus3, 5)
+    pb = bus3.nodes["sspi"].PANEL.last("전원 돌아옴")
+
+    def panel():
+        calls = []
+        p = dp.Panel("x", "C", lambda *a, **k: None, silent=False)
+
+        def req(method, path, body=None):
+            calls.append((method, body))
+            return 200, {"id": "M1"}
+        p._req = req
+        return p, calls
+    loud, loud_c = panel()
+    loud.post_record("📡 다시 연결됨", "1분 끊김 · 라즈베리파이", dp.GREEN, ["111"], mod.RECOVERED_FIRST)
+    quiet, quiet_c = panel()
+    quiet.post_record("🔁 페일오버 · 서버", "라즈베리파이 → 클라우드", dp.BLUE)
+    print("연결:", net[5:] if net else None, "· 전원:", pw[4:] if pw else None, "· 묶음 전원:", pb[5:] if pb else None)
+    print("부르는 기록 카드:", loud_c)
+    body = ((loud_c[1][1].get("components") or [{}])[0].get("components") or [{}])[0].get("content", "") \
+        if len(loud_c) > 1 else ""
+    return [("다시 연결됨 = 끊김 경고 켠 사람 부름 · 알림 줄", int(bool(net) and net[5] == "warn"
+                                                     and net[6] == "📡 금고 연결이 돌아왔어요."), 1),
+            ("전원 돌아옴(실시간) = 금고 사용자 전체 · 알림 줄", int(bool(pw) and pw[4] == "alarm"
+                                                       and pw[5] == "🔌 금고 전원이 돌아왔어요."), 1),
+            ("전원 돌아옴(묶음) = 금고 사용자 전체", int(bool(pb) and pb[5] == "alarm"), 1),
+            ("부르는 기록 카드 = 평문 → 카드 (호출 2번)", int([m for m, _ in loud_c] == ["POST", "PATCH"]), 1),
+            ("알림 줄 = 문장 먼저 · 부르는 사람 뒤", int(loud_c[0][1].get("content") == "📡 금고 연결이 돌아왔어요. <@111>"
+                                                and "flags" not in loud_c[0][1]), 1),
+            ("카드 첫 줄 = 부르는 줄", int(body.startswith("<@111>\n")), 1),
+            ("안 부르는 기록 카드 = 한 번 무음", int(len(quiet_c) == 1 and quiet_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1)]
 
 
 def t14():
@@ -577,7 +636,8 @@ def main():
              ("12 다시 붙을 때 밀려 온 사건 → 카드 한 장 (12-06 실물)", t12),
              ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13),
              ("14 부르는 카드 = 평문 한 줄 → 카드 (폰 알림 본문)", t14),
-             ("15 보관 칸 넘침으로 열림 대기 잃음 → «열림 · 방법 유실» (12-06 실물)", t15)]
+             ("15 보관 칸 넘침으로 열림 대기 잃음 → «열림 · 방법 유실» (12-06 실물)", t15),
+             ("16 해소도 폰으로 — 부르며 알린 끊김이면 돌아옴도 부름", t16)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()

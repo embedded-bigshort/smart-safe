@@ -253,6 +253,7 @@ class DeviceState:
         self.power_lost_at = None     # POWER_LOST 가 일어난 시각 (epoch) — 있는 동안 이어지는 끊김은 «예상된 끊김»
         self.power_lost_mv = None     # 그때 IO36 mV
         self.power_back_mono = None   # 전원 끊김 뒤 금고가 다시 실시간 신호를 보낸 시각 (monotonic) — POWER_RESTORED 기다림
+        self.power_alerted = False    # 이 노드가 «전원 끊김» 을 사람을 불러 알렸나 — 돌아옴 카드도 같은 사람을 부른다
         # 금고가 붙어 있던 브로커와의 연결이 끊겼다 — 그 브로커가 낼 유언(OFFLINE)을 못 받을 수 있다
         self.broker_lost_since = None  # 끊긴 시각 (monotonic) — 유예가 지나도 금고가 안 보이면 알린다
         self.broker_lost_epoch = None
@@ -378,15 +379,15 @@ def build_card(kind, device, broker, detail="", device_ts=None, late_sec=None, q
                 "embeds": [{"color": COLOR_FAIL, "title": "새것으로 바꾼 뒤 관리자 메뉴 5번",
                             "fields": [x for x in (batt_field, volt_field, route) if x],
                             "footer": footer, "timestamp": stamp.isoformat()}]}
-    if kind == "POWER_RESTORED":   # 해소 — 폰 알림을 띄우지 않는다
+    # 해소(전원 돌아옴·다시 연결됨)도 폰 알림을 띄운다 — 끊김을 폰으로 받은 사람이 돌아온 것도 알아야 한다
+    #   (2026-12-11 사용자 «네트워크가 끊긴건 오는데 복구는 메시지가 안 뜨던데 … 고쳐줘». 그 전까지는 무음 4096 이었다)
+    if kind == "POWER_RESTORED":
         return {"username": "금고 전원 돌아옴",
                 "content": f"비상 배터리로 {_dur_ko(held_sec)} 버텼어요" if held_sec else "다시 정상으로 켜졌어요",
-                "flags": SUPPRESS_NOTIFICATIONS,
                 "embeds": [{"color": COLOR_DONE, "fields": [x for x in (volt_field, batt_field, route) if x],
                             "footer": footer, "timestamp": stamp.isoformat()}]}
-    # RECOVERED — 사람이 할 일이 없으니 폰 알림을 띄우지 않는다
+    # RECOVERED — 끊김 경고를 보낸 뒤에만 온다(_announce_recovered)
     return {"username": "금고 다시 연결됨", "content": f"끊긴 지 {gap_sec}초 만에 돌아왔어요",
-            "flags": SUPPRESS_NOTIFICATIONS,
             "embeds": [{"color": COLOR_DONE, "fields": [route], "footer": footer, "timestamp": stamp.isoformat()}]}
 
 
@@ -705,17 +706,24 @@ def _flow_failover(layer, src, dst, control):
     PANEL.show_control(*control)
 
 
-def _flow_recovered(gap, where, control):
-    PANEL.post_record("📡 다시 연결됨", f"{_dur_ko(gap)} 끊김 · {where}" if gap is not None else where, dp.GREEN)
+# 해소 카드의 폰 알림 줄 — 끊김을 사람을 불러 알렸으면 돌아온 것도 같은 사람을 불러 알린다
+#   (2026-12-11 사용자 «네트워크가 끊긴건 오는데 복구는 메시지가 안 뜨던데 … 고쳐줘». 그 전까지 해소 카드는 무음 기록 카드였다)
+RECOVERED_FIRST = "📡 금고 연결이 돌아왔어요."
+POWER_BACK_FIRST = "🔌 금고 전원이 돌아왔어요."
+
+
+def _flow_recovered(gap, where, ping, control):
+    PANEL.post_record("📡 다시 연결됨", f"{_dur_ko(gap)} 끊김 · {where}" if gap is not None else where, dp.GREEN,
+                      _resolve_ping(ping), RECOVERED_FIRST if ping else "")
     PANEL.show_control(*control)
 
 
-def _flow_record(title, detail, color, control):
-    PANEL.post_record(title, detail, color)
+def _flow_record(title, detail, color, control, ping=None, push=""):
+    PANEL.post_record(title, detail, color, _resolve_ping(ping), push)
     PANEL.show_control(*control)
 
 
-def _flow_bundle(title, detail, last_open, locked, control):
+def _flow_bundle(title, detail, last_open, locked, control, ping=None, push=""):
     """다시 붙을 때 밀려 온 사건 묶음 — 기록 카드 한 장 (_bundle_flush 가 넣는다).
     끊기기 전에 띄운 «⏳ 열림» 진행 카드가 남아 있는데 끊긴 동안 잠겼으면, 그 카드를 멈춘 것으로 굳힌다(잠김은 묶음 카드에 있다)."""
     if locked and PANEL.find(dp.CARD_PROGRESS):
@@ -724,7 +732,7 @@ def _flow_bundle(title, detail, last_open, locked, control):
         _last_open.update(who=last_open[0], at=last_open[1])
     elif locked:
         _last_open.update(who=None, at=0.0)
-    PANEL.post_record(title, detail, dp.GREEN)
+    PANEL.post_record(title, detail, dp.GREEN, _resolve_ping(ping), push)
     PANEL.show_control(*control)
 
 
@@ -961,11 +969,19 @@ def _bundle_flush(device, d, why, sync=None):
         return
     lo = b["last_open"]
     last_open = (lo[0], times[lo[1]]) if lo else None
-    PANEL.submit(label, _flow_bundle, title, "\n".join(lines), last_open, b["locked"], _control_args(d))
+    # 해소를 폰으로도 — 전원 끊김을 «금고 사용자» 전체에 알렸으면 그 사람들을, 연결 끊김을 알렸으면(b["recovered"] 는
+    #   누군가 끊김을 알렸을 때만 선다) 끊김 경고를 켜 둔 사람을 부른다. 아무도 안 불렀던 짧은 끊김은 지금처럼 무음
+    if b["power"] and b["power"].get("alerted"):
+        ping, push = _ping("alarm"), POWER_BACK_FIRST
+    elif b["recovered"]:
+        ping, push = _ping("warn"), RECOVERED_FIRST
+    else:
+        ping, push = None, ""
+    PANEL.submit(label, _flow_bundle, title, "\n".join(lines), last_open, b["locked"], _control_args(d), ping, push)
     record("INFO", device, f"밀린 사건 묶음 → 기록 카드 한 장 «{title}»", why=why, broker=b["broker"],
            lines=len(b["items"]), skipped=b["skipped"], dropped=dropped, gap_sec=b["gap"],
            power=str(bool(b["power"])), time_basis=",".join(sorted(set(basis))) or None,
-           sync_ts=s_ts, sync_uptime=s_up)
+           sync_ts=s_ts, sync_uptime=s_up, ping=ping or "없음(끊김을 알리지 않았음)")
 
 
 # ---------------------------------------------------------------------------
@@ -1430,13 +1446,18 @@ def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None, paylo
                broker=broker, local=LOCAL_BROKER_NAME)
         return
     vtxt = f"12V 입력 약 {volt:.1f}V" if volt is not None else None
+    alerted = False
+    if kind != "POWER_LOST":
+        # 돌아옴(또는 교체 요청)이 이 끊김의 해소다 — 끊김을 사람을 불러 알렸으면 돌아옴도 부른다. 다음 끊김은 새로 센다
+        alerted, d.power_alerted = d.power_alerted, False
     if PANEL is not None and (payload or {}).get("queued") and not (kind == "POWER_RESTORED" and batt and batt["replace"]):
         # 끊긴 동안 일어나 밀려 온 전원 사건 — 따로 카드를 내지 않고 다시 붙을 때의 묶음 카드에 (_bundle_flush).
         #   끊김은 이미 지난 일이라 부르지 않고 한 줄로, 돌아옴은 묶음 카드의 머리로. 배터리 교체 요청만 지금처럼 따로 바로 낸다
         if kind == "POWER_LOST":
             _bundle_add(device, d, broker, payload, "전원 끊김")
         else:
-            _bundle_open(device, d, broker, "밀린 사건 POWER_RESTORED")["power"] = {"held": held, "batt": batt, "volt": volt}
+            _bundle_open(device, d, broker, "밀린 사건 POWER_RESTORED")["power"] = {"held": held, "batt": batt, "volt": volt,
+                                                                                "alerted": alerted}
         record("INFO", device, f"전원 카드({kind}) — 밀려 온 사건이라 묶음 카드에 넣음", broker=broker, held_sec=held)
         return
     if PANEL is not None:
@@ -1446,6 +1467,7 @@ def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None, paylo
             detail = " · ".join(x for x in (dp.ts_short(at), vtxt, btxt, "어댑터 확인") if x)
             PANEL.submit("전원 끊김", _flow_alert, "⚡ 금고 전원이 끊겼어요. 비상 배터리로 잠든 동안은 원격 조작이 안 돼요.",
                          "⚡ 전원 끊김", detail, dp.YELLOW, _ping("alarm"), _control_args(d), stop_why="전원 끊김으로 멈춤")
+            d.power_alerted = True
         elif batt and batt["replace"]:
             # 비상 배터리라 남은 양으로 다음 정전을 못 버티면 «돌아옴» 대신 «바꿔 주세요» (켜 둔 사람을 부른다)
             parts = (f"이번에 {_dur_ko(held)} 버팀" if held else None,
@@ -1457,10 +1479,10 @@ def _power_notice(d, device, kind, broker, volt, at, held=None, batt=None, paylo
         else:
             PANEL.submit("전원 돌아옴", _flow_record, "🔌 전원 돌아옴",
                          " · ".join(x for x in (_power_back_text(held, batt, volt), dp.ts_short(at)) if x), dp.GREEN,
-                         _control_args(d))
+                         _control_args(d), _ping("alarm") if alerted else None, POWER_BACK_FIRST if alerted else "")
         record("WARN" if kind == "POWER_LOST" or (batt and batt["replace"]) else "INFO", device,
                f"전원 카드({kind}) — 디스코드 채널 카드로 보냄", broker=broker, silent=DISCORD_SILENT, held_sec=held,
-               ping="alarm" if kind == "POWER_LOST" else ("warn" if batt and batt["replace"] else None))
+               ping="alarm" if kind == "POWER_LOST" or alerted else ("warn" if batt and batt["replace"] else None))
         return
     if not DISCORD_WEBHOOK_URL:
         record("INFO", device, f"전원 카드({kind}) — 디스코드 설정 없음, 기록만", broker=broker)
@@ -1476,6 +1498,7 @@ def _power_back_timeout(device, d):
     gap = int(time.time() - d.power_lost_at)
     mine = d.active_broker == LOCAL_BROKER_NAME
     d.power_lost_at = d.power_lost_mv = d.power_back_mono = None
+    d.power_alerted = False          # 배터리 확인 카드가 이 끊김의 해소 알림이다 (사람을 부른다)
     record("WARN", device, f"다시 붙은 지 {POWER_BACK_WAIT_SEC}초 동안 POWER_RESTORED 없음 — 끊김 묶기 풂 · 처음부터 다시 켜짐"
            " (비상 모드 기록이 지워짐 = 9V 도 끊겼을 수 있음) → 배터리 확인 카드", broker=d.active_broker, gap_sec=gap, mine=str(mine))
     if not mine:
@@ -1642,7 +1665,7 @@ def _announce_recovered(device, d, broker, gap):
     """«다시 연결됨» 을 이 노드가 알린다 (_lock 안에서 부른다)."""
     d.recovered_at = time.time()
     if PANEL is not None:
-        PANEL.submit("연결 회복", _flow_recovered, gap, dp.BROKER_KO.get(broker, broker), _control_args(d))
+        PANEL.submit("연결 회복", _flow_recovered, gap, dp.BROKER_KO.get(broker, broker), _ping("warn"), _control_args(d))
     elif DISCORD_WEBHOOK_URL:
         threading.Thread(target=_post_webhook, daemon=True,
                          args=(build_card("RECOVERED", device, broker, gap_sec=gap), device, "RECOVERED")).start()

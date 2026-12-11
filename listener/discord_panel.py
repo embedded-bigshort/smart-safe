@@ -100,8 +100,11 @@ def control_card(status_title, status_line, icon_url="", alarm=False):
     return [container(CARD_CONTROL, RED if alarm else GRAY, rows)]
 
 
-def record_card(title, detail, color):
-    return [container(CARD_RECORD, color, [text(f"{HEAD}\n**{title}**\n{detail}")])]
+def record_card(title, detail, color, mention_line=""):
+    body = f"{HEAD}\n**{title}**\n{detail}"
+    if mention_line:
+        body = f"{mention_line}\n{body}"
+    return [container(CARD_RECORD, color, [text(body)])]
 
 
 def progress_card(title, detail, color, mention_line=""):
@@ -326,9 +329,12 @@ class Panel:
         self.cache[CARD_PROGRESS] = None
         return False
 
-    def post_record(self, title, detail, color):
-        self.post(record_card(title, detail, color))
-        self.log("INFO", "디스코드 기록 카드 붙임", title=title)
+    def post_record(self, title, detail, color, ping_ids=(), push_line=""):
+        """기록 카드. 부를 사람이 있으면(끊김을 알렸던 사람에게 해소를 알릴 때) 경보 카드처럼 평문 → 카드로 보내 폰 알림이 뜬다."""
+        line = mentions(ping_ids) if (ping_ids and not self.silent) else ""
+        mid = self.post(record_card(title, detail, color, line), ping_ids, push_line)
+        self.log("INFO", "디스코드 기록 카드 붙임", title=title, message_id=mid,
+                 pinged=len(ping_ids) if not self.silent else 0)
 
     def post_alert(self, first_line, title, detail, color, ping_ids=()):
         line = f"{mentions(ping_ids)}\n{first_line}" if (ping_ids and not self.silent) else first_line
