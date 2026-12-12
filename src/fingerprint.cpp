@@ -350,9 +350,10 @@ static void fpCountNoMatch() {
         fpStore.putUInt("lockms", lock);
         snprintf(detail, sizeof(detail), "%lus fails=%u", lock / 1000, fpFailCount);
         Serial.printf("[FP] %u회 틀림 — %lu초 동안 지문 읽기 중지\n", fpFailCount, lock / 1000);
-        char note[17];
-        snprintf(note, sizeof(note), "FP LOCKED %lus", lock / 1000);
-        lcdNote(note, lock);
+        // LCD 아랫줄은 키패드 제한(«KEY LOCK 4:59»)과 같은 꼴로 남은 시간을 1초씩 줄여 보여 준다 — keypadLcdText 의 «FP LOCK 0:30»
+        //   (사용자 2026-12-12 «핑거 프린트 제한도 5분 처럼 30초 숫자가 줄어들게 해줘 그러면 일치감 있고 좋을듯?»).
+        //   예전엔 «FP LOCKED 30s» 를 30초 동안 고정 안내(lcdNote)로 띄워 숫자가 그대로였다.
+        lcdRefresh();
         notifyLock();
         publishEvent("FP_LOCKOUT", detail);
     } else {

@@ -7,6 +7,8 @@ enum FpEnrollStage { FP_ENROLL_IDLE, FP_ENROLL_WAIT1, FP_ENROLL_LIFT, FP_ENROLL_
 
 extern bool fpAvailable;
 extern bool fpSealed;
+extern bool fpLockedOut;              // 5·10번째 틀림으로 읽기를 멈춘 중 — LCD 아랫줄이 남은 시간을 센다 (keypadLcdText)
+extern unsigned long fpLockoutUntil;  // 읽기를 다시 시작하는 시각 (millis)
 extern FpEnrollStage fpEnrollStage;
 extern uint16_t fpEnrollId;
 

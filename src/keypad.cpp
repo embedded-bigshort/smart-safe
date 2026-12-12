@@ -1192,6 +1192,11 @@ bool keypadLcdText(char* out, size_t len) {
         snprintf(out, len, "KEY LOCK %lu:%02lu", left / 60, left % 60);
         return true;
     }
+    if (fpLockedOut && (long)(fpLockoutUntil - millis()) > 0) {   // 지문 제한 — 키패드 제한과 같은 꼴로 남은 시간을 센다 (2026-12-12)
+        unsigned long left = (fpLockoutUntil - millis() + 999) / 1000;
+        snprintf(out, len, "FP LOCK %lu:%02lu", left / 60, left % 60);
+        return true;
+    }
     if (fpSealed) {   // 6 의 지문 봉인 — 키패드는 쓸 수 있으니 키패드 줄 뒤에 보인다
         snprintf(out, len, "FP SEALED");
         return true;
