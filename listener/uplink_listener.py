@@ -23,6 +23,8 @@ SSPI 스마트 금고 이벤트 수신 리스너 (Uplink Listener)
   새 배터리로 바꾸면 금고 안 관리자 메뉴 5 → BATT_REPLACED.
 - 지문 틀린 횟수: FP_LOCKOUT(5·10회째)·FP_SEALED(15회째)는 경고 카드, FP_UNSEALED(키패드·디스코드로 열어 풀림)는 기록 카드.
   FP_NOMATCH 는 매번 오지만 기록만 한다 (지문은 보조 인증이라 5회마다 알린다).
+- 키패드 틀린 횟수(2026-12-13 — 같은 꼴): PIN_LOCKOUT(5·10·20·25회째 5분 · 15회째 30분 «300s fails=5»)·PIN_SEALED(30회째)는
+  경고 카드, PIN_UNSEALED(디스코드 원격 열기로 풀림)는 기록 카드. 틀릴 때마다는 안 온다(금고 부저·RGB 만).
 - POWER_LOST(12V 끊김)·POWER_RESTORED(12V 돌아옴)는 금고 상태가 아니라 «일어난 일» 이다 — 금고 상태를 덮어쓰지 않는다.
 - LOG(2026-11-28): 금고 시리얼 출력 한 줄. 금고 상태로 읽지 않고, 카드도 없이 DEVICE_LOG(EVENT_LOG 옆 safe-serial.jsonl, 2MB × 5 회전)에만
   적는다 — USB 없이 펌웨어 기록을 보려는 것(사용자 «usb 없이 가능하게 서버로 전체 보내게 펌웨어로그 부분수정해봐»). 표준 출력에도 안 찍는다.
@@ -1147,6 +1149,31 @@ def _flow_fp_limit(state, detail, now, control):
         _flow_record("🖐 지문 봉인 풀림", f"{how}{_ro(how)} 열어서 · {dp.ts_short(now)}", dp.GREEN, control)
 
 
+# 키패드 제한 단계 — 펌웨어 src/keypad.cpp 의 pinLockoutFor·PIN_SEAL_AT 와 같은 값 (카드의 «다음 단계» 안내에만 쓴다)
+PIN_LOCK_STEPS = ((5, "5분"), (10, "5분"), (15, "30분"), (20, "5분"), (25, "5분"))
+PIN_SEAL_AT = 30
+
+
+def _flow_pin_limit(state, detail, now, control):
+    """키패드 틀린 횟수 카드 — 지문 카드(_flow_fp_limit)와 같은 꼴 (사용자 2026-12-13 «5분간 키패드가 잠겼다 … 같은 알림»).
+    제한(PIN_LOCKOUT «300s fails=5»), 30회째 봉인(PIN_SEALED «fails=30»), 봉인 풀림(PIN_UNSEALED <연 방법> — 디스코드 원격 열기로만 풀린다).
+    부르는 사람 = 경고를 켜 둔 사람."""
+    fails = (re.search(r"fails=(\d+)", detail) or [None, "?"])[1]
+    if state == "PIN_LOCKOUT":
+        secs = int((re.search(r"(\d+)s", detail) or [None, "0"])[1])
+        span = f"{secs // 60}분" if secs >= 60 and secs % 60 == 0 else f"{secs}초"
+        n = int(fails) if fails.isdigit() else 0
+        nxt = next((f"{k}번째면 {s}, " for k, s in PIN_LOCK_STEPS if k > n), "") + f"{PIN_SEAL_AT}번째면 키패드 봉인"
+        _flow_alert(f"🔢 비밀번호가 {fails}번 틀려 {span} 동안 키패드 입력을 막았어요.", f"🔢 키패드 제한 {span}",
+                    f"{dp.ts_short(now)} · {nxt}", dp.YELLOW, _ping("warn"), control, stop_why="키패드 제한")
+    elif state == "PIN_SEALED":
+        _flow_alert(f"🔒 비밀번호가 {fails}번 틀려 키패드로는 안 열려요. 디스코드로 열면 풀려요.", "🔒 키패드 봉인",
+                    f"{dp.ts_short(now)} · 열면 틀린 횟수도 0", dp.RED, _ping("warn"), control, stop_why="키패드 봉인")
+    else:
+        how = OPEN_METHOD.get(detail, "다른 방법")
+        _flow_record("🔢 키패드 봉인 풀림", f"{how}{_ro(how)} 열어서 · {dp.ts_short(now)}", dp.GREEN, control)
+
+
 def _ro(word):
     """조사 «로/으로» — 받침이 없거나 ㄹ 받침이면 «로»."""
     ch = word[-1] if word else ""
@@ -1571,10 +1598,15 @@ def on_event(broker, payload, raw, retained):
                                  f"금고 안 관리자 메뉴 · 새것 기준 {_hours_ko(BATT_MAH * BATT_USABLE / BATT_AVG_MA)} 버팀(추정)"
                                  f" · {dp.ts_short(time.time())}", dp.GREEN, _control_args(d))
                 return
-            record("WARN" if state in ("FP_LOCKOUT", "FP_SEALED") else "INFO", device, f"지문 이벤트 {state}",
+            # 서버는 «지문 이벤트 FP_» 로 시작하는 줄만 읽는다 — 비번 쪽(PIN_)은 «키패드 이벤트» 로 적는다
+            record("WARN" if state in ("FP_LOCKOUT", "FP_SEALED", "PIN_LOCKOUT", "PIN_SEALED") else "INFO", device,
+                   f"{'키패드' if str(state).startswith('PIN_') else '지문'} 이벤트 {state}",
                    event=state, detail=detail, broker=broker, retained=retained)   # event — 서버가 웹 관리 코드 카드를 고칠 때 이 칸으로 찾는다
             if mine and state in ("FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED"):
                 PANEL.submit(f"지문 카드 {state}", _flow_fp_limit, state, str(detail), time.time(), _control_args(d))
+                return
+            if mine and state in ("PIN_LOCKOUT", "PIN_SEALED", "PIN_UNSEALED"):
+                PANEL.submit(f"키패드 카드 {state}", _flow_pin_limit, state, str(detail), time.time(), _control_args(d))
                 return
             # 등록 완료·거부는 채널 기록 카드로 (쓰는 쪽은 다른 카드와 같은 규칙 — 금고가 붙은 브로커의 노드 하나)
             if m and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None \

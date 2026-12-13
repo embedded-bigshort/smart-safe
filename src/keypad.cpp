@@ -37,7 +37,9 @@ void battReplaced();                   // 6-2 — 관리자 메뉴 5 → # (새 
 //  - 잠김 상태에서만 받는다: 숫자 → # 확인 · * 지움(2초 누르면 관리자 메뉴) · 손을 떼고 PIN_ENTRY_IDLE_MS 지나면 지움. A~D 는 아직 기능 없음.
 //  - 틀린 횟수 제한: 5·10회 5분 · 15회 30분 · 20·25회 5분 · 30회 봉인. 횟수·제한·봉인은 NVS 에 둬 재부팅해도 이어진다.
 //    봉인은 디스코드 원격 열기로만 풀린다. 금고가 열리면(어느 방법이든) 키패드·지문 틀린 횟수는 0 이 된다.
-//  - 틀릴 때마다 디스코드로 알리는 것은 아직 없다 — 리스너가 모르는 이벤트 이름을 보내면 금고 상태로 잘못 읽어서, 서버 쪽을 먼저 고쳐야 한다.
+//  - 디스코드 알림은 지문과 같은 꼴로 제한·봉인·봉인 풀림 때만 보낸다 (사용자 2026-12-13 «5분간 키패드가 잠겼다 … 같은 알림을 장치와 서버 로직에 반영»):
+//    PIN_LOCKOUT «300s fails=5»(15번째는 1800s) · PIN_SEALED «fails=30» · PIN_UNSEALED <연 방법>. 틀릴 때마다는 안 보낸다(부저·RGB 만).
+//    이름이 PIN_ 로 시작하면 리스너가 금고 상태로 읽지 않는다 (PIN_TEMP_ 는 일회용 비밀번호 몫이라 피한다).
 //  - 자릿수 4~8 · 입력 대기 10초 · 등록 단계 30초는 사용자 2026-11-27 «이렇게 일단 설정하고 실제 테스트나 최종 시연전 팀안에서 시연에서 확인 하면 좋을듯함»
 //    — 값은 그대로 두고 최종 시연 전 팀 안에서 확인한다.
 const char KEYPAD_MAP[4][4] = {{'1', '2', '3', 'A'}, {'4', '5', '6', 'B'}, {'7', '8', '9', 'C'}, {'*', '0', '#', 'D'}};
@@ -280,14 +282,17 @@ void keypadInit() {
 }
 
 static void pinFail() {
+    char detail[32];
     pinFails++;
     pinStore.putUShort("fails", pinFails);
     if (pinFails >= PIN_SEAL_AT) {
         pinSealed = true;
         pinStore.putBool("sealed", true);
+        snprintf(detail, sizeof(detail), "fails=%u", pinFails);
         Serial.printf("[키패드] 비밀번호 틀림 %u회 — 키패드 봉인 (디스코드 원격 열기로만 풀림)\n", pinFails);
         lcdNote("KEYPAD SEALED", 5000);
         notifyLock();
+        publishEvent("PIN_SEALED", detail);
         return;
     }
     unsigned long lock = pinLockoutFor(pinFails);
@@ -295,8 +300,10 @@ static void pinFail() {
         pinLocked = true;
         pinLockUntil = millis() + lock;
         pinStore.putUInt("lockms", lock);
+        snprintf(detail, sizeof(detail), "%lus fails=%u", lock / 1000UL, pinFails);   // 지문 FP_LOCKOUT 과 같은 꼴 («30s fails=5»)
         Serial.printf("[키패드] 비밀번호 틀림 %u회 — %lu분 동안 입력 제한\n", pinFails, lock / 60000UL);
         notifyLock();
+        publishEvent("PIN_LOCKOUT", detail);
     } else {
         Serial.printf("[키패드] 비밀번호 틀림 (%u회)\n", pinFails);
         lcdNote("WRONG PIN");
@@ -1088,6 +1095,7 @@ void pinOnSafeOpened(const char* reason) {
         if (unseal) {
             pinSealed = false;
             pinStore.putBool("sealed", false);
+            publishEvent("PIN_UNSEALED", reason);   // 지문 FP_UNSEALED 와 같은 꼴 — 무엇으로 열어 풀렸나
         }
     }
     fpOnSafeOpened(reason);   // 지문 틀린 횟수·제한·봉인도 0 (어느 방법으로 열든, 봉인은 키패드·디스코드로 열 때)

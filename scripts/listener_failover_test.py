@@ -3,7 +3,7 @@
 가짜 브로커·가짜 디스코드·가짜 시계로 장애 여덟 가지를 돌려 «누가 몇 번 알렸는지» 를 센다.
 
 쓰는 법 (paho-mqtt 가 있는 파이썬으로):  python3 scripts/listener_failover_test.py
-마지막 줄이 «통과: 16개 중 16개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
+마지막 줄이 «통과: 17개 중 17개» 면 합격이다. 실제 브로커·디스코드·인터넷에는 아무것도 보내지 않는다.
 
 장애 표 (2026-11-28):
   1 금고만 끊김 → 라즈베리파이로 돌아옴         : sspi 가 끊김 1 · 복구 1, sscloud 0
@@ -23,6 +23,8 @@
                                                  접속 중에 이미 열림을 받았으면 안 채움
  16 해소도 폰으로 (2026-12-11)                    : 끊김·전원 끊김을 부르며 알렸으면 «다시 연결됨»·«전원 돌아옴» 도 같은 사람을
                                                  부르고 알림 줄을 단다(평문 → 카드). 아무도 안 부른 짧은 끊김은 무음 그대로
+ 17 키패드 틀린 횟수 (2026-12-13)               : PIN_LOCKOUT·PIN_SEALED 는 경고 카드, PIN_UNSEALED 는 기록 카드 — 금고가 붙은 노드만 한 장씩,
+                                                 금고 상태는 그대로. 지문 제한 카드에도 막는 시간(30초)이 보이는지
 """
 import importlib.util
 import json
@@ -515,6 +517,80 @@ def t16():
             ("안 부르는 기록 카드 = 한 번 무음", int(len(quiet_c) == 1 and quiet_c[0][1]["flags"] == dp.V2 | dp.SILENT), 1)]
 
 
+def t17():
+    """키패드 틀린 횟수 카드 (2026-12-13 사용자 «5분간 키패드가 잠겼다, 지문이 5회 틀려 일정 시간 막는다 같은 알림을 장치와 서버 로직에 반영»).
+    PIN_LOCKOUT·PIN_SEALED·PIN_UNSEALED 는 금고가 붙은 노드에서만 카드 한 장씩, 금고 상태는 그대로.
+    진짜 그리기 함수로 제목·본문·폰 알림 줄을 보고, 지문 제한 카드에도 막는 시간이 보이는지 같이 본다."""
+    import discord_panel as dp
+    bus, peer = world()
+    sspi, cloud = bus.nodes["sspi"], bus.nodes["sscloud"]
+    before = sspi._dev(DSN).state
+    events = (("PIN_LOCKOUT", "300s fails=5"), ("PIN_LOCKOUT", "1800s fails=15"),
+              ("PIN_SEALED", "fails=30"), ("PIN_UNSEALED", "REMOTE_VERIFIED_UNLOCK"))
+    for state, detail in events:
+        bus.safe_event("sspi", state, detail)
+    run(bus, 2)
+    on_sspi = [sspi.PANEL.count(f"키패드 카드 {s}") for s, _ in events[1:]]
+    on_cloud = sum(cloud.PANEL.count(f"키패드 카드 {s}") for s, _ in events[1:])
+    with open(os.path.join(TMP, "sspi.jsonl"), encoding="utf-8") as f:
+        rows = [json.loads(x) for x in f if '"PIN_' in x]
+    logged = [(r.get("level"), r.get("message")) for r in rows if r.get("event") in ("PIN_LOCKOUT", "PIN_SEALED")]
+
+    class Rec:   # _flow_alert·_flow_record 가 부르는 것만
+        def __init__(self):
+            self.cards, self.cache = [], {}
+
+        def find(self, *a):
+            return None
+
+        def find_all(self, *a):
+            return []
+
+        def post_alert(self, first, title, detail, color, ids=()):
+            self.cards.append((first, title, detail, color, tuple(ids)))
+
+        def post_record(self, title, detail, color, ids=(), push=""):
+            self.cards.append((push, title, detail, color, tuple(ids)))
+
+        def show_control(self, *a):
+            pass
+    rec = Rec()
+    sspi.PANEL, sspi._resolve_ping = rec, (lambda kind: ["111"] if kind else [])
+    t, at = 1797150000.0, "<t:1797150000:t>"
+    for state, detail in (("PIN_LOCKOUT", "300s fails=5"), ("PIN_LOCKOUT", "1800s fails=15"), ("PIN_LOCKOUT", "300s fails=25"),
+                          ("PIN_SEALED", "fails=30"), ("PIN_UNSEALED", "REMOTE_VERIFIED_UNLOCK")):
+        sspi._flow_pin_limit(state, detail, t, ())
+    sspi._flow_fp_limit("FP_LOCKOUT", "30s fails=5", t, ())
+    for c in rec.cards:
+        print("카드:", c)
+    calls = []
+    p = dp.Panel("x", "C", lambda *a, **k: None, silent=False)
+    p._req = lambda method, path, body=None: (calls.append((method, body)), (200, {"id": "M1"}))[1]
+    lock5 = rec.cards[0] if rec.cards else ("", "", "", None, ())
+    p.post_alert(lock5[0], lock5[1], lock5[2], lock5[3], ["111"])
+    push = calls[0][1].get("content") if calls else None
+    print("폰 알림 줄:", repr(push))
+    want = [("🔢 비밀번호가 5번 틀려 5분 동안 키패드 입력을 막았어요.", "🔢 키패드 제한 5분",
+             f"{at} · 10번째면 5분, 30번째면 키패드 봉인", dp.YELLOW, ("111",)),
+            ("🔢 비밀번호가 15번 틀려 30분 동안 키패드 입력을 막았어요.", "🔢 키패드 제한 30분",
+             f"{at} · 20번째면 5분, 30번째면 키패드 봉인", dp.YELLOW, ("111",)),
+            ("🔢 비밀번호가 25번 틀려 5분 동안 키패드 입력을 막았어요.", "🔢 키패드 제한 5분",
+             f"{at} · 30번째면 키패드 봉인", dp.YELLOW, ("111",)),
+            ("🔒 비밀번호가 30번 틀려 키패드로는 안 열려요. 디스코드로 열면 풀려요.", "🔒 키패드 봉인",
+             f"{at} · 열면 틀린 횟수도 0", dp.RED, ("111",)),
+            ("", "🔢 키패드 봉인 풀림", f"디스코드 원격으로 열어서 · {at}", dp.GREEN, ())]
+    fp = rec.cards[5] if len(rec.cards) > 5 else ("", "", "", None, ())
+    return [("금고가 붙은 노드 카드 (제한 둘 · 봉인 · 풀림)", int(on_sspi == [2, 1, 1]), 1),
+            ("다른 노드 카드", on_cloud, 0),
+            ("금고 상태 그대로", int(sspi._dev(DSN).state == before), 1),
+            # 시험은 리스너를 여러 번 불러 같은 기록기에 줄이 겹쳐 쌓인다 — 줄 수가 아니라 «어떤 줄이 있나» 로 본다
+            ("기록 = WARN «키패드 이벤트 …»", int(set(logged) == {("WARN", "키패드 이벤트 PIN_LOCKOUT"),
+                                                              ("WARN", "키패드 이벤트 PIN_SEALED")}), 1),
+            ("카드 문구·색·부르는 사람 (5분·30분·마지막 제한·봉인·풀림)", int(rec.cards[:5] == want), 1),
+            ("폰 알림 줄 = 문장 먼저 · 부르는 사람 뒤", int(push == "🔢 비밀번호가 5번 틀려 5분 동안 키패드 입력을 막았어요. <@111>"), 1),
+            ("지문 제한 카드에도 막는 시간 (제목·문장)", int(fp[1] == "🖐 지문 제한 30초" and "30초 동안" in fp[0]), 1)]
+
+
 def t14():
     """사람을 부르는 카드 = 평문 한 줄로 먼저 보내고(폰 알림 본문) 곧바로 같은 메시지를 카드로 고친다 (12-06 폰·워치 캡처:
     새 레이아웃 카드는 본문이 없어 알림에 «Smart Safe» 만 떴다). 진짜 Panel 에 가짜 REST 를 끼워 호출 순서를 센다."""
@@ -637,7 +713,8 @@ def main():
              ("13 짧게 끊긴 동안 열고 잠김 · RECONNECT_SYNC 놓침", t13),
              ("14 부르는 카드 = 평문 한 줄 → 카드 (폰 알림 본문)", t14),
              ("15 보관 칸 넘침으로 열림 대기 잃음 → «열림 · 방법 유실» (12-06 실물)", t15),
-             ("16 해소도 폰으로 — 부르며 알린 끊김이면 돌아옴도 부름", t16)]
+             ("16 해소도 폰으로 — 부르며 알린 끊김이면 돌아옴도 부름", t16),
+             ("17 키패드 제한·봉인·풀림 카드 (지문과 같은 꼴)", t17)]
     ok = 0
     for title, fn in cases:
         buf = io.StringIO()
