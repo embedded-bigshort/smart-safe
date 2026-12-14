@@ -75,7 +75,7 @@
 
 ## 4. Mosquitto MQTT 브로커 구축
 
-브로커는 MQTT 메시지를 받아, 그 주제(토픽)를 구독한 쪽에 넘겨 주는 중계 서버입니다.
+브로커는 MQTT 메시지를 받아, 그 토픽을 구독한 쪽에 넘겨 주는 중계 서버입니다.
 
 - **패키지**: `mosquitto`, `mosquitto-clients` (v2.1.2). 처음에는 Debian 기본 v2.0.21 을 설치했고, 2026-11-16 공식 저장소(repo.mosquitto.org)로 올렸습니다.
 - **설정 (`/etc/mosquitto/conf.d/default.conf`, 원본은 저장소의 `rpi/mosquitto/default.conf`)** — 2026-11-15 갱신:
@@ -89,7 +89,7 @@
   listener 9001 127.0.0.1
   protocol websockets
   ```
-  처음에는 `0.0.0.0` 에 계정 없이 접속할 수 있게 열어 두었고, 아래 실측은 그때의 기록입니다. 그 뒤 계정 인증을 켜고(2026-11-11), 계정마다 쓸 수 있는 주제를 정한 접근 권한 목록(ACL)을 넣으면서 `127.0.0.1` 에서만 접속을 받도록 좁혔습니다(2026-11-15). 비밀번호 파일과 ACL 파일은 `mosquitto` 계정 소유, 권한 0600 입니다.
+  처음에는 `0.0.0.0` 에 계정 없이 접속할 수 있게 열어 두었고, 아래 실측은 그때의 기록입니다. 그 뒤 계정 인증을 켜고(2026-11-11), 계정마다 쓸 수 있는 토픽을 정한 접근 권한 목록(ACL)을 넣으면서 `127.0.0.1` 에서만 접속을 받도록 좁혔습니다(2026-11-15). 비밀번호 파일과 ACL 파일은 `mosquitto` 계정 소유, 권한 0600 입니다.
 - **실측 검증**:
   - 포트 대기 상태:
     - `tcp LISTEN 0.0.0.0:1883` (Raw TCP)
@@ -120,9 +120,9 @@
 - **서비스 등록**: `/etc/systemd/system/sspi-server.service` (항상 실행)
 - **주요 엔드포인트**:
   - `GET /health`: 서버가 살아 있는지 확인합니다 (`{"status": "ok", "role": "primary-onpremise"}`).
-  - `POST /cmd`: 금고 제어 명령을 받아, 같은 기기의 Mosquitto(1883 포트) `safe/cmd` 주제로 바로 발행합니다.
+  - `POST /cmd`: 금고 제어 명령을 받아, 같은 기기의 Mosquitto(1883 포트) `safe/cmd` 토픽으로 바로 발행합니다.
   - `POST /interactions`: 디스코드 버튼과 슬래시 명령을 받습니다. 디스코드 서명(Ed25519)을 다시 확인하고, 허용된 채널에서 관리자 권한이나 «금고 사용자» 역할이 있는 사람이 보낸, 정해 둔 명령(UNLOCK, SEAL, STATUS)만 발행합니다(2026-11-17).
 - **이벤트 수신 리스너**: `/home/bigshort/app/uplink_listener.py` (저장소의 `listener/uplink_listener.py`), 서비스 이름 `sspi-listener.service`. 라즈베리파이와 sscloud 두 브로커를 함께 구독합니다(2026-11-15).
 - **실측 검증**:
   - 외부에서 `curl -s https://sspi.hwaserbit.kr/health` 를 호출하면 200 OK 가 정상적으로 돌아왔습니다.
-  - 외부에서 `POST https://sspi.hwaserbit.kr/cmd` 를 호출하면 Mosquitto 주제로 발행되는 것을 확인했습니다.
+  - 외부에서 `POST https://sspi.hwaserbit.kr/cmd` 를 호출하면 Mosquitto 토픽으로 발행되는 것을 확인했습니다.

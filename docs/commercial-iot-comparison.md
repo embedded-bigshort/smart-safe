@@ -10,8 +10,8 @@
 |---|---|---|---|
 | 기기는 서비스가 정해 둔 주소 하나로 직접 접속합니다. 사용자는 서버 주소를 넣지 않습니다 (AWS IoT Core의 계정별 기기 접속 주소) | 금고는 `wss://safe.hwaserbit.kr/mqtt` 하나로만 접속합니다. 금고에는 Wi-Fi만 넣고, 서버 주소나 브로커 계정은 넣지 않습니다 | `src/main.cpp`의 `MQTT_URI` | 조립한 금고에서 디스코드로 열기 (2026-11-28) |
 | 기기와 서버는 MQTT로 주고받고, 기기는 미리 넣어 둔 루트 인증서로 서버 인증서를 확인합니다 (AWS IoT Core의 MQTT over WebSocket, 서버 인증) | MQTT를 WSS(443번 포트) 위로 보내고, 펌웨어에 넣은 루트 인증서 세 개로 서버 인증서를 확인합니다 | `src/main.cpp`의 `CA_CERT_PEM`, `mqtt_cfg.cert_pem` | 조립한 금고의 접속 (2026-11-28) |
-| 기기가 갑자기 끊기면 브로커가 대신 "끊김"을 알리고, 마지막 상태를 보관해 둡니다 (MQTT의 LWT와 retain, AWS IoT Core도 지원) | 접속할 때 OFFLINE 메시지(LWT)를 브로커에 맡기고, 붙으면 ONLINE을 보관 메시지(retain)로 보냅니다. 리스너는 OFFLINE을 받으면 60초 동안 다시 붙는지 본 뒤에만 경고합니다 | `src/main.cpp`의 `mqtt_cfg.lwt_*`, `listener/uplink_listener.py` | 가짜 브로커로 끊김 상황 여섯 가지를 재현한 시험 (`scripts/listener_failover_test.py`) |
-| 기기마다 보내고 받을 수 있는 주제를 정책으로 제한합니다 (AWS IoT Core의 정책) | 브로커 계정마다 주제 권한(ACL)을 정했습니다. 금고는 자기 이벤트와 상태를 쓰고 명령은 읽기만 합니다. 서버는 그 반대입니다 | `rpi/mosquitto/acl`, `cloud/mosquitto/acl` | 서버 계정으로 쓴 가짜 이벤트와 금고 계정으로 쓴 가짜 명령이 두 브로커 모두에서 전달되지 않음 |
+| 기기가 갑자기 끊기면 브로커가 대신 "끊김"을 알리고, 마지막 상태를 보관해 둡니다 (MQTT의 LWT와 retain, AWS IoT Core도 지원) | 접속할 때 OFFLINE 메시지(LWT)를 브로커에 맡기고, 붙으면 ONLINE을 retain 메시지로 보냅니다. 리스너는 OFFLINE을 받으면 60초 동안 다시 붙는지 본 뒤에만 경고합니다 | `src/main.cpp`의 `mqtt_cfg.lwt_*`, `listener/uplink_listener.py` | 가짜 브로커로 끊김 상황 여섯 가지를 재현한 시험 (`scripts/listener_failover_test.py`) |
+| 기기마다 보내고 받을 수 있는 토픽을 정책으로 제한합니다 (AWS IoT Core의 정책) | 브로커 계정마다 토픽 권한(ACL)을 정했습니다. 금고는 자기 이벤트와 상태를 쓰고 명령은 읽기만 합니다. 서버는 그 반대입니다 | `rpi/mosquitto/acl`, `cloud/mosquitto/acl` | 서버 계정으로 쓴 가짜 이벤트와 금고 계정으로 쓴 가짜 명령이 두 브로커 모두에서 전달되지 않음 |
 | 첫 설정은 기기가 직접 띄운 Wi-Fi에 휴대폰으로 붙어서 합니다 (Espressif 통합 프로비저닝의 SoftAP 방식) | 저장된 Wi-Fi에 붙지 못하면 설정용 Wi-Fi(`Smart-Safe-<기기 번호 끝 6자리>-Setup`)와 웹 설정 화면을 엽니다 | `src/web_admin.cpp` | 설정 화면이 열린 동안에도 저장된 Wi-Fi에 다시 붙기 (2026-12-12). 설정 모드에서 휴대폰이 붙었을 때의 LCD 표시는 아직 보지 않았습니다 |
 
 ## 이 과제에서 따로 설계한 것
@@ -44,7 +44,7 @@
   - [Device communication protocols](https://docs.aws.amazon.com/iot/latest/developerguide/protocols.html): MQTT over WebSocket, 443번 포트
   - [Server authentication](https://docs.aws.amazon.com/iot/latest/developerguide/server-authentication.html): 루트 인증서로 서버 확인
   - [MQTT](https://docs.aws.amazon.com/iot/latest/developerguide/mqtt.html): LWT와 retain
-  - [Publish/Subscribe policy examples](https://docs.aws.amazon.com/iot/latest/developerguide/pub-sub-policy.html): 주제별 권한
+  - [Publish/Subscribe policy examples](https://docs.aws.amazon.com/iot/latest/developerguide/pub-sub-policy.html): 토픽별 권한
   - [X.509 client certificates](https://docs.aws.amazon.com/iot/latest/developerguide/x509-client-certs.html): 기기마다 다른 인증서 권장
   - [AWS IoT Jobs](https://docs.aws.amazon.com/iot/latest/developerguide/iot-jobs.html): 펌웨어 업데이트 같은 원격 작업
 - Espressif ESP-IDF v6.1.1
