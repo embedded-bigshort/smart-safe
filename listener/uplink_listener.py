@@ -247,7 +247,8 @@ class DeviceState:
         self.offline_epoch = None     # OFFLINE 을 받은 시각 (epoch — 카드 «연결 끊김 · N분 전»)
         self.alarm_at = None          # 강제 개방 경보가 난 시각 (epoch)
         self.alarm_lock = False       # 경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 디스코드로 풀기 전까지 키패드·지문·웹 열기를 안 받음 (펌웨어 alarmLock)
-        self.alarm_lock_off_at = None  # 경보 잠금이 풀린 시각 (epoch) — 이어 오는 «잠김 · 디스코드 강제 잠금» 카드에 «경보 해제» 를 붙이려고
+        self.alarm_lock_remote = False  # 그 잠금을 디스코드 «강제 잠금» 으로 건 것 (펌웨어 alarmLockByDiscord — 까닭에 REMOTE 가 들어감)
+        self.alarm_lock_at = None     # 디스코드 강제 잠금을 건 시각 (epoch) — 다시 켜져 알게 된 잠금은 모름
         self.last_fp = None           # 마지막 지문 일치 (지문 번호, 받은 시각 epoch) — 지문으로 연 사람 적기
         self.last_pin = None          # 마지막 비번 일치 (비번 칸, 받은 시각 epoch) — 비번으로 연 사람 적기 (0 = 로컬 관리자)
         self.last_temp = None         # 마지막 일회용 비밀번호 사용 (표식, 받은 시각 epoch) — 열림 카드에 발급한 사람 적기
@@ -620,12 +621,18 @@ def _control_args(d):
     """조작 카드에 쓸 (상태 제목, 상태 줄, 경보 중인지)."""
     state = d.state or "?"
     if state == "FORCED_ENTRY_ALARM":
+        # 경보 중 — 디스코드 «강제 잠금» 이 소리를 멈추고 디스코드로만 열리게 잠근다 (사용자 2026-12-15)
         return (STATE_TITLE[state],
-                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 강제 잠금으로 경보 멈춤\n{_conn_line(d)}", "alarm")
+    if state == "LOCKED" and d.alarm_lock and d.alarm_lock_remote:
+        # 디스코드 강제 잠금 — 디스코드 «원격 열기»(또는 강제 작동) 전까지 키패드·지문·웹으로 못 연다
+        #   (사용자 2026-12-15 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼»)
+        when = f"{dp.ts_short(d.alarm_lock_at)} " if d.alarm_lock_at else ""
+        return ("🔒 디스코드 잠금", f"{when}강제 잠금 · 원격 열기로만 열림\n{_conn_line(d)}", "discord")
     if state == "LOCKED" and d.alarm_lock:
-        # 경보 잠금 — 닫혀 잠겼지만 디스코드 «강제 잠금»(또는 원격 열기) 전까지 키패드·지문·웹으로 못 연다 (사용자 2026-12-01 «닫으면 소리만 멈춤»)
+        # 경보 잠금 — 닫혀 잠겼지만 디스코드 «원격 열기» 전까지 키패드·지문·웹으로 못 연다 (사용자 2026-12-01 «닫으면 소리만 멈춤»)
         return ("🔒 경보 잠금",
-                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 닫힘 · 강제 잠금 시 해제\n{_conn_line(d)}", True)
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 닫힘 · 원격 열기로만 열림\n{_conn_line(d)}", "alarm_lock")
     return STATE_TITLE.get(state, "❔ 상태 모름"), _conn_line(d), False
 
 
@@ -848,10 +855,14 @@ def _open_who(d, detail, now):
 
 
 def _lock_text(d, prev, detail, now):
-    """«잠김 · 문 닫힘» (+ «· 경보 해제»·«· 경보 잠금») — 잠김 카드 제목과 묶음 카드 줄이 같이 쓴다. _lock 안에서 부른다."""
-    just_off = d.alarm_lock_off_at is not None and now - d.alarm_lock_off_at < 15   # 방금 디스코드로 경보 잠금을 풂
-    return f"잠김 · {LOCK_METHOD.get(detail, '기타')}" + (" · 경보 해제" if prev == "FORCED_ENTRY_ALARM" or just_off
-                                                       else " · 경보 잠금" if d.alarm_lock else "")
+    """«잠김 · 문 닫힘» (+ «· 경보 멈춤»·«· 경보 잠금»·«· 디스코드 잠금») — 잠김 카드 제목과 묶음 카드 줄이 같이 쓴다. _lock 안에서 부른다.
+    경보 뒤에 잠기면 소리만 멈추고 잠금은 남는다 — 푸는 것은 디스코드 원격 열기뿐이라 잠김 카드에는 «해제» 가 오지 않는다."""
+    head = f"잠김 · {LOCK_METHOD.get(detail, '기타')}"
+    if prev == "FORCED_ENTRY_ALARM":
+        return head + " · 경보 멈춤"
+    if not d.alarm_lock or detail == "REMOTE_FORCE_SEAL":   # 디스코드 강제 잠금은 제목에 이미 들어 있다
+        return head
+    return head + (" · 디스코드 잠금" if d.alarm_lock_remote else " · 경보 잠금")
 
 
 # ---------------------------------------------------------------------------
@@ -1193,7 +1204,7 @@ def _flow_fp_card(kind, slot, why, now, control):
         detail = f"{slot}번 · {dp.ts_short(now)}" + ("" if owner else " · 사용자 관리에서 사람에게 묶어 주세요")
         color = dp.BLUE
     else:
-        reason = "꺼진 열쇠" if why == "OFF" else "계정에 안 묶임"
+        reason = "사용 중지된 사람" if why == "OFF" else "계정에 안 묶임"
         title = "🚫 지문 거부"
         detail = f"{who} · {reason} · {dp.ts_short(now)}"
         color = dp.GRAY
@@ -1258,19 +1269,19 @@ def _role_watch_once(people):
         now = time.time()
         if grade is None and r.get("state") == "active":
             new.update(state="off", off_why="ROLE_LOST", off_at=int(now))
-            _publish_user(uid, new, "자격 없어짐(역할 빠짐·서버 나감) — 열쇠 끔" + (" (서버 나감 404)" if st == 404 else ""))
+            _publish_user(uid, new, "자격 없어짐(역할 빠짐·서버 나감) — 지문·비번 끔" + (" (서버 나감 404)" if st == 404 else ""))
             with _lock:
                 control = _control_args(_dev(DEFAULT_TARGET_DSN))
-            PANEL.post_gone(f"⚠️ «{DISCORD_USER_ROLE_NAME}» 역할이 빠져 {who} 님의 열쇠를 껐어요. 지울지 정해 주세요.",
-                            f"⚠️ 열쇠 꺼짐 · {who}", f"지문 {slots or '-'}번 · 비번 {new.get('pw') or '-'}번 · {dp.ts_short(now)}",
+            PANEL.post_gone(f"⚠️ {DISCORD_USER_ROLE_NAME} 역할이 빠져서 {who} 님의 지문과 비밀번호를 껐어요. 지울지 정해 주세요.",
+                            f"⚠️ 사용 중지 · {who}", f"지문 {slots or '-'}번 · 비번 {new.get('pw') or '-'}번 · {dp.ts_short(now)}",
                             uid, _resolve_ping("warn"))
             PANEL.show_control(*control)
         elif grade and r.get("state") == "off" and r.get("off_why") == "ROLE_LOST":
             new.update(state="active", off_why=None, off_at=None, grade=grade, off_kept_by=None)
-            _publish_user(uid, new, f"자격 돌아옴 — 열쇠 다시 켬 (등급 {grade})")
+            _publish_user(uid, new, f"자격 돌아옴 — 지문·비번 다시 켬 (등급 {grade})")
             with _lock:
                 control = _control_args(_dev(DEFAULT_TARGET_DSN))
-            PANEL.post_record(f"▶ 열쇠 다시 켬 · {who}", f"역할이 돌아왔어요 · {dp.ts_short(now)}", dp.GREEN)
+            PANEL.post_record(f"▶ 사용 재개 · {who}", f"역할이 돌아왔어요 · {dp.ts_short(now)}", dp.GREEN)
             PANEL.show_control(*control)
         elif grade and grade != r.get("grade") and r.get("state") == "active":
             new["grade"] = grade
@@ -1569,14 +1580,20 @@ def on_event(broker, payload, raw, retained):
         if state == "ALARM_LOCK":
             # 경보 잠금 켬·풂 — 펌웨어 alarmLockSet · detail «ON:<까닭>»(ILLEGAL_OPEN_ATTEMPT·RESTORED·SYNC 등) · «OFF:<까닭>»(REMOTE_…)
             on = str(detail).startswith("ON")
-            was = d.alarm_lock
+            remote = on and "REMOTE" in str(detail)   # ON:REMOTE_FORCE_SEAL · ON:REMOTE_RESTORED · ON:REMOTE_SYNC = 디스코드 강제 잠금
+            was = d.alarm_lock and d.alarm_lock_remote == remote
             d.alarm_lock = on
-            if not on:
-                d.alarm_lock_off_at = time.time()
+            d.alarm_lock_remote = remote
+            if str(detail) == "ON:REMOTE_FORCE_SEAL" and not retained:
+                d.alarm_lock_at = time.time()
+            elif not remote:
+                d.alarm_lock_at = None
             record("WARN" if on else "INFO", device, "경보 잠금 " + ("켬" if on else "풂"), event=state, detail=detail,
                    broker=broker, retained=retained)
             # 다시 켜진 금고·다시 켜진 리스너 — 잠김인 채로 경보 잠금을 알게 됐으면 조작 카드를 그 자리에서 고친다
-            if on and not was and d.state == "LOCKED" and not retained and broker == LOCAL_BROKER_NAME and PANEL is not None:
+            #   (디스코드 강제 잠금은 바로 뒤에 «잠김» 사건이 와서 그쪽이 고친다 — 여기서 또 고치지 않는다)
+            if (on and not was and d.state == "LOCKED" and str(detail) != "ON:REMOTE_FORCE_SEAL" and not retained
+                    and broker == LOCAL_BROKER_NAME and PANEL is not None):
                 PANEL.submit("경보 잠금 조작 카드", PANEL.refresh_control, *_control_args(d))
             return
         if str(state).startswith("PIN_TEMP_"):
@@ -1639,6 +1656,7 @@ def on_event(broker, payload, raw, retained):
             return
         if state == "FORCED_ENTRY_ALARM":
             d.alarm_lock = True   # 펌웨어도 경보와 함께 경보 잠금을 건다 (ALARM_LOCK ON 이 늦거나 빠져도 카드가 맞게)
+            d.alarm_lock_remote = False
             if prev == "FORCED_ENTRY_ALARM":
                 record("INFO", device, "강제 개방 경보 상태 지속", state=state, **common)
             elif detail == "ALARM_NOT_CLOSED":

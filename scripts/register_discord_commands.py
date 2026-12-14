@@ -28,7 +28,7 @@ _BASE = {"type": 1, "contexts": [0], "integration_types": [0]}
 COMMANDS = [
     dict(_BASE, name="금고", description="조작 카드를 채널 맨 아래에 다시 띄우기"),
     dict(_BASE, name="열기", description="원격 열기 · 15초 후 자동 잠금"),
-    dict(_BASE, name="잠금", description="강제 잠금 · 즉시 잠금"),
+    dict(_BASE, name="잠금", description="강제 잠금 · 디스코드로만 열리게 잠금"),
     dict(_BASE, name="상태", description="금고 상태 확인 · 나에게만 보임"),
     # default_member_permissions "8" = 디스코드 관리자 권한이 있는 사람에게만 보인다 (서버도 다시 확인한다)
     dict(_BASE, name="권한", description="금고 사용자 관리 · 역할·지문 등록 (관리자만)", default_member_permissions="8",

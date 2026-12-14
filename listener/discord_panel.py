@@ -87,17 +87,20 @@ PAD = "\u2800"
 HEAD = "-# 🔐 Smart Safe · 금고 1호" + PAD * 18
 CONTROL_PAD = 13   # 조작 카드 머리글(아이콘 옆 글씨)은 글씨 크기가 달라 따로 맞춘다 — 실측 14자 309px·6자 236px, 13자+공백 하나 ≈ 304px
 def control_card(status_title, status_line, icon_url="", alarm=False):
-    """맨 아래 조작 카드 — 줄마다 설명 + 오른쪽 버튼(글자 두 자로 폭을 맞춤)."""
+    """맨 아래 조작 카드 — 줄마다 설명 + 오른쪽 버튼(글자 두 자로 폭을 맞춤).
+    alarm = 잠금 종류 — False(보통) · "alarm"(경보 중) · "alarm_lock"(경보 뒤 닫힘) · "discord"(디스코드 강제 잠금).
+    강제 잠금은 잠그고 디스코드로만 열리게 건다 — 원격 열기를 하면 풀린다 (사용자 2026-12-15)."""
     head = "### 🔐 Smart Safe\n금고 1호 " + PAD * CONTROL_PAD
     rows = [section(head, {"type": 11, "media": {"url": icon_url}}) if icon_url else text(head), sep(),
             text(f"## {status_title}\n{status_line}"), sep(),
-            section("**🔓 원격 열기**\n-# 15초 후 자동 잠금", button("열기", 1, "safe:unlock")),
-            section("**🔒 강제 잠금**\n-# " + ("즉시 잠금 · 경보 해제" if alarm else "즉시 잠금"),
+            section("**🔓 원격 열기**\n-# 15초 후 자동 잠금" + (" · 디스코드 잠금 풀림" if alarm in ("alarm_lock", "discord") else ""),
+                    button("열기", 1, "safe:unlock")),
+            section("**🔒 강제 잠금**\n-# " + ("경보 멈춤 · 디스코드로만 열림" if alarm == "alarm" else "디스코드로만 열리게 잠금"),
                     button("잠금", 4, "safe:seal")),
             section(f"**🔑 {TEMP_PIN_NAME}**\n-# 10분·30분·1시간 · 나에게만 보임", button("발급", 2, "safe:pin")),
             section("**🔄 상태 확인**\n-# 금고 상태 새로고침", button("확인", 2, "safe:status")),
             section("**🔔 알림 설정**\n-# 나에게만 보임", button("설정", 2, "safe:settings"))]
-    return [container(CARD_CONTROL, RED if alarm else GRAY, rows)]
+    return [container(CARD_CONTROL, RED if alarm in ("alarm", "alarm_lock") else YELLOW if alarm == "discord" else GRAY, rows)]
 
 
 def record_card(title, detail, color, mention_line=""):
@@ -122,7 +125,7 @@ def alert_card(first_line, title, detail, color):
 
 
 def gone_card(first_line, title, detail, uid):
-    """역할이 빠져 열쇠를 끈 사람 — 관리자가 «지우기 / 끈 채로 두기» 를 고른다 (서버가 버튼을 받아 기록으로 굳힌다)."""
+    """역할이 빠져 지문·비번을 끈 사람 — 관리자가 «지우기 / 끈 채로 두기» 를 고른다 (서버가 버튼을 받아 기록으로 굳힌다)."""
     return [container(CARD_ALERT, YELLOW, [
         text(first_line), sep(), text(f"{HEAD}\n**{title}**\n{detail}"),
         {"type": 1, "components": [button("지우기", 4, "safe:gone:del:" + str(uid)),
@@ -345,5 +348,5 @@ class Panel:
     def post_gone(self, first_line, title, detail, uid, ping_ids=()):
         line = f"{mentions(ping_ids)}\n{first_line}" if (ping_ids and not self.silent) else first_line
         mid = self.post(gone_card(line, title, detail, uid), ping_ids, first_line)
-        self.log("INFO", "디스코드 열쇠 꺼짐 카드 붙임", title=title, message_id=mid, user_id=uid,
+        self.log("INFO", "디스코드 사용 중지 카드 붙임", title=title, message_id=mid, user_id=uid,
                  pinged=len(ping_ids) if not self.silent else 0, silent=self.silent)

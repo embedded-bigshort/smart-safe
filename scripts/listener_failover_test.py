@@ -376,30 +376,45 @@ def t10():
 
 
 def t11():
-    """경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 조작 카드는 «경보 잠금» · 디스코드 강제 잠금으로 풀림 · 다시 붙을 때 알려 주면 그 자리에서 고침 (2026-12-01)."""
+    """경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 조작 카드는 «경보 잠금» (2026-12-01) · 디스코드 «강제 잠금» 은 디스코드로만 열리게 건다 ·
+    원격 열기로 풀림 · 다시 붙을 때 알려 주면 그 자리에서 고침 (2026-12-15 사용자 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼»)."""
     bus, peer = world()
     rp = bus.nodes["sspi"]
     bus.safe_event("sspi", "ALARM_LOCK", "ON:ILLEGAL_OPEN_ATTEMPT")         # 펌웨어 alarmLockSet — 경보보다 먼저 온다
     bus.safe_event("sspi", "FORCED_ENTRY_ALARM", "ILLEGAL_OPEN_ATTEMPT")
     run(bus, 2)
+    alarm_kind = rp._control_args(rp._dev(DSN))[2]
     bus.safe_event("sspi", "CLOSING", "SWITCH_PRESSED")
     run(bus, 3)
     bus.safe_event("sspi", "LOCKED", "CLOSED_CONFIRMED")                   # 닫혀 잠김 — 소리는 멈췄지만 경보 잠금은 남음
     run(bus, 2)
     d = rp._dev(DSN)
-    lock_title = rp._control_args(d)[0]
-    lock_red = rp._control_args(d)[2]
-    bus.safe_event("sspi", "ALARM_LOCK", "OFF:REMOTE_FORCE_SEAL")          # 디스코드 «강제 잠금»
+    closed_title = (rp.PANEL.last("잠김") or ("",))[0]
+    lock_title, _, lock_kind = rp._control_args(d)
+    bus.safe_event("sspi", "ALARM_LOCK", "ON:REMOTE_FORCE_SEAL")           # 디스코드 «강제 잠금» — 잠금은 그대로, 종류만 디스코드로
     bus.safe_event("sspi", "LOCKED", "REMOTE_FORCE_SEAL")
     run(bus, 2)
-    after_title = rp._control_args(d)[0]
-    bus.safe_event("sspi", "ALARM_LOCK", "ON:SYNC")                        # (흉내) 잠김인 채로 다시 붙으며 경보 잠금을 알림
+    seal_title = (rp.PANEL.last("잠김") or ("",))[0]
+    sealed_title, _, sealed_kind = rp._control_args(d)
+    bus.safe_event("sspi", "ALARM_LOCK", "OFF:REMOTE_VERIFIED_UNLOCK")     # 디스코드 «원격 열기» — 여기서만 풀린다
+    bus.safe_event("sspi", "OPENING_WINDOW", "REMOTE_VERIFIED_UNLOCK")
     run(bus, 2)
+    bus.safe_event("sspi", "LOCKED", "TIMEOUT_EXPIRED_AUTO_LOCK")
+    run(bus, 2)
+    after_title, _, after_kind = rp._control_args(d)
+    bus.safe_event("sspi", "ALARM_LOCK", "ON:REMOTE_SYNC")                 # (흉내) 잠김인 채로 다시 붙으며 디스코드 잠금을 알림
+    run(bus, 2)
+    synced_title = rp._control_args(d)[0]
     nodes = bus.nodes.values()
-    return [("닫혀 잠긴 뒤 조작 카드 «경보 잠금»", int(lock_title == "🔒 경보 잠금" and lock_red), 1),
-            ("강제 잠금 뒤 조작 카드 «잠김»", int(after_title == "🔒 잠김"), 1),
-            ("잠김 카드 (닫힘 · 강제 잠금)", sum(m.PANEL.count("잠김") for m in nodes), 2),
-            ("다시 붙을 때 조작 카드 고침", sum(m.PANEL.count("경보 잠금 조작 카드") for m in nodes), 1)]
+    return [("경보 중 조작 카드 «경보 중»", int(alarm_kind == "alarm"), 1),
+            ("닫혀 잠긴 카드 «문 닫힘 · 경보 잠금»", int(closed_title.endswith("문 닫힘 · 경보 잠금")), 1),
+            ("닫혀 잠긴 뒤 조작 카드 «경보 잠금»", int(lock_title == "🔒 경보 잠금" and lock_kind == "alarm_lock"), 1),
+            ("강제 잠금 카드 «잠김 · 디스코드 강제 잠금»", int(seal_title == "🔒 잠김 · 디스코드 강제 잠금"), 1),
+            ("강제 잠금 뒤 조작 카드 «디스코드 잠금»", int(sealed_title == "🔒 디스코드 잠금" and sealed_kind == "discord"), 1),
+            ("원격 열기 뒤 조작 카드 «잠김»", int(after_title == "🔒 잠김" and after_kind is False), 1),
+            ("잠김 카드 (닫힘 · 강제 잠금 · 자동 잠금)", sum(m.PANEL.count("잠김") for m in nodes), 3),
+            ("다시 붙을 때 조작 카드 고침", sum(m.PANEL.count("경보 잠금 조작 카드") for m in nodes), 1),
+            ("다시 붙은 뒤 조작 카드 «디스코드 잠금»", int(synced_title == "🔒 디스코드 잠금"), 1)]
 
 
 def t12():

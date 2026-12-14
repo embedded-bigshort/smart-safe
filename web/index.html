@@ -138,7 +138,7 @@ body.hasdraft{padding-bottom:84px}
       <button class="btn pri wide" id="bLogin" style="margin-top:14px">로그인</button>
       <div class="msg" id="lgMsg"></div>
     </form>
-    <p class="foot">🔒 비밀번호와 코드는 금고로 보내지 않아요. 브라우저와 금고가 그 자리에서 맞춘 열쇠로 확인값만 주고받아요. 틀린 횟수는 키패드와 같이 세요.</p>
+    <p class="foot">🔒 비밀번호와 코드는 금고로 보내지 않아요. 브라우저와 금고가 그 자리에서 만든 일회용 키로 확인값만 주고받아요. 틀린 횟수는 키패드와 같이 세요.</p>
   </div>
 </section>
 
@@ -495,14 +495,14 @@ function loginErr(j){
   else if(j.err=='locked')msg('#lgMsg','wa','여러 번 틀려서 막혔어요. '+mmss(j.wait)+' 뒤에 다시 해 주세요.');
   else if(j.err=='sealed')msg('#lgMsg','bad','30번 틀려 비밀번호 입력이 봉인됐어요. 디스코드에서 원격으로 열면 풀려요.');
   else if(j.err=='factory')msg('#lgMsg','wa','관리자 비밀번호가 아직 출고값(0000)이라 웹 로그인을 받지 않아요. 금고 키패드에서 * 를 2초 눌러 먼저 바꿔 주세요.');
-  else if(j.err=='hs')msg('#lgMsg','in','열쇠를 맞춘 지 오래돼서 다시 맞춰야 해요. 한 번 더 눌러 주세요.');
+  else if(j.err=='hs')msg('#lgMsg','in','보안 키를 만든 지 오래돼서 다시 만들어야 해요. 한 번 더 눌러 주세요.');
   else if(j.err=='conf')msg('#lgMsg','bad','금고의 답이 맞지 않아요. 같은 Wi-Fi 의 다른 기기가 끼어들었을 수 있어요. 디스코드에 로그인 알림이 왔는지 봐 주세요.');
   else if(j.err=='slow')msg('#lgMsg','in','너무 빨리 눌렀어요. 잠시 뒤 다시 해 주세요.');
   else msg('#lgMsg','in','금고가 바빠서 확인하지 못했어요. 잠시 뒤 다시 해 주세요.')}
 function submitLogin(){var p=$('#pin').value,c=S.first?'':$('#code').value.replace(/\D/g,'');   // 처음 설정은 코드 없이 비번만
   if(!/^\d{4,8}$/.test(p)){step(1);msg('#lgMsg','bad','비밀번호는 숫자 4~8자리예요.');return Promise.resolve()}
   if(!S.first&&!/^\d{6}$/.test(c)){step(2);msg('#lgMsg','bad','인증 코드 6자리를 넣어 주세요.');return Promise.resolve()}
-  $('#bLogin').disabled=true;msg('#lgMsg','in','금고와 열쇠를 맞추는 중이에요…');
+  $('#bLogin').disabled=true;msg('#lgMsg','in','금고와 보안 키를 만드는 중이에요…');
   return login(p,c).then(function(j){$('#bLogin').disabled=false;$('#pin').value='';$('#code').value='';
     if(j._code==200){unmsg('#lgMsg');step(1);enterMain();return}
     step(1);loginErr(j)})}
@@ -536,7 +536,7 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
   if(s._code==401){endSess('세션이 끝났어요 (10분 안 쓰거나 로그인 유지 시간이 지나면 끝나요). 새 코드로 다시 로그인해 주세요.');return}
   if(s._code!=200)return;
   S.st=s;var d=ST[s.state]||['—','in',''],box=$('#stBox').parentNode;
-  if(s.alock&&s.state=='LOCKED')d=['경보 잠금','ba','강제 개방 뒤 닫혔어요. 디스코드에서 «강제 잠금» 을 눌러 풀기 전에는 키패드·지문·웹으로 열 수 없어요.'];   // 경보 잠금
+  if(s.alock&&s.state=='LOCKED')d=s.alock==2?['디스코드 잠금','ba','디스코드에서 강제 잠금을 걸었어요. 디스코드의 원격 열기로만 열 수 있어요.']:['경보 잠금','ba','강제 개방 뒤 닫혔어요. 디스코드의 원격 열기로만 열 수 있어요.'];   // 경보 잠금 1 · 디스코드 강제 잠금 2
   box.className='card st-'+d[1];$('#stName').textContent=d[0];$('#stPill').textContent=s.state;$('#stDesc').textContent=d[2];
   var lim=s.state=='OPENING_WINDOW'&&s.tWin?s.tWin/1000:s.state=='SOLENOID_ACTIVE'&&s.tSol?s.tSol/1000:d[3];   // 열고 닫는 시간은 금고의 지금 값
   var arc=402;if(lim){var left=Math.max(0,lim-s.stateSec);arc=402*(1-left/lim);$('#stTime').textContent=Math.ceil(left)+'초 남음'}else $('#stTime').textContent='';
@@ -559,7 +559,7 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
 setInterval(refresh,2000);
 
 function cmd(c,ok){api('/api/cmd',{c:c}).then(function(j){
-  if(j._code==200){msg('#ctlMsg','ok',ok);refresh()}else if(j.err=='state')msg('#ctlMsg','wa','지금 상태에서는 받지 않아요.');else if(j.err=='scope')msg('#ctlMsg','wa','«열기 포함» 코드로 로그인해야 열 수 있어요.');else if(j.err=='alarm')msg('#ctlMsg','wa','경보 잠금 중이라 열 수 없어요. 디스코드에서 «강제 잠금» 을 눌러 먼저 풀어 주세요.');else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');else msg('#ctlMsg','in','금고가 답하지 않았어요.')})}
+  if(j._code==200){msg('#ctlMsg','ok',ok);refresh()}else if(j.err=='state')msg('#ctlMsg','wa','지금 상태에서는 받지 않아요.');else if(j.err=='scope')msg('#ctlMsg','wa','«열기 포함» 코드로 로그인해야 열 수 있어요.');else if(j.err=='alarm')msg('#ctlMsg','wa','지금은 디스코드의 원격 열기로만 열 수 있어요.');else if(j._code==401)endSess('세션이 끝났어요. 다시 로그인해 주세요.');else msg('#ctlMsg','in','금고가 답하지 않았어요.')})}
 $('#bOpen').onclick=function(){confirmBox('금고를 열까요?',secTxt(S.st&&S.st.tWin||15000)+' 동안 열 수 있는 시간이 시작돼요. 그 안에 아무도 당기지 않으면 다시 잠겨요. 디스코드에도 «웹에서 열림» 이 남아요.',function(){cmd('UNLOCK','열 수 있는 시간이 시작됐어요.')})};
 $('#bSeal').onclick=function(){confirmBox('강제로 잠글까요?','열려 있어도 상태를 «잠김» 으로 돌려요. 뚜껑이 열려 있으면 닫힌 것으로 보지 않으니 뚜껑부터 닫아 주세요.',function(){cmd('SEAL','잠갔어요.')})};
 /* 기기 설정 — 열고 닫는 시간 (금고가 잠김일 때만 저장 · 다음에 열 때부터 · 범위는 금고가 알려 준다) */

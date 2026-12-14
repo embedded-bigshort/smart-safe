@@ -533,7 +533,7 @@ static void handleStatus() {
     d["sessLeft"] = (sess.limit - (millis() - sess.start)) / 1000;
     d["sessMin"] = sess.limit / 60000;
     d["sessDef"] = sessDefMin;
-    d["alock"] = alarmLock;   // 경보 잠금 — 열기 단추를 막고 까닭을 보인다
+    d["alock"] = alarmLock ? (alarmLockByDiscord ? 2 : 1) : 0;   // 경보 잠금 1 · 디스코드 강제 잠금 2 — 열기 단추를 막고 까닭을 보인다
     d["tWin"] = tWindowMs;   // 열고 닫는 시간 — 화면의 «남은 초» 고리·열기 확인 문구가 이 값을 쓴다
     d["tSol"] = tSolMs;
     sendJson(200, d);

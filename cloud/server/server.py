@@ -866,7 +866,7 @@ def handle_discord_interaction(raw_bytes, headers):
 
     if action is None:
         log(f"[인터랙션 거부] 정해 둔 명령이 아님 {key} user_id={user_id}")
-        return 200, {"type": R_MESSAGE, "data": _eph("정해 둔 명령이 아니라서 처리하지 않았어요.")}
+        return 200, {"type": R_MESSAGE, "data": _eph("모르는 명령이라 실행하지 않았어요.")}
     if action == "LINK":                 # 아직 연결 전 — 허용 채널·역할을 보기 전에 처리한다
         return _link_interaction(inter, data, member, user_id, who, channel_id, app_id, token)
     if channel_id not in DISCORD_ALLOWED_CHANNEL_IDS and not LINKS.for_channel(channel_id):
@@ -878,7 +878,7 @@ def handle_discord_interaction(raw_bytes, headers):
         log(f"[인터랙션 거부] 관리자 권한·«{DISCORD_USER_ROLE_NAME}» 역할 없음 user_id={user_id} 이름={who} 명령={key} "
             f"역할={member.get('roles')} channel_id={channel_id}")
         return 200, {"type": R_MESSAGE, "data": _eph(
-            f"이 금고를 다룰 권한이 없어요. «{DISCORD_USER_ROLE_NAME}» 역할이 필요해요 — 서버 관리자에게 부탁해 주세요.")}
+            f"이 금고를 다룰 권한이 없어요. **{DISCORD_USER_ROLE_NAME}** 역할이 필요하니 서버 관리자에게 부탁해 주세요.")}
     with _discord_lock:
         known = user_id in _prefs_cache
     if not known:
@@ -1554,20 +1554,20 @@ def users_view(note="", ephemeral=True):
             inv_text += f" · **금고에 없는 슬롯** {_slot_list(missing)}번"
         inv_text += f"\n-# 금고가 알린 슬롯 목록 · <t:{int(inv.get('at') or 0)}:R> · 용량 {inv.get('cap')}"
     else:
-        inv_text = "-# 금고 지문 슬롯 목록을 아직 못 받았어요 — 금고가 켜지거나 다시 붙으면 채워져요."
+        inv_text = "-# 금고에서 지문 목록을 아직 못 받았어요. 금고가 켜지거나 다시 연결되면 채워져요."
     if pinv:
         pw_bound = {int(r.get("pw")) for r in recs if r.get("pw")}
         pw_free = sorted(set(pinv.get("ids") or []) - pw_bound)
         inv_text += ("\n**주인 없는 비번** " + (f"{_slot_list(pw_free)}번" if pw_free else "없음")
                      + f"\n-# 금고가 알린 비번 칸 · <t:{int(pinv.get('at') or 0)}:R> · 0번(로컬 관리자)은 묶지 않아요")
     else:
-        inv_text += "\n-# 금고 비번 칸 목록을 아직 못 받았어요 — 금고가 켜지거나 다시 붙으면 채워져요."
+        inv_text += "\n-# 금고에서 비번 목록을 아직 못 받았어요. 금고가 켜지거나 다시 연결되면 채워져요."
     children = [_ui_text("### 👥 사용자 관리\n-# 관리자만 · 나에게만 보임")]
     if note:
         children.append(_ui_text(note))
     children += [_UI_SEP, _ui_text(body), _UI_SEP, _ui_text(inv_text),
                  {"type": 1, "components": [{"type": 5, "custom_id": "safe:users:pick", "min_values": 1,
-                                             "max_values": 1, "placeholder": "사람 고르기 — 역할·지문 등록"}]}]
+                                             "max_values": 1, "placeholder": "사람 고르기 (역할 주기·지문 등록)"}]}]
     return _ui_box(children, ephemeral=ephemeral)
 
 
@@ -1581,14 +1581,14 @@ def person_view(uid, info, note="", ephemeral=True):
         pw_ids = set(_pininv.get("ids") or [])
         pw_bound = {int(r.get("pw")) for r in _users.values() if r.get("pw")}
     grade = info.get("grade")
-    grade_text = GRADE_KO[grade] if grade else f"자격 없음 — «{DISCORD_USER_ROLE_NAME}» 역할이 필요해요"
+    grade_text = GRADE_KO[grade] if grade else f"자격 없음 · {DISCORD_USER_ROLE_NAME} 역할 필요"
     keys = sorted(rec.get("fp") or [], key=lambda k: int(k.get("slot") or 0))
     lines = [f"• 지문 {k.get('slot')}번 · {str(k.get('at') or '')[5:10]} · "
              f"{'묶음' if k.get('how') == 'bind' else '등록'} {_md(k.get('by_name') or '?')}" for k in keys] or ["• 지문 없음"]
     lines.append(f"• 비번 {rec.get('pw')}번 · {str(rec.get('pw_at') or '')[5:10]} · 묶음 {_md(rec.get('pw_by_name') or '?')}"
                  if rec.get("pw") else "• 비번 없음")
     if rec.get("state") == "off":
-        lines.append("⏸ 열쇠 꺼짐" + (" — 역할이 빠져서" if rec.get("off_why") == "ROLE_LOST" else ""))
+        lines.append("⏸ 사용 중지" + (" · 역할이 빠짐" if rec.get("off_why") == "ROLE_LOST" else ""))
     p = _live_pending(rec)
     if p:
         lines.append(f"⏳ {p.get('slot')}번 등록 대기 · <t:{int(float(p.get('at')) + FP_ENROLL_PENDING_SEC)}:R> 취소")
@@ -1620,12 +1620,12 @@ def role_rm_view(uid, info, ephemeral=True):
         rec = dict(_users.get(uid) or {})
     slots = sorted(int(k.get("slot") or 0) for k in rec.get("fp") or [])
     pw = rec.get("pw")
-    head = f"### ⚠️ {_md(info.get('name'))} 님의 «{DISCORD_USER_ROLE_NAME}» 역할을 뺄까요?"
+    head = f"### ⚠️ {_md(info.get('name'))} 님의 **{DISCORD_USER_ROLE_NAME}** 역할을 뺄까요?"
     if info.get("admin"):
-        body, label = "관리자 권한이 있어 역할을 빼도 열쇠는 그대로예요.", "역할 빼기"
+        body, label = "관리자 권한이 있어서 역할을 빼도 지문과 비밀번호는 그대로 쓸 수 있어요.", "역할 빼기"
     elif slots or pw:
         keys = " · ".join(([f"지문 {_slot_list(slots)}번"] if slots else []) + ([f"비번 {pw}번 묶음"] if pw else []))
-        body = (f"빼면 이 사람의 **{keys}과 사용자 정보가 지워져요.** 되돌릴 수 없어요 — "
+        body = (f"빼면 이 사람의 **{keys}과 사용자 정보가 지워져요.** 되돌릴 수 없어서 "
                 f"다시 쓰려면 지문을 새로 등록해야 해요."
                 + (f" 비번 {pw}번 자체는 금고에 남으니 금고 관리자 메뉴 4 로 지워 주세요." if pw else ""))
         label = "역할 빼고 지우기"
@@ -1651,16 +1651,16 @@ def _role_change(gid, uid, method, admin):
     with _discord_lock:
         ids = sorted(_role_ids.get(gid, set()))
     if not ids:
-        return False, f"❌ «{DISCORD_USER_ROLE_NAME}» 역할이 서버에 없어요 — 서버 설정 → 역할에서 만들어 주세요."
+        return False, f"❌ **{DISCORD_USER_ROLE_NAME}** 역할이 서버에 없어요. 서버 설정의 역할 메뉴에서 만들어 주세요."
     st, body = _discord_req(method, f"/guilds/{gid}/members/{uid}/roles/{ids[0]}",
-                            reason=f"스마트 금고 사용자 관리 — {admin['name']}")
+                            reason=f"스마트 금고 사용자 관리 · {admin['name']}")
     log(f"[사용자 관리] 역할 {'주기' if method == 'PUT' else '빼기'} user_id={uid} 관리자={admin['id']} 디스코드={st}"
         + ("" if st == 204 else f" 이유={body}"))
     if st == 204:
         return True, ""
     if st == 403:
-        return False, ("❌ 봇에 «역할 관리» 권한이 없어요 — 서버 설정 → 역할 → Smart Safe 에서 «역할 관리» 를 켜 주세요 "
-                       f"(봇 역할이 «{DISCORD_USER_ROLE_NAME}» 보다 위에 있어야 해요).")
+        return False, ("❌ 봇에 **역할 관리** 권한이 없어요. 서버 설정 > 역할 > Smart Safe 에서 **역할 관리**를 켜 주세요. "
+                       f"봇 역할이 **{DISCORD_USER_ROLE_NAME}** 역할보다 위에 있어야 해요.")
     return False, f"❌ 역할을 바꾸지 못했어요 (디스코드 {st})."
 
 
@@ -1676,7 +1676,7 @@ def _delete_keys(uid, slots, why):
 def _do_role_add(app_id, token, gid, uid, admin):
     ok, note = _role_change(gid, uid, "PUT", admin)
     info = _member_info(gid, uid) or {"name": uid, "handle": uid, "grade": None, "admin": False, "has_role": False}
-    _patch(app_id, token, person_view(uid, info, note=note or "✅ 역할을 줬어요 — 이제 지문을 등록할 수 있어요.",
+    _patch(app_id, token, person_view(uid, info, note=note or "✅ 역할을 줬어요. 이제 지문을 등록할 수 있어요.",
                                       ephemeral=False), "역할 주기")
 
 
@@ -1698,7 +1698,7 @@ def _do_role_rm(app_id, token, gid, uid, admin):
     if info and info.get("admin"):
         if rec:
             write_user(uid, dict(rec, grade="A"), "역할 뺌 — 관리자 권한이 있어 열쇠는 그대로")
-        note = "✅ 역할을 뺐어요 — 관리자 권한이 있어 열쇠는 그대로예요."
+        note = "✅ 역할을 뺐어요. 관리자 권한이 있어서 지문과 비밀번호는 그대로예요."
     elif rec:
         _delete_keys(uid, slots, f"역할 뺌 — 지문·사용자 정보 지움 (관리자 {admin['id']})")
         keys = " · ".join(([f"지문 {_slot_list(slots)}번"] if slots else []) + ([f"비번 {rec['pw']}번 묶음"] if rec.get("pw") else []))
@@ -1706,7 +1706,7 @@ def _do_role_rm(app_id, token, gid, uid, admin):
                 + (f" 비번 {rec['pw']}번은 금고 관리자 메뉴 4 로 지워 주세요." if rec.get("pw") else "")
                 if keys else f"✅ {_md(rec.get('name'))} 님의 역할을 뺐어요.")
     else:
-        note = "✅ 역할을 뺐어요 — 묶인 지문이 없었어요."
+        note = "✅ 역할을 뺐어요. 묶인 지문은 없었어요."
     _patch(app_id, token, users_view(note=note, ephemeral=False), "역할 빼기")
 
 
@@ -1721,7 +1721,7 @@ def _do_role_ask(app_id, token, gid, uid):
 def _do_bind(app_id, token, gid, uid, slot, admin):
     info = _member_info(gid, uid)
     if not info or not info.get("grade"):
-        _patch(app_id, token, users_view(note=f"❌ 묶을 수 없어요 — «{DISCORD_USER_ROLE_NAME}» 역할이 먼저 필요해요.",
+        _patch(app_id, token, users_view(note=f"❌ 묶을 수 없어요. **{DISCORD_USER_ROLE_NAME}** 역할부터 주세요.",
                                          ephemeral=False), "지문 묶기")
         return
     with _users_lock:
@@ -1738,7 +1738,7 @@ def _do_bind(app_id, token, gid, uid, slot, admin):
     rec["fp"] = list(rec.get("fp") or []) + [{"slot": slot, "at": now_iso(), "by": admin["id"],
                                                "by_name": admin["name"], "how": "bind"}]
     write_user(uid, rec, f"주인 없는 지문 {slot}번 묶음 (관리자 {admin['id']})")
-    _patch(app_id, token, person_view(uid, info, note=f"🔗 {slot}번 지문을 {_md(info['name'])} 님에게 묶었어요 — 금고 표에 곧 반영돼요.",
+    _patch(app_id, token, person_view(uid, info, note=f"🔗 {slot}번 지문을 {_md(info['name'])} 님에게 묶었어요. 금고에도 곧 반영돼요.",
                                       ephemeral=False), "지문 묶기")
 
 
@@ -1746,7 +1746,7 @@ def _do_pw_bind(app_id, token, gid, uid, slot, admin):
     """주인 없는 비번 칸을 이 사람에게 묶는다 — 금고는 그대로(칸 번호만 안다), 원장 pw 만 적는다."""
     info = _member_info(gid, uid)
     if not info or not info.get("grade"):
-        _patch(app_id, token, users_view(note=f"❌ 묶을 수 없어요 — «{DISCORD_USER_ROLE_NAME}» 역할이 먼저 필요해요.",
+        _patch(app_id, token, users_view(note=f"❌ 묶을 수 없어요. **{DISCORD_USER_ROLE_NAME}** 역할부터 주세요.",
                                          ephemeral=False), "비번 묶기")
         return
     with _users_lock:
@@ -1762,7 +1762,7 @@ def _do_pw_bind(app_id, token, gid, uid, slot, admin):
     rec.setdefault("fp", [])
     rec.update(pw=slot, pw_at=now_iso(), pw_by=admin["id"], pw_by_name=admin["name"])
     write_user(uid, rec, f"주인 없는 비번 {slot}번 묶음 (관리자 {admin['id']})")
-    _patch(app_id, token, person_view(uid, info, note=f"🔗 {slot}번 비번을 {_md(info['name'])} 님에게 묶었어요 — 이 비번으로 열면 기록에 이름이 떠요.",
+    _patch(app_id, token, person_view(uid, info, note=f"🔗 {slot}번 비번을 {_md(info['name'])} 님에게 묶었어요. 이 비번으로 열면 기록에 이름이 나와요.",
                                       ephemeral=False), "비번 묶기")
 
 
@@ -1773,7 +1773,7 @@ def _do_enroll(app_id, token, gid, uid, admin):
         _patch(app_id, token, users_view(note="❌ 디스코드에서 그 사람을 못 찾았어요.", ephemeral=False), "지문 등록")
         return
     if not info.get("grade"):
-        _patch(app_id, token, person_view(uid, info, note=f"❌ 먼저 «{DISCORD_USER_ROLE_NAME}» 역할을 주세요.",
+        _patch(app_id, token, person_view(uid, info, note=f"❌ **{DISCORD_USER_ROLE_NAME}** 역할부터 주세요.",
                                           ephemeral=False), "지문 등록")
         return
     with _users_lock:
@@ -1781,7 +1781,7 @@ def _do_enroll(app_id, token, gid, uid, admin):
         inv = dict(_fpinv)
         rec = dict(_users.get(uid) or {})
     if busy:
-        _patch(app_id, token, person_view(uid, info, note=f"⏳ 다른 등록이 진행 중이에요 ({busy[0][1].get('slot')}번) — "
+        _patch(app_id, token, person_view(uid, info, note=f"⏳ {busy[0][1].get('slot')}번 지문을 등록하는 중이에요. "
                                                           "끝나거나 2분이 지나면 다시 눌러 주세요.", ephemeral=False), "지문 등록")
         return
     if inv and int(inv.get("cap") or 0) == 0:
@@ -1807,13 +1807,13 @@ def _do_enroll(app_id, token, gid, uid, admin):
         _patch(app_id, token, person_view(uid, info, note="❌ 금고에 명령을 보내지 못했어요. 잠시 후 다시 눌러 주세요.",
                                           ephemeral=False), "지문 등록")
         return
-    hint = "" if inv else "\n-# 금고가 지문 슬롯 목록을 아직 안 알렸어요 — 펌웨어가 원격 등록을 모르면 2분 뒤 취소돼요."
+    hint = "" if inv else "\n-# 금고에서 지문 목록을 아직 못 받았어요. 2분 안에 금고가 답하지 않으면 취소돼요."
     name = _md(info["name"])
     _patch(app_id, token, person_view(uid, info, note=f"🖐 {slot}번 칸에 등록해요. 금고에서 관리자 지문(또는 관리자 비번)으로 "
                                                       f"인증한 뒤 **{name}** 님이 같은 손가락을 두 번 대 주세요.{hint}",
                                       ephemeral=False), "지문 등록 시작")
     steps = {"FP_ENROLL_WAIT": "🔐 금고가 관리자 인증을 기다려요 (30초).",
-             "FP_ENROLL_START": f"🖐 인증됐어요 — **{name}** 님, 손가락을 대고 안내대로 떼었다 다시 대 주세요."}
+             "FP_ENROLL_START": f"🖐 관리자 확인이 끝났어요. **{name}** 님, 손가락을 댔다가 안내에 따라 떼고 다시 대 주세요."}
     result = {}
 
     def on_row(row):
@@ -1824,11 +1824,11 @@ def _do_enroll(app_id, token, gid, uid, admin):
         if kind in steps and kv.get("id") == str(slot):
             _patch(app_id, token, person_view(uid, info, note=steps[kind], ephemeral=False), kind)
         elif kind == "FP_ENROLLED" and kv.get("id") == str(slot):
-            result["note"] = f"✅ 등록됐어요 — 지문 {slot}번 · {name}"
+            result["note"] = f"✅ 지문 {slot}번을 등록했어요 · {name}"
             return True
         elif kind == "FP_ENROLL_FAIL":
             reason = str(row.get("detail") or "")
-            result["note"] = f"❌ 등록하지 못했어요 — {FP_FAIL_KO.get(reason, reason)}"
+            result["note"] = f"❌ 등록하지 못했어요. {FP_FAIL_KO.get(reason, reason)}"
             return True
         return False
 
@@ -1888,13 +1888,13 @@ def handle_user_admin(action, arg, inter, grade, user_id, who):
         who_line = f"{who} · <t:{int(time.time())}:t>"
         name = f"@{rec.get('name') or rec.get('handle') or arg}"
         if not rec or rec.get("state") != "off":
-            log(f"[사용자 관리] 열쇠 꺼짐 카드 — 이미 처리됨 대상={arg} 관리자={user_id}")
-            return 200, {"type": R_UPDATE, "data": _record_card(f"ℹ️ 이미 처리됨 · {name}", who_line)}
+            log(f"[사용자 관리] 사용 중지 카드 — 이미 정리됨 대상={arg} 관리자={user_id}")
+            return 200, {"type": R_UPDATE, "data": _record_card(f"ℹ️ 이미 정리된 카드 · {name}", who_line)}
         slots = sorted(int(k.get("slot") or 0) for k in rec.get("fp") or [])
         if action == "USER_GONE_DEL":
             threading.Thread(target=_delete_keys, daemon=True,
                              args=(arg, slots, f"역할 빠짐 카드에서 지움 (관리자 {user_id})")).start()
-            return 200, {"type": R_UPDATE, "data": _record_card(f"🗑 열쇠 지움 · {name}",
+            return 200, {"type": R_UPDATE, "data": _record_card(f"🗑 지문·사용자 정보 지움 · {name}",
                                                                 f"지문 {_slot_list(slots) or '-'}번 · {who_line}")}
         threading.Thread(target=write_user, daemon=True,
                          args=(arg, dict(rec, off_kept_by=user_id), f"역할 빠짐 카드 — 끈 채로 둠 (관리자 {user_id})")).start()
@@ -1936,7 +1936,7 @@ def _link_interaction(inter, data, member, user_id, who, channel_id, app_id, tok
         return 200, {"type": R_MESSAGE, "data": _eph("디코 서버 채널에서 쳐 주세요.")}
     if not safe_link.can_link(member.get("permissions")):
         log(f"[연결] 거부 — «서버 관리» 권한 없음 guild={gid} user_id={user_id} 이름={who}")
-        return 200, {"type": R_MESSAGE, "data": _eph("«서버 관리» 권한이 있는 사람만 금고를 이 서버에 연결할 수 있어요.")}
+        return 200, {"type": R_MESSAGE, "data": _eph("**서버 관리** 권한이 있는 사람만 금고를 이 서버에 연결할 수 있어요.")}
     code = ""
     for opt in data.get("options") or []:
         if opt.get("name") == "코드":
@@ -1947,7 +1947,7 @@ def _link_interaction(inter, data, member, user_id, who, channel_id, app_id, tok
             f"대기 요청={r.get('pending')} 기다림={r.get('wait')}")
         text = {"form": "연결 코드는 숫자 6자리예요. 금고 LCD 나 웹 화면에 뜬 숫자를 그대로 넣어 주세요.",
                 "slow": f"여러 번 틀려서 잠시 막혔어요. {max(1, (r.get('wait') or 60) // 60)}분 뒤에 다시 해 주세요.",
-                "nomatch": "코드가 맞지 않아요. 금고 LCD 나 웹 화면의 숫자를 다시 봐 주세요. 10분이 지났으면 웹 «기기 설정» 에서 새로 받아요."
+                "nomatch": "코드가 맞지 않아요. 금고 LCD 나 웹 화면의 숫자를 다시 봐 주세요. 10분이 지났으면 웹의 **기기 설정**에서 새로 받아 주세요."
                 }.get(r["why"], "코드를 확인하지 못했어요.")
         return 200, {"type": R_MESSAGE, "data": _eph(text)}
     log(f"[연결] 코드 맞음 dsn={r['dsn']} guild={gid} user_id={user_id} 이름={who} — 채널·역할을 만들고 금고에 알린다")
@@ -1962,7 +1962,7 @@ def _link_finish(app_id, token, gid, channel_id, dsn, mac, user_id, who):
     st, roles = _discord_req("GET", f"/guilds/{gid}/roles")
     if st == 200 and not any(r.get("name") == DISCORD_USER_ROLE_NAME for r in roles):
         st2, made = _discord_req("POST", f"/guilds/{gid}/roles", {"name": DISCORD_USER_ROLE_NAME, "mentionable": False},
-                                 reason="금고 연결 — 금고를 다룰 사람 역할")
+                                 reason="금고 연결 · 금고를 다룰 사람 역할")
         log(f"[연결] «{DISCORD_USER_ROLE_NAME}» 역할 만들기 guild={gid} → {st2}")
     elif st != 200:
         log(f"[연결] 역할 목록을 못 읽음 guild={gid} → {st} {roles} — 역할은 관리자가 손으로 만든다")
@@ -1972,7 +1972,7 @@ def _link_finish(app_id, token, gid, channel_id, dsn, mac, user_id, who):
         ch = next((c["id"] for c in chans if c.get("type") == 0 and c.get("name") == safe_link.CHANNEL_NAME), "")
         if not ch:
             st2, made = _discord_req("POST", f"/guilds/{gid}/channels", {"name": safe_link.CHANNEL_NAME, "type": 0},
-                                     reason="금고 연결 — 금고 알림·조작 채널")
+                                     reason="금고 연결 · 금고 알림·조작 채널")
             ch = made.get("id", "") if st2 in (200, 201) and isinstance(made, dict) else ""
             log(f"[연결] #{safe_link.CHANNEL_NAME} 채널 만들기 guild={gid} → {st2}")
     ch = ch or channel_id              # 채널을 못 만들면 «/연결» 을 친 채널을 쓴다
@@ -1981,8 +1981,8 @@ def _link_finish(app_id, token, gid, channel_id, dsn, mac, user_id, who):
                                     dict(PAYLOAD_EXTRA_BASE, discord_user=user_id), target_mac=mac, target_dsn=dsn)
     sent = publish_mqtt(TOPIC_CMD, json.dumps(payload))
     log(f"[연결] 금고에 LINK_OK 보냄 dsn={dsn} 서버 이름={name!r} 발행={sent} nonce={payload['nonce']}")
-    text = (f"연결했어요. 이제 <#{ch}> 채널에서 금고를 다뤄요. 금고 LCD 에 «DISCORD LINKED» 가 뜨면 끝이에요."
-            if sent else "연결은 적어 뒀지만 금고에 알리지 못했어요. 금고가 서버에 붙어 있는지 보고 «/연결» 을 다시 해 주세요.")
+    text = (f"연결했어요. 이제 <#{ch}> 채널에서 금고를 다루면 돼요. 금고 LCD에 DISCORD LINKED가 뜨면 끝이에요."
+            if sent else "연결은 적어 뒀지만 금고에 알리지 못했어요. 금고가 서버에 붙어 있는지 보고 `/연결`을 다시 해 주세요.")
     _webhook("PATCH", app_id, token, data={"content": text, "allowed_mentions": NO_MENTIONS})
 
 
@@ -2047,7 +2047,7 @@ def _web_code_interaction(action, key, grade, channel_id, user_id, who, app_id, 
     if action == "WEB_CODE_ASK":
         return 200, {"type": R_UPDATE, "data": _webcode_card(
             "", "관리자만 · 나에게만 보임",
-            "어디까지 쓸 코드인가요? «열기 포함» 이어야 웹에서 금고를 열고 펌웨어를 올릴 수 있어요.",
+            "어디까지 쓸 코드인가요? **열기 포함**을 골라야 웹에서 금고를 열고 펌웨어를 올릴 수 있어요.",
             buttons=[{"type": 2, "style": 2, "label": "설정만", "custom_id": "safe:webcode:set"},
                      {"type": 2, "style": 4, "label": "열기 포함", "custom_id": "safe:webcode:all"}])}
     scope = "a" if key.endswith(":all") else "s"

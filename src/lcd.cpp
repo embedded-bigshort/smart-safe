@@ -92,7 +92,7 @@ void lcdNote(const char* text, unsigned long ms) {
 
 static const char* lcdStateText(char* buf, size_t len) {
     switch (currentState) {
-        case STATE_LOCKED:          return alarmLock ? "ALARM LOCK" : "LOCKED";   // 경보 잠금 — 둘째 줄 «UNLOCK: DISCORD» (keypad.cpp)
+        case STATE_LOCKED:          return alarmLock ? (alarmLockByDiscord ? "DISCORD LOCK" : "ALARM LOCK") : "LOCKED";   // 경보 잠금·디스코드 강제 잠금 — 둘째 줄 «UNLOCK: DISCORD» (keypad.cpp)
         case STATE_OPENING_WINDOW: {
             unsigned long elapsed = millis() - stateTimer;
             unsigned long left = elapsed >= tWindowMs ? 0 : (tWindowMs - elapsed + 999) / 1000;
