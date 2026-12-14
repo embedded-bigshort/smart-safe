@@ -26,7 +26,7 @@
 | 컴포넌트 | 담당 노드 | 도메인 / 엔드포인트 | 구현 상태 | 보안 점검 | 상세 문서 링크 |
 |---|---|---|:---:|:---:|---|
 | **중간 제어 게이트웨이** | Cloudflare Worker | `https://safe.hwaserbit.kr` | 동작 확인 | 다이렉트 시크릿 헤더를 넣어 주고, WSS 프록시 페일오버를 갖췄습니다. | [`audit-gateway-worker.md`](./audit-gateway-worker.md) |
-| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 다이렉트 접근을 403 으로 차단하고, HMAC-SHA256 서명(공유한 비밀 키로 만든 proof 값)을 발행합니다. | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
+| **1순위 온프레미스 노드** | 라즈베리파이 4 (`sspi`) | `https://sspi.hwaserbit.kr`<br>`wss://sspi-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 다이렉트 접근을 403 으로 차단하고, HMAC-SHA256 서명(공유한 비밀 키로 만든 proof(비밀번호를 보내지 않고 안다는 것을 보이는 값))를 발행합니다. | [`audit-primary-raspberrypi.md`](./audit-primary-raspberrypi.md) |
 | **2순위 클라우드 노드** | RackNerd VPS (`sscloud`) | `https://sscloud.hwaserbit.kr`<br>`wss://sscloud-mqtt.hwaserbit.kr/mqtt` | 동작 확인 | 컨테이너로 격리한 스택(2026-11-11 점검 때 3개 · 지금 4개)을 갖췄고, 1.2초 동안 응답이 없으면 자동으로 페일오버합니다. | [`audit-secondary-cloud.md`](./audit-secondary-cloud.md) |
 | **스마트 금고 단말** | ESP32 Board | `wss://safe.hwaserbit.kr/mqtt` | 동작 확인 (센서 결합 전) | WSS 암호화 세션, 2중 보안(계정과 서명)의 4단계 검증, 상태 머신(FSM, 금고의 현재 상태와 상태 전환 규칙) 동작을 확인했습니다. | [`audit-esp32-firmware.md`](./audit-esp32-firmware.md) |
 
@@ -65,5 +65,5 @@
    - 금고 단말에서 실측한 검증 순서:
      1) **대상 기기 확인**: DSN 이 일치하는지 검증해 통과했습니다(`SSPI-SAFE-E2DC70`).
      2) **유효 시간 검증**: NTP(인터넷 시각 동기화) 기준 한국 표준시(KST) 타임스탬프의 오차가 0~1초인 것을 확인했습니다. 10초를 넘기면 즉시 폐기합니다.
-     3) **논스 유일성 검사**: 논스(한 번만 쓰는 번호) 16개를 원형 큐에 캐시해 두고 같은 명령의 재실행을 막습니다.
+     3) **nonce 유일성 검사**: nonce(한 번만 쓰는 무작위 값) 16개를 원형 큐에 캐시해 두고 같은 명령의 재실행을 막습니다.
      4) **서명 무결성 검증**: 새로 만든 서명과 일치하는 것을 확인한 뒤, 상태 머신을 개방 유예 상태(`OPENING_WINDOW 15s`)로 보냅니다.

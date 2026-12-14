@@ -45,7 +45,7 @@
 | `include/fsm.h` | 상태 이름과 공용 선언 | 옮김 |
 | `include/log_serial.h` · `src/log_serial.cpp` | 시리얼 출력을 서버 기록으로 | 옮김 |
 | `src/lcd.cpp` | LCD 표시(상태 줄, 안내, 비상 화면) | 옮김 |
-| `src/security.cpp` | 논스 중복 검사, HMAC 서명 검증. 명령을 실행하는 쪽(열기·잠그기)은 판정이라 `main.cpp` 에 남김 | 옮김 |
+| `src/security.cpp` | nonce(한 번만 쓰는 무작위 값) 중복 검사, HMAC 서명 검증. 명령을 실행하는 쪽(열기·잠그기)은 판정이라 `main.cpp` 에 남김 | 옮김 |
 | `src/fingerprint.cpp` | 지문 등록·인식·제한·통계 | 옮김 |
 | `src/keypad.cpp` | 키패드 훑기, 비밀번호, 관리자 메뉴 | 옮김 |
 | (통신 태스크) | Wi-Fi, OTA, 시간 맞추기, MQTT, 사건·기록 보내기를 `netTask` 로 따로 돌림. 코드는 아직 `main.cpp` | 태스크로 나눔 |
