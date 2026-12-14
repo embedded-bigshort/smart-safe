@@ -153,7 +153,8 @@ OPEN_METHOD = {"REMOTE_VERIFIED_UNLOCK": "디스코드 원격", "FINGERPRINT_VER
                "MANUAL_SERIAL_AUTH": "시리얼(시험)",
                "REMOTE_FORCE_PULL": "솔레노이드 강제 작동"}   # ⚠ 임시 — 디스코드 세부 설정의 강제 작동 (뺄 때 «FORCE_PULL»)
 LOCK_METHOD = {"TIMEOUT_EXPIRED_AUTO_LOCK": "자동 잠금", "CLOSED_CONFIRMED": "문 닫힘",
-               "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "MANUAL_RESET": "초기화(시험)"}
+               "REMOTE_FORCE_SEAL": "디스코드 강제 잠금", "REMOTE_LOCK_RELEASE": "디스코드 잠금 해제",
+               "MANUAL_RESET": "초기화(시험)"}
 # 금고 상태가 아니라 «일어난 일» 만 알리는 이벤트 — 금고 상태(d.state)를 덮어쓰지 않는다.
 # 이름이 FP_ 로 시작하는 것은 다 여기에 든다(서버↔금고 지문 메시지의 FP_SLOTS·FP_DENIED 등 포함).
 NON_STATE_EVENTS = {"FP_MATCH", "FP_NOMATCH", "FP_LOCKOUT", "FP_SEALED", "FP_UNSEALED", "FP_ENROLLED",
@@ -621,18 +622,18 @@ def _control_args(d):
     """조작 카드에 쓸 (상태 제목, 상태 줄, 경보 중인지)."""
     state = d.state or "?"
     if state == "FORCED_ENTRY_ALARM":
-        # 경보 중 — 디스코드 «강제 잠금» 이 소리를 멈추고 디스코드로만 열리게 잠근다 (사용자 2026-12-15)
+        # 경보 중 — 디스코드 «잠금 해제» 가 소리를 멈추고 잠금을 푼다. 그다음은 비밀번호·지문·원격 열기로 연다 (사용자 2026-12-15)
         return (STATE_TITLE[state],
-                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 강제 잠금으로 경보 멈춤\n{_conn_line(d)}", "alarm")
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 잠금 해제로 경보 멈춤\n{_conn_line(d)}", "alarm")
     if state == "LOCKED" and d.alarm_lock and d.alarm_lock_remote:
-        # 디스코드 강제 잠금 — 디스코드 «원격 열기»(또는 강제 작동) 전까지 키패드·지문·웹으로 못 연다
+        # 디스코드 강제 잠금 — 디스코드 «잠금 해제»·«원격 열기»(또는 강제 작동) 전까지 키패드·지문·웹으로 못 연다
         #   (사용자 2026-12-15 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼»)
         when = f"{dp.ts_short(d.alarm_lock_at)} " if d.alarm_lock_at else ""
-        return ("🔒 디스코드 잠금", f"{when}강제 잠금 · 원격 열기로만 열림\n{_conn_line(d)}", "discord")
+        return ("🔒 디스코드 잠금", f"{when}강제 잠금 · 디스코드에서 풀어야 열림\n{_conn_line(d)}", "discord")
     if state == "LOCKED" and d.alarm_lock:
-        # 경보 잠금 — 닫혀 잠겼지만 디스코드 «원격 열기» 전까지 키패드·지문·웹으로 못 연다 (사용자 2026-12-01 «닫으면 소리만 멈춤»)
+        # 경보 잠금 — 닫혀 잠겼지만 디스코드 «잠금 해제»·«원격 열기» 전까지 키패드·지문·웹으로 못 연다 (사용자 2026-12-01 «닫으면 소리만 멈춤»)
         return ("🔒 경보 잠금",
-                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 닫힘 · 원격 열기로만 열림\n{_conn_line(d)}", "alarm_lock")
+                f"{dp.ts_short(d.alarm_at or time.time())} 강제 개방 감지 · 닫힘 · 디스코드에서 풀어야 열림\n{_conn_line(d)}", "alarm_lock")
     return STATE_TITLE.get(state, "❔ 상태 모름"), _conn_line(d), False
 
 
@@ -798,7 +799,7 @@ def _panel_event(d, prev, state, detail):
     if detail == "REMOTE_REBOOT":            # 잠김 그대로 다시 켠다 — «잠김» 기록이 아니라 재부팅 기록 한 장
         PANEL.submit("원격 재부팅", _flow_reboot, now, _control_args(d))
         return
-    if detail == "REMOTE_REBOOT_REFUSED":    # 잠김이 아니라 금고가 거절 — 누른 사람에게만 서버가 알린다, 채널 카드는 그대로
+    if detail in ("REMOTE_REBOOT_REFUSED", "REMOTE_LOCK_RELEASE_REFUSED"):   # 금고가 거절 — 누른 사람에게만 서버가 알린다, 채널 카드는 그대로
         return
     # ⚠ 임시 — 솔레노이드 강제 작동: 금고는 지금 상태 그대로 «받았다» 를 먼저 보내고(→ 기록 카드 한 장),
     #   잠김이었으면 같은 detail 로 열림 대기가 된다(아래 OPENING_WINDOW → 열림 카드). 거절은 재부팅 거절처럼 채널에 안 올린다.
@@ -824,7 +825,7 @@ def _panel_event(d, prev, state, detail):
         PANEL.submit("닫는 중", PANEL.show_progress, "🚪 닫는 중", "잠시 후 잠김", dp.YELLOW)
     elif state == "LOCKED":
         title = "🔒 " + _lock_text(d, prev, detail, now)
-        action = "SEAL" if detail == "REMOTE_FORCE_SEAL" else None
+        action = {"REMOTE_FORCE_SEAL": "SEAL", "REMOTE_LOCK_RELEASE": "RELEASE"}.get(detail)
         fixed = "15초 지나" if detail == "TIMEOUT_EXPIRED_AUTO_LOCK" else None
         opener = detail in ("CLOSED_CONFIRMED", "TIMEOUT_EXPIRED_AUTO_LOCK")   # 문 닫힘·자동 잠금 = 연 사람을 적는다
         PANEL.submit("잠김", _flow_locked, title, now, _control_args(d), action, fixed, opener)
@@ -856,7 +857,7 @@ def _open_who(d, detail, now):
 
 def _lock_text(d, prev, detail, now):
     """«잠김 · 문 닫힘» (+ «· 경보 멈춤»·«· 경보 잠금»·«· 디스코드 잠금») — 잠김 카드 제목과 묶음 카드 줄이 같이 쓴다. _lock 안에서 부른다.
-    경보 뒤에 잠기면 소리만 멈추고 잠금은 남는다 — 푸는 것은 디스코드 원격 열기뿐이라 잠김 카드에는 «해제» 가 오지 않는다."""
+    경보 뒤에 잠기면 소리만 멈추고 잠금은 남는다 — 디스코드 «잠금 해제» 로 풀면 «잠김 · 디스코드 잠금 해제» 카드가 온다."""
     head = f"잠김 · {LOCK_METHOD.get(detail, '기타')}"
     if prev == "FORCED_ENTRY_ALARM":
         return head + " · 경보 멈춤"

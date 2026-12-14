@@ -536,7 +536,7 @@ function refresh(){if(S.view!='main'||!S.sess)return;api('/api/status').then(fun
   if(s._code==401){endSess('세션이 끝났어요 (10분 안 쓰거나 로그인 유지 시간이 지나면 끝나요). 새 코드로 다시 로그인해 주세요.');return}
   if(s._code!=200)return;
   S.st=s;var d=ST[s.state]||['—','in',''],box=$('#stBox').parentNode;
-  if(s.alock&&s.state=='LOCKED')d=s.alock==2?['디스코드 잠금','ba','디스코드에서 강제 잠금을 걸었어요. 디스코드의 원격 열기로만 열 수 있어요.']:['경보 잠금','ba','강제 개방 뒤 닫혔어요. 디스코드의 원격 열기로만 열 수 있어요.'];   // 경보 잠금 1 · 디스코드 강제 잠금 2
+  if(s.alock&&s.state=='LOCKED')d=s.alock==2?['디스코드 잠금','ba','디스코드에서 강제 잠금을 걸었어요. 디스코드에서 잠금을 풀어야 열 수 있어요.']:['경보 잠금','ba','강제 개방 뒤 닫혔어요. 디스코드에서 잠금을 풀어야 열 수 있어요.'];   // 경보 잠금 1 · 디스코드 강제 잠금 2
   box.className='card st-'+d[1];$('#stName').textContent=d[0];$('#stPill').textContent=s.state;$('#stDesc').textContent=d[2];
   var lim=s.state=='OPENING_WINDOW'&&s.tWin?s.tWin/1000:s.state=='SOLENOID_ACTIVE'&&s.tSol?s.tSol/1000:d[3];   // 열고 닫는 시간은 금고의 지금 값
   var arc=402;if(lim){var left=Math.max(0,lim-s.stateSec);arc=402*(1-left/lim);$('#stTime').textContent=Math.ceil(left)+'초 남음'}else $('#stTime').textContent='';

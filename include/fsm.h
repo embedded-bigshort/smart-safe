@@ -21,6 +21,7 @@ void publishEvent(const char* eventType, const char* detail);   // 사건 한 �
 // 경보 잠금 — 강제 개방이 난 뒤에는 뚜껑을 닫아 잠김이 돼도 디스코드(원격 열기·강제 작동)로 풀기 전까지
 //   키패드·지문·웹 열기를 받지 않는다 (사용자 2026-12-01 «닫으면 소리만 멈춤»). NVS safe/alock 에 걸어 다시 켜도 남는다.
 //   디스코드 «강제 잠금» 도 같은 잠금을 건다 (사용자 2026-12-15) — alarmLockByDiscord 가 참이고 NVS safe/alrem 에 남는다.
+//   디스코드 «잠금 해제»(RELEASE) 는 어느 잠금이든 풀고, 경보 중이면 소리도 멈춘다 — 열지는 않는다 (사용자 2026-12-15).
 //   읽기는 아무 모듈이나 · 바꾸기는 main.cpp 의 alarmLockSet 만 (금고 태스크)
 extern bool alarmLock;
 extern bool alarmLockByDiscord;

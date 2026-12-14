@@ -802,9 +802,22 @@ void processIncomingCommand(const char* jsonStr) {
         }
     } else if (strcmp(cmd, "SEAL") == 0) {
         // 디스코드 «강제 잠금» = 잠그고 디스코드로만 열리게 건다 (사용자 2026-12-15 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼»).
-        //   경보 중이었으면 소리는 멈추고(잠김으로 감) 잠금은 그대로 남는다. 푸는 길 = 디스코드 «원격 열기»(UNLOCK)·«강제 작동»(FORCE_PULL)
+        //   경보 중이었으면 소리는 멈추고(잠김으로 감) 잠금은 그대로 남는다. 푸는 길 = 디스코드 «잠금 해제»(RELEASE)·«원격 열기»(UNLOCK)·«강제 작동»(FORCE_PULL)
         alarmLockSet(true, "REMOTE_FORCE_SEAL");
         changeState(STATE_LOCKED, "REMOTE_FORCE_SEAL");   // 통전 중이었으면 changeState 가 끈다
+    } else if (strcmp(cmd, "RELEASE") == 0) {
+        // 디스코드 «잠금 해제» — 경보 잠금·디스코드 잠금을 푼다. 경보 중이면 소리를 멈추고 잠김으로 간다. 열지는 않는다 —
+        //   그다음은 디스코드 «원격 열기»·키패드 비밀번호·지문 어느 것으로든 연다 (사용자 2026-12-15 «경보중엔 강제잠금 해제의 의미로
+        //   잠금해제로 적히게하고 그다음에 열기나 하드웨어에서 비번이나 지문으로도 되겠네»). 조작 카드는 잠금이 걸려 있을 때만 이 단추를 단다.
+        //   «강제 잠금» 과 단추·명령을 따로 둔다 — 한 단추가 상태마다 뜻이 바뀌면, 카드가 고쳐지기 전에 누른 것이 반대로 간다.
+        if (alarmLock || currentState == STATE_FORCED_ENTRY) {
+            alarmLockSet(false, "REMOTE_LOCK_RELEASE");
+            if (currentState == STATE_FORCED_ENTRY) changeState(STATE_LOCKED, "REMOTE_LOCK_RELEASE");   // 소리를 멈춘다
+            else publishEvent(stateCode(currentState), "REMOTE_LOCK_RELEASE");   // 상태는 그대로 — 받았다는 응답만
+        } else {
+            Serial.println("[안내] 걸린 잠금이 없어 잠금 해제를 하지 않았습니다");
+            publishEvent(stateCode(currentState), "REMOTE_LOCK_RELEASE_REFUSED");
+        }
     } else if (strcmp(cmd, "STATUS") == 0) {
         // 상태 조회: 지금 상태 코드를 그대로 보낸다 (detail 로 조회 응답임을 표시)
         publishEvent(stateCode(currentState), "STATUS_QUERY");
@@ -1077,7 +1090,7 @@ void setup() {
     alarmLockByDiscord = alarmLock && !alarmStore.getBool("alarm", false) && alarmStore.getBool("alrem", false);
     if (alarmLock) {
         alarmStore.putBool("alock", true);
-        Serial.printf("[경보 잠금] 다시 켜기 전 %s 풀리지 않았습니다 — 디스코드 «원격 열기» 전까지 키패드·지문·웹 열기를 받지 않습니다\n",
+        Serial.printf("[경보 잠금] 다시 켜기 전 %s 풀리지 않았습니다 — 디스코드에서 풀기 전까지 키패드·지문·웹 열기를 받지 않습니다\n",
                       alarmLockByDiscord ? "디스코드 강제 잠금이" : "경보 잠금이");
         publishEvent("ALARM_LOCK", alarmLockByDiscord ? "ON:REMOTE_RESTORED" : "ON:RESTORED");   // 접속되면 보낸다
     }
@@ -1786,7 +1799,7 @@ const char* stateLabel(SafeState s) {
 }
 
 // ---------- 경보 잠금 (include/fsm.h) ----------
-// 켜는 곳 = changeState(FORCED_ENTRY) · 디스코드 명령 SEAL(강제 잠금) · 끄는 곳 = 디스코드 명령 UNLOCK·FORCE_PULL (processIncomingCommand) 뿐이다.
+// 켜는 곳 = changeState(FORCED_ENTRY) · 디스코드 명령 SEAL(강제 잠금) · 끄는 곳 = 디스코드 명령 RELEASE(잠금 해제)·UNLOCK·FORCE_PULL (processIncomingCommand) 뿐이다.
 //   웹·키패드 «강제 잠금» 은 켜지도 끄지도 않는다 — 사용자 말 «디코로만». 사건 ALARM_LOCK «ON:<까닭>» · «OFF:<까닭>» 은 리스너가 조작 카드에 쓴다.
 //   alarmLockByDiscord = 디스코드 강제 잠금으로 건 것 (LCD·카드·웹 글자만 다르고 막는 것은 같다). 까닭에 REMOTE 가 들어가면 이쪽이다.
 bool alarmLock = false;
@@ -1798,7 +1811,7 @@ void alarmLockSet(bool on, const char* why) {
     alarmLockByDiscord = byDiscord;
     alarmStore.putBool("alock", on);
     alarmStore.putBool("alrem", byDiscord);
-    if (on) Serial.printf("[경보 잠금] 켬 (%s) — 디스코드에서 «원격 열기» 나 «강제 작동» 을 하기 전까지 키패드·지문·웹 열기를 받지 않습니다\n", why);
+    if (on) Serial.printf("[경보 잠금] 켬 (%s) — 디스코드에서 «잠금 해제»·«원격 열기»·«강제 작동» 을 하기 전까지 키패드·지문·웹 열기를 받지 않습니다\n", why);
     else Serial.printf("[경보 잠금] 풂 (%s) — 키패드·지문·웹 열기를 다시 받습니다\n", why);
     char detail[40];
     snprintf(detail, sizeof(detail), "%s:%s", on ? "ON" : "OFF", why);
@@ -1810,7 +1823,7 @@ void changeState(SafeState newState, const char* reason) {
     // 경보 잠금 안전망 — 입구(키패드·지문·웹)가 먼저 막지만, 어느 길로든 열림 대기로 가려 하면 여기서 한 번 더 막는다
     //   (디스코드 명령은 alarmLockSet(false) 를 먼저 부르므로 여기 걸리지 않는다)
     if (alarmLock && newState == STATE_OPENING_WINDOW) {
-        Serial.printf("[경보 잠금] 열림 대기로 가지 않았습니다 (이유 %s) — 디스코드 «원격 열기» 로만 열립니다\n", reason);
+        Serial.printf("[경보 잠금] 열림 대기로 가지 않았습니다 (이유 %s) — 디스코드에서 «잠금 해제» 나 «원격 열기» 를 해야 열립니다\n", reason);
         lcdNote("UNLOCK: DISCORD", 3000);
         return;
     }

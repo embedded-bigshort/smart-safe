@@ -377,7 +377,9 @@ def t10():
 
 def t11():
     """경보 잠금 — 강제 개방 뒤 닫혀 잠겨도 조작 카드는 «경보 잠금» (2026-12-01) · 디스코드 «강제 잠금» 은 디스코드로만 열리게 건다 ·
-    원격 열기로 풀림 · 다시 붙을 때 알려 주면 그 자리에서 고침 (2026-12-15 사용자 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼»)."""
+    원격 열기로 풀림 · 다시 붙을 때 알려 주면 그 자리에서 고침 (2026-12-15 사용자 «강제개방처럼 디코로만 열수 있게 셋팅 하는 그런 버튼») ·
+    잠금이 걸려 있으면 «강제 잠금» 줄이 «잠금 해제» 로 바뀌고, 누르면 잠긴 채로 잠금만 풀림 · 경보 중이면 소리도 멈춤
+    (2026-12-15 사용자 «경보중엔 강제잠금 해제의 의미로 잠금해제로 적히게하고 그다음에 열기나 하드웨어에서 비번이나 지문으로도 되겠네»)."""
     bus, peer = world()
     rp = bus.nodes["sspi"]
     bus.safe_event("sspi", "ALARM_LOCK", "ON:ILLEGAL_OPEN_ATTEMPT")         # 펌웨어 alarmLockSet — 경보보다 먼저 온다
@@ -405,6 +407,26 @@ def t11():
     bus.safe_event("sspi", "ALARM_LOCK", "ON:REMOTE_SYNC")                 # (흉내) 잠김인 채로 다시 붙으며 디스코드 잠금을 알림
     run(bus, 2)
     synced_title = rp._control_args(d)[0]
+    sync_refresh = sum(m.PANEL.count("경보 잠금 조작 카드") for m in bus.nodes.values())   # 아래 두 번째 경보 전에 잰다
+    card = lambda kind: json.dumps(rp.dp.control_card("t", "l", "", kind), ensure_ascii=False)
+    btn_ok = all("safe:release" in card(k) and "safe:seal" not in card(k) for k in ("alarm", "alarm_lock", "discord")) \
+        and "safe:seal" in card(False) and "safe:release" not in card(False)
+    bus.safe_event("sspi", "ALARM_LOCK", "OFF:REMOTE_LOCK_RELEASE")        # 디스코드 «잠금 해제» — 잠긴 채로 잠금만 풂
+    bus.safe_event("sspi", "LOCKED", "REMOTE_LOCK_RELEASE")
+    run(bus, 2)
+    rel_title = (rp.PANEL.last("잠김") or ("",))[0]
+    released_title, _, released_kind = rp._control_args(d)
+    bus.safe_event("sspi", "LOCKED", "REMOTE_LOCK_RELEASE_REFUSED")        # 걸린 잠금이 없을 때 — 채널 카드 없음
+    run(bus, 2)
+    # 다시 경보 → 경보 중에 «잠금 해제» (같은 글자의 사건은 리스너가 겹친 것으로 버리므로 uptime 을 바꿔 보낸다)
+    for st, dt in (("ALARM_LOCK", "ON:ILLEGAL_OPEN_ATTEMPT"), ("FORCED_ENTRY_ALARM", "ILLEGAL_OPEN_ATTEMPT")):
+        bus.raw_event("sspi", {"state": st, "detail": dt, "uptime": 60})
+    run(bus, 2)
+    for st, dt in (("ALARM_LOCK", "OFF:REMOTE_LOCK_RELEASE"), ("LOCKED", "REMOTE_LOCK_RELEASE")):
+        bus.raw_event("sspi", {"state": st, "detail": dt, "uptime": 61})
+    run(bus, 2)
+    alarm_rel_title = (rp.PANEL.last("잠김") or ("",))[0]
+    alarm_rel_kind = rp._control_args(d)[2]
     nodes = bus.nodes.values()
     return [("경보 중 조작 카드 «경보 중»", int(alarm_kind == "alarm"), 1),
             ("닫혀 잠긴 카드 «문 닫힘 · 경보 잠금»", int(closed_title.endswith("문 닫힘 · 경보 잠금")), 1),
@@ -412,9 +434,14 @@ def t11():
             ("강제 잠금 카드 «잠김 · 디스코드 강제 잠금»", int(seal_title == "🔒 잠김 · 디스코드 강제 잠금"), 1),
             ("강제 잠금 뒤 조작 카드 «디스코드 잠금»", int(sealed_title == "🔒 디스코드 잠금" and sealed_kind == "discord"), 1),
             ("원격 열기 뒤 조작 카드 «잠김»", int(after_title == "🔒 잠김" and after_kind is False), 1),
-            ("잠김 카드 (닫힘 · 강제 잠금 · 자동 잠금)", sum(m.PANEL.count("잠김") for m in nodes), 3),
-            ("다시 붙을 때 조작 카드 고침", sum(m.PANEL.count("경보 잠금 조작 카드") for m in nodes), 1),
-            ("다시 붙은 뒤 조작 카드 «디스코드 잠금»", int(synced_title == "🔒 디스코드 잠금"), 1)]
+            ("잠김 카드 (닫힘 · 강제 잠금 · 자동 잠금 · 잠금 해제 두 번)", sum(m.PANEL.count("잠김") for m in nodes), 5),
+            ("다시 붙을 때 조작 카드 고침", sync_refresh, 1),
+            ("다시 붙은 뒤 조작 카드 «디스코드 잠금»", int(synced_title == "🔒 디스코드 잠금"), 1),
+            ("잠금이 걸리면 «잠금 해제» 단추, 평소엔 «강제 잠금» 단추", int(btn_ok), 1),
+            ("잠금 해제 카드 «잠김 · 디스코드 잠금 해제»", int(rel_title == "🔒 잠김 · 디스코드 잠금 해제"), 1),
+            ("잠금 해제 뒤 조작 카드 «잠김»", int(released_title == "🔒 잠김" and released_kind is False), 1),
+            ("경보 중 잠금 해제 카드 «… · 경보 멈춤»", int(alarm_rel_title == "🔒 잠김 · 디스코드 잠금 해제 · 경보 멈춤"), 1),
+            ("경보 중 잠금 해제 뒤 잠금 없음", int(alarm_rel_kind is False), 1)]
 
 
 def t12():

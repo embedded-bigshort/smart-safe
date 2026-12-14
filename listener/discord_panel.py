@@ -89,14 +89,16 @@ CONTROL_PAD = 13   # 조작 카드 머리글(아이콘 옆 글씨)은 글씨 크
 def control_card(status_title, status_line, icon_url="", alarm=False):
     """맨 아래 조작 카드 — 줄마다 설명 + 오른쪽 버튼(글자 두 자로 폭을 맞춤).
     alarm = 잠금 종류 — False(보통) · "alarm"(경보 중) · "alarm_lock"(경보 뒤 닫힘) · "discord"(디스코드 강제 잠금).
-    강제 잠금은 잠그고 디스코드로만 열리게 건다 — 원격 열기를 하면 풀린다 (사용자 2026-12-15)."""
+    강제 잠금은 잠그고 디스코드로만 열리게 건다. 잠금이 걸려 있는 동안(경보 중 포함)에는 그 줄이 «잠금 해제» 로 바뀐다 —
+    누르면 경보를 멈추고 잠금만 풀어, 그다음은 비밀번호·지문·원격 열기 어느 것으로든 연다 (사용자 2026-12-15)."""
     head = "### 🔐 Smart Safe\n금고 1호 " + PAD * CONTROL_PAD
     rows = [section(head, {"type": 11, "media": {"url": icon_url}}) if icon_url else text(head), sep(),
             text(f"## {status_title}\n{status_line}"), sep(),
             section("**🔓 원격 열기**\n-# 15초 후 자동 잠금" + (" · 디스코드 잠금 풀림" if alarm in ("alarm_lock", "discord") else ""),
                     button("열기", 1, "safe:unlock")),
-            section("**🔒 강제 잠금**\n-# " + ("경보 멈춤 · 디스코드로만 열림" if alarm == "alarm" else "디스코드로만 열리게 잠금"),
-                    button("잠금", 4, "safe:seal")),
+            (section("**🔓 잠금 해제**\n-# " + ("경보 멈춤 · 그다음 비밀번호·지문으로도 열림" if alarm == "alarm"
+                                                else "비밀번호·지문으로도 열리게 풂"), button("해제", 3, "safe:release"))
+             if alarm else section("**🔒 강제 잠금**\n-# 디스코드로만 열리게 잠금", button("잠금", 4, "safe:seal"))),
             section(f"**🔑 {TEMP_PIN_NAME}**\n-# 10분·30분·1시간 · 나에게만 보임", button("발급", 2, "safe:pin")),
             section("**🔄 상태 확인**\n-# 금고 상태 새로고침", button("확인", 2, "safe:status")),
             section("**🔔 알림 설정**\n-# 나에게만 보임", button("설정", 2, "safe:settings"))]

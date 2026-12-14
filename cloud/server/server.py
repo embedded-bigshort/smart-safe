@@ -4,7 +4,7 @@ SSPI 스마트 금고 2순위 클라우드 핫스페어 제어 서버 (Secondary
 - 포트: 8000
 - 역할:
   1. GET  /health       : 헬스체크 응답 (Cloudflare Gateway 타임아웃 감지용)
-  2. POST /interactions : 디스코드 버튼·슬래시 — 서명 재확인·허용 사용자·정해 둔 명령(UNLOCK·SEAL·STATUS, 관리자만 REBOOT)만 발행
+  2. POST /interactions : 디스코드 버튼·슬래시 — 서명 재확인·허용 사용자·정해 둔 명령(UNLOCK·SEAL·RELEASE·STATUS, 관리자만 REBOOT)만 발행
   3. POST /cmd          : 직접 제어 명령 수신 (JSON: {"action": "UNLOCK", ...})
 - MQTT 브로커 연동: 내부 도커 네트워크 sscloud-mosquitto:1883 토픽 safe/cmd 발행
 """
@@ -233,6 +233,7 @@ PREF_DEFAULT = {"warn": True, "activity": False}
 DISCORD_SLASH = {"금고": "PANEL", "열기": "UNLOCK", "잠금": "SEAL", "봉인": "SEAL", "상태": "STATUS",
                  "권한": "USER_ROLE_CMD", "연결": "LINK"}
 DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLOCK", "safe:seal": "SEAL",
+                   "safe:release": "RELEASE",   # 🔓 잠금 해제 — 조작 카드는 잠금이 걸려 있을 때만 단다 (사용자 2026-12-15)
                    "safe:status": "STATUS", "safe:settings": "SETTINGS", "safe:pref:warn": "PREF",
                    "safe:pref:activity": "PREF", "safe:pin": "PIN",
                    # 🔑 일회용 비밀번호 — «safe:pin:» 뒤 = 분(10·30·60), «safe:pin:cancel:» 뒤 = 그 번호의 표식(숫자 8자리)
@@ -253,6 +254,7 @@ DISCORD_BUTTONS = {"safe:unlock": "CONFIRM_UNLOCK", "safe:unlock_confirm": "UNLO
                    "safe:webcode": "WEB_CODE_ASK", "safe:webcode:set": "WEB_CODE", "safe:webcode:all": "WEB_CODE"}
 # 명령마다 금고가 보내는 응답 이벤트의 detail (펌웨어 handleRemoteCommand 와 같은 값)
 EXPECTED_DETAIL = {"UNLOCK": "REMOTE_VERIFIED_UNLOCK", "SEAL": "REMOTE_FORCE_SEAL", "STATUS": "STATUS_QUERY",
+                   "RELEASE": ("REMOTE_LOCK_RELEASE", "REMOTE_LOCK_RELEASE_REFUSED"),   # 걸린 잠금이 없으면 거절 응답
                    "REBOOT": ("REMOTE_REBOOT", "REMOTE_REBOOT_REFUSED"),   # 재부팅은 잠김일 때만 — 아니면 거절 응답
                    "FORCE_PULL": ("REMOTE_FORCE_PULL", "REMOTE_FORCE_PULL_REFUSED"),   # ⚠ 임시 — 잠김·열림 대기일 때만
                    "DEBUG_ON": "REMOTE_DEBUG_ON", "DEBUG_OFF": "REMOTE_DEBUG_OFF"}      # 디버그 모드 — 상태와 상관없이 받음
@@ -560,6 +562,12 @@ def _after_command(app_id, token, mode, action, start_offset, sent_at, nonce):
             text, result = f"잠김일 때만 돼요 (지금 {STATE_KO.get(state, state)}).", f"거절 — 금고 상태 {state}"
         st, err = _webhook("PATCH", app_id, token, data={"content": text, "components": [], "allowed_mentions": NO_MENTIONS})
         log(f"[인터랙션 결과] action=FORCE_PULL {result} broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
+            f"디스코드={st}" + (f" 이유={err}" if err else ""))
+        return
+    if row and action == "RELEASE" and row.get("detail") == "REMOTE_LOCK_RELEASE_REFUSED":
+        # 걸린 잠금이 없어 금고가 거절 — 채널 카드는 그대로 두고 누른 사람에게만 알린다
+        st, err = _webhook("POST", app_id, token, suffix="", data=_eph("지금은 걸린 잠금이 없어요."))
+        log(f"[인터랙션 결과] action=RELEASE 거절 — 걸린 잠금 없음 broker={row.get('broker')} nonce={nonce} 걸린시간={took:.1f}s "
             f"디스코드={st}" + (f" 이유={err}" if err else ""))
         return
     if row and mode == "debug":   # 🧪 디버그 모드 — 누른 사람에게만 결과 한 줄 (관리자 기능이라 채널 카드는 없음 — 리스너는 기록 줄만)
