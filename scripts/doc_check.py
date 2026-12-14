@@ -282,7 +282,7 @@ def serial_table(rel, heading_word, row_re):
 def check_serial():
     fw = set(re.findall(r"case '(.)':", read("src/main.cpp")))
     bad = []
-    for rel, word, row in (("README.md", "4. 시리얼 명령", r"^\| `(.)` \|"),
+    for rel, word, row in (("README.md", r"5\.10 시리얼 명령", r"^\| `(.)` \|"),
                            ("docs/esp32-development.md", "시리얼 목업 명령어", r"^\| `'(.)'` \|")):
         keys, _ = serial_table(rel, word, row)
         if keys is None:

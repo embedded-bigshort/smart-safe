@@ -272,6 +272,16 @@ void handleSerialMockInput();
 void publishEvent(const char* eventType, const char* detail);
 void setupWiFi();
 void setupOTA();
+
+// 개발용 무선 업로드(ArduinoOTA) 비밀번호 틀린 횟수 — NVS 이름공간 "ota" 의 "fails" (2026-12-14)
+//   ArduinoOTA 자체에는 틀린 횟수 제한이 없어, 같은 Wi-Fi 에서 비밀번호를 계속 맞혀 볼 수 있었다.
+//   OTA_FAIL_LIMIT 번 틀리면 무선 업로드를 닫고, 금고를 다시 켜도 닫힌 채로 둔다. 비밀번호가 맞으면 0 으로 되돌린다.
+//   푸는 길은 USB 시리얼 'O' 하나다 — USB 를 꽂을 수 있으면 어차피 펌웨어를 바꿔 넣을 수 있는 사람이다.
+const uint8_t OTA_FAIL_LIMIT = 15;
+volatile bool otaLocked = false;   // true 면 통신 태스크가 ArduinoOTA.handle() 을 부르지 않는다 (end() 는 mDNS 까지 꺼서 안 쓴다)
+bool otaBegun = false;             // 이번 부팅에서 ArduinoOTA.begin() 을 했는지 — 'O' 로 풀 때 곧바로 다시 열 수 있는지
+uint8_t otaFailsLoad() { Preferences p; p.begin("ota", false); uint8_t n = p.getUChar("fails", 0); p.end(); return n; }
+void otaFailsSave(uint8_t n) { Preferences p; p.begin("ota", false); p.putUChar("fails", n); p.end(); }
 void initNTP();
 void initMqtt();
 void processIncomingCommand(const char* jsonStr);
@@ -1401,7 +1411,7 @@ static void netStep() {
     }
 
     // ArduinoOTA 무선 업로드 (네트워크 기능이 시작된 뒤에만) — 업로드 중에는 이 안에서 끝날 때까지 머문다
-    if (networkStarted) {
+    if (networkStarted && !otaLocked) {
         ArduinoOTA.handle();
     }
 }
@@ -1566,12 +1576,25 @@ void setupOTA() {
     Serial.println("[OTA] src/.env 에 OTA_PASSWORD 가 없어 무선 업로드를 켜지 않습니다 (USB 업로드만)");
     return;
 #else
+    uint8_t otaFails = otaFailsLoad();
+    if (otaFails >= OTA_FAIL_LIMIT) {
+        otaLocked = true;
+        Serial.printf("[OTA] 비밀번호를 %u번 틀린 기록이 있어 무선 업로드를 닫아 두었습니다 (USB 시리얼 'O' 로 풉니다)\n", otaFails);
+        return;
+    }
+    if (otaFails > 0) Serial.printf("[OTA] 지금까지 비밀번호 틀린 횟수 %u/%u\n", otaFails, OTA_FAIL_LIMIT);
+
     ArduinoOTA.setPort(3232);
     ArduinoOTA.setHostname(MDNS_NAME);
     ArduinoOTA.setPassword(SECRET_OTA_PASSWORD);   // 값은 빌드 때 src/.env 에서 (scripts/load_firmware_secrets.py)
 
     ArduinoOTA
         .onStart([]() {
+            // 비밀번호 확인을 통과해야 여기에 온다 — 틀린 횟수를 0 으로
+            if (otaFailsLoad() > 0) {
+                otaFailsSave(0);
+                Serial.println("[OTA] 비밀번호가 맞아 틀린 횟수를 0 으로 되돌립니다");
+            }
             // 올리는 동안은 loop() 가 안 돌아 상한이 듣지 않는다 — 출력은 먼저 끈다 (예전 목업은 여기서 내장 LED 를 켰다)
             // 통신 태스크에서 불린다 — 부품(솔레노이드·부저·LCD)은 금고 태스크만 만지므로 깃발만 세운다 (docs/tasks.md 규칙 4)
             otaActive = true;
@@ -1587,10 +1610,23 @@ void setupOTA() {
         .onError([](ota_error_t error) {
             logSetPaused(false);
             otaActive = false;   // 금고 태스크가 안내를 내리고 평소대로 돈다
+            if (error == OTA_AUTH_ERROR) {
+                uint8_t n = otaFailsLoad();
+                if (n < 255) n++;
+                otaFailsSave(n);
+                if (n >= OTA_FAIL_LIMIT) {
+                    otaLocked = true;   // 이 함수는 handle() 안에서 불린다 — 다음부터 handle() 을 안 부르는 것으로 닫는다
+                    Serial.printf("[OTA] 비밀번호가 %u번 틀려 무선 업로드를 닫았습니다 — 다시 켜도 닫혀 있고, USB 시리얼 'O' 로 풉니다\n", n);
+                } else {
+                    Serial.printf("[OTA] 비밀번호가 틀렸습니다 (%u/%u) — %u번 더 틀리면 무선 업로드를 닫습니다\n", n, OTA_FAIL_LIMIT, OTA_FAIL_LIMIT - n);
+                }
+                return;
+            }
             Serial.printf("[OTA] 오류 발생[%u]\n", error);
         });
 
     ArduinoOTA.begin();
+    otaBegun = true;
     Serial.printf("[OTA] ArduinoOTA 준비 완료 (%s.local:3232)\n", MDNS_NAME);
 #endif
 }
@@ -1880,6 +1916,16 @@ void handleSerialMockInput() {
 
             case 'K': // 비밀번호 출고 상태로 (대문자만 — 실수 방지 · 개발용)
                 pinClearCommand();
+                break;
+
+            case 'O': // 개발용 무선 업로드 잠금 풀기 (대문자만 — 틀린 횟수를 0 으로 · USB 로 붙은 사람만 칠 수 있다)
+                otaFailsSave(0);
+                if (otaBegun) {
+                    otaLocked = false;
+                    Serial.println("[OTA] 틀린 횟수를 0 으로 되돌리고 무선 업로드를 다시 열었습니다");
+                } else {
+                    Serial.println("[OTA] 틀린 횟수를 0 으로 되돌렸습니다 — 금고를 다시 켜면 무선 업로드가 열립니다");
+                }
                 break;
 
             default:
