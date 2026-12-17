@@ -808,7 +808,7 @@ static void handleSetupFinish() {
     WebDoneMsg done;
     askSafe(&j, &done);                  // 바빠서 못 남겨도 마치기는 한다 (로그는 통신 태스크가 남긴다)
     char link[7] = "";
-    if (!linkOn && askSafeKind(WEB_JOB_LINK_CODE, &done) && done.code == WEB_DONE) strlcpy(link, done.link, sizeof(link));   // 판매 기준 새 금고 — 이어서 디스코드에 연결할 코드
+    if (!linkOn && askSafeKind(WEB_JOB_LINK_CODE, &done) && done.code == WEB_DONE) strlcpy(link, done.link, sizeof(link));   // 제품으로 처음 받은 금고 — 이어서 디스코드에 연결할 코드
     Serial.printf("[웹] 설정 모드를 마칩니다 — '%s' · IP %s · 서버 %s\n", WiFi.SSID().c_str(), ip.c_str(), mqttConnected ? "연결됨" : "아직 못 붙음");
     JsonDocument d;
     d["ok"] = true;
